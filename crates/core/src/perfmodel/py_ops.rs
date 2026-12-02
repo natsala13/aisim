@@ -176,6 +176,7 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Glm53Ffn(_)
         | Op::Glm53Primitive(_)
         | Op::MeasuredComposite(_)
+        | Op::NemotronShortcutOccurrence(_)
         | Op::Dsv41Linear(_)
         | Op::TokenScale(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),
         // Vision is never wrapped: compile decomposes it into child ops.
@@ -312,8 +313,16 @@ impl PyOperation {
     /// (`Op::weight_bytes`, scale treatment included per family). The Rust
     /// value is cheap to recompute; the retired per-instance cache is gone.
     #[pyo3(signature = (**_kwargs))]
-    fn get_weights(&self, _kwargs: Option<&Bound<'_, PyDict>>) -> f64 {
-        self.inner.weight_bytes()
+    fn get_weights(&self, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<f64> {
+        if crate::operators::nemotron_shortcut_graph::has_graph(
+            std::slice::from_ref(&self.inner),
+            &[],
+        ) {
+            return Err(PyValueError::new_err(
+                "Nemotron shortcut occurrence weights are unknown; use the model resident inventory, not graph weights",
+            ));
+        }
+        Ok(self.inner.weight_bytes())
     }
 
     #[getter(_name)]

@@ -524,6 +524,7 @@ impl ForwardPassPerfModel {
         path: impl AsRef<Path>,
         options: &StateSnapshotOptions,
     ) -> Result<ForwardPassPerfModelConfig, AicError> {
+        self.require_complete_graph()?;
         self.write_snapshot(path.as_ref(), options)
             .map_err(snapshot::as_snapshot_io)
     }

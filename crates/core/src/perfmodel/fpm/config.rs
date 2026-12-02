@@ -730,6 +730,7 @@ impl ForwardPassPerfModelConfig {
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
         crate::perfmodel::execution_profile::validate_config(self)?;
+        crate::operators::nemotron_shortcut_graph::validate_config(self)?;
         if self.estimator_config.state_snapshot.is_some()
             && (self.estimation_mode == EstimationMode::Auto
                 || self.fallback_policy != ForwardPassFallbackPolicy::Deny)

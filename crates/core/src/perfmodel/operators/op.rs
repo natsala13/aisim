@@ -224,6 +224,10 @@ pub enum Op {
     AfdFReduceScatter(AfdFCollectiveOp),
     /// AFD A-side cross-EP local HBM reduce-add (Python `AFDCombine`).
     AfdCombine(AfdCombineOp),
+    /// Source-ordered Nemotron shortcut occurrence; never substitutes a zero-cost missing op.
+    NemotronShortcutOccurrence(
+        crate::operators::nemotron_shortcut_graph::NemotronShortcutOccurrence,
+    ),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -325,6 +329,8 @@ impl Op {
             Op::MeasuredComposite(o) => o.weight_bytes,
             Op::Glm53Primitive(o) => o.weight_bytes(),
             Op::TokenScale(o) => o.op.weight_bytes(),
+            // Unknown inventory: refuse finite memory claims, rather than report zero.
+            Op::NemotronShortcutOccurrence(_) => f64::NAN,
             Op::Gemm(o) => o.weights_bytes(),
             Op::Embedding(o) => o.weights_bytes(),
             Op::Moe(o) => o.weight_bytes(),
@@ -397,6 +403,7 @@ impl Op {
             Op::MeasuredComposite(o) => &o.name,
             Op::Glm53Primitive(o) => &o.name,
             Op::TokenScale(o) => o.op.name(),
+            Op::NemotronShortcutOccurrence(o) => &o.name,
             Op::Gemm(o) => &o.name,
             Op::Embedding(o) => &o.name,
             Op::Elementwise(o) => &o.name,
@@ -456,6 +463,7 @@ impl Op {
             Op::MeasuredComposite(o) => o.name = name,
             Op::Glm53Primitive(o) => o.name = name,
             Op::TokenScale(o) => o.op.set_name(name),
+            Op::NemotronShortcutOccurrence(o) => o.name = name,
             Op::Gemm(o) => o.name = name,
             Op::Embedding(o) => o.name = name,
             Op::Elementwise(o) => o.name = name,
@@ -502,6 +510,7 @@ impl Op {
     pub fn set_scale_factor(&mut self, scale_factor: f64) {
         match self {
             Op::TokenScale(o) => o.op.set_scale_factor(scale_factor),
+            Op::NemotronShortcutOccurrence(_) => {} // fixed occurrence; Python rejects scaling
             Op::MeasuredComposite(o) => o.scale_factor = scale_factor,
             Op::Gemm(o) => o.scale_factor = scale_factor,
             Op::Embedding(o) => o.scale_factor = scale_factor,
@@ -675,6 +684,7 @@ impl Op {
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),
+            Op::NemotronShortcutOccurrence(op) => Err(op.refusal()),
             Op::Glm53Primitive(op) => op.query(db, ctx),
             Op::TokenScale(op) => {
                 let scaled = RuntimeContext {

@@ -619,6 +619,7 @@ impl Availability<'_> {
             _ => {}
         }
         match op {
+            NemotronShortcutOccurrence(o) => Err(o.refusal()),
             Gemm(gemm) => {
                 self.any(&["gemm_perf.parquet"])?;
                 if gemm.quant_mode == GemmQuantMode::Fp8Static {

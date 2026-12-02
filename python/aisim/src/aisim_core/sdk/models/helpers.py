@@ -1073,6 +1073,13 @@ def _apply_model_quant_defaults(
     backend_name: str,
     worker_name: Optional[str] = None,
 ) -> None:
+    if architecture == "Nemotron4ForConditionalGeneration" and model_config.nemotron_shortcut_graph is not None:
+        model_config.gemm_quant_mode = common.GEMMQuantMode.bfloat16
+        model_config.moe_quant_mode = None
+        model_config.kvcache_quant_mode = common.KVCacheQuantMode.fp8
+        model_config.fmha_quant_mode = None
+        model_config.comm_quant_mode = common.CommQuantMode.half
+        return
     # Clone original model_config to track if any modifications were made
     original_config = dataclasses.replace(model_config)
     fmha_was_unset = model_config.fmha_quant_mode is None
