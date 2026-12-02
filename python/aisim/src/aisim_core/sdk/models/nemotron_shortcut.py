@@ -136,14 +136,15 @@ class NemotronShortcutModel(BaseModel):
         Tensor parallelism shards the vocabulary, GDP mixers, attention Q/O,
         dense MLPs and shared experts; the single KV head, the indexer, the
         latent projections, router gates and norms are replicated; routed
-        experts split over MoE TP x EP. Routed experts are MXFP8 (one E8M0 scale
+        experts split over MoE TP x EP, sized for the EP rank holding the most
+        experts. Routed experts are MXFP8 (one E8M0 scale
         byte per ``MXFP8_BLOCK_SIZE`` weights) unless the checkpoint excludes
         that layer's experts; everything else is BF16. The vision tower is not
         loaded (language-model-only), and MTP weights are not counted.
         """
         cfg = self._shortcut
         tp = self.config.tp_size
-        expert_shards = (self.config.moe_tp_size or 1) * (self.config.moe_ep_size or 1)
+        moe_tp, moe_ep = self.config.moe_tp_size or 1, self.config.moe_ep_size or 1
         hidden = self._hidden_size
         streams = cfg.wide_residual_num_streams
         # VocabParallelEmbedding pads the vocabulary to 64 rows, then splits it.
@@ -164,7 +165,9 @@ class NemotronShortcutModel(BaseModel):
             + (2 * max(1, self._num_kv_heads // tp) * self._head_size + 2 * cfg.index_head_dim) * hidden * _BF16
         )
         mlp = 2 * hidden * self._inter_size * _BF16 // tp
-        expert_weights = self._num_experts * 2 * cfg.moe_latent_size * self._moe_inter_size // expert_shards
+        # An uneven EP split leaves some ranks one expert more; memory feasibility is set by those.
+        local_experts = -(-self._num_experts // moe_ep)
+        expert_weights = local_experts * 2 * cfg.moe_latent_size * self._moe_inter_size // moe_tp
         moe_rest = (
             (2 * cfg.moe_latent_size * hidden + cfg.moe_latent_size + self._num_experts * hidden) * _BF16
             + self._num_experts * _FP32  # router score-correction bias

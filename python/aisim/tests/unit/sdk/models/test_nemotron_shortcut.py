@@ -14,6 +14,7 @@ import pytest
 from aisim_core.sdk import common, utils
 from aisim_core.sdk import config as sdk_config
 from aisim_core.sdk.models import check_is_moe, get_model
+from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
 from aisim_core.sdk.models.nemotron_shortcut import OP_LEVEL_REFUSAL
 from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig
 
@@ -59,13 +60,13 @@ def model_path(tmp_path):
     return str(tmp_path)
 
 
-def _model(model_path, tp_size=1, moe_tp_size=1, moe_ep_size=1):
+def _model(model_path, tp_size=1, moe_tp_size=1, moe_ep_size=1, attention_dp_size=1):
     model_config = sdk_config.ModelConfig(
         tp_size=tp_size,
         pp_size=1,
         moe_tp_size=moe_tp_size,
         moe_ep_size=moe_ep_size,
-        attention_dp_size=1,
+        attention_dp_size=attention_dp_size,
         gemm_quant_mode=common.GEMMQuantMode.bfloat16,
         kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
     )
@@ -183,3 +184,66 @@ def test_tensor_parallel_shards_weights(model_path):
     tp1 = _model(model_path).get_resident_weights_bytes()
     tp2 = _model(model_path, tp_size=2, moe_tp_size=2).get_resident_weights_bytes()
     assert tp1 / 2 < tp2 < tp1
+
+
+def test_uneven_expert_parallelism_sizes_the_busiest_rank(model_path):
+    # Eight experts over EP3 leave three on the busiest rank: 3 x 1024 elements per MoE layer, not 8 x 1024 // 3.
+    bf16, per_expert, moe_layers = 2, 2 * 16 * 32, 2
+    expected = 264_608 - moe_layers * (8 - 3) * per_expert * bf16
+    assert expected == 244_128
+    assert _model(model_path, moe_ep_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
+
+
+# Every non-expert linear stays BF16 in a supported MXFP8 checkpoint; these wildcards exclude them.
+_NON_EXPERT_EXCLUSIONS = ["*mixer*", "*self_attn*", "*.mlp.*", "*latent_proj", "*shared_experts*"]
+
+
+def _mxfp8_model_path(tmp_path, exclusions, quant_algo="MXFP8"):
+    (tmp_path / "config.json").write_text(json.dumps(_raw_config()))
+    quantization = {"quant_algo": quant_algo, "exclude_modules": exclusions}
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": quantization}))
+    return str(tmp_path)
+
+
+def test_mxfp8_experts_add_one_e8m0_scale_per_block(tmp_path):
+    # Each MoE layer holds 8 x 1024 expert weights: one byte each plus one scale byte per 32, instead of two bytes.
+    expert_weights, moe_layers = 8 * 2 * 16 * 32, 2
+    mxfp8 = expert_weights + expert_weights // 32
+    expected = 264_608 - moe_layers * (expert_weights * 2 - mxfp8)
+    assert expected == 248_736
+    model = _model(_mxfp8_model_path(tmp_path, _NON_EXPERT_EXCLUSIONS))
+    assert model.get_resident_weights_bytes() == expected
+
+
+@pytest.mark.parametrize(
+    "expert_exclusions",
+    [
+        ["model.language_model.layers.1.moe.experts", "model.language_model.layers.4.moe.experts"],
+        ["moe.experts"],
+        ["*.moe.experts"],
+    ],
+    ids=["exact", "substring", "wildcard"],
+)
+def test_excluded_mxfp8_experts_stay_bf16(tmp_path, expert_exclusions):
+    model = _model(_mxfp8_model_path(tmp_path, _NON_EXPERT_EXCLUSIONS + expert_exclusions))
+    assert model.get_resident_weights_bytes() == 264_608
+
+
+def test_mxfp8_non_expert_linear_is_refused(tmp_path):
+    exclusions = [pattern for pattern in _NON_EXPERT_EXCLUSIONS if pattern != "*.mlp.*"]
+    with pytest.raises(ValueError, match=r"MXFP8 routed experts only; model\.language_model\.layers\.3\.mlp\.up_proj"):
+        _model(_mxfp8_model_path(tmp_path, exclusions))
+
+
+def test_other_quantization_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="BF16 or MXFP8 checkpoints"):
+        _model(_mxfp8_model_path(tmp_path, [], quant_algo="NVFP4"))
+
+
+def test_mxfp8_keeps_bf16_gemms_only_for_this_architecture():
+    raw_config = {"quant_algo": "mxfp8"}
+    assert (
+        _infer_quant_modes_from_raw_config(raw_config, ARCHITECTURE)["gemm_quant_mode"] is common.GEMMQuantMode.bfloat16
+    )
+    with pytest.raises(ValueError, match="Unsupported quant algorithm: mxfp8"):
+        _infer_quant_modes_from_raw_config(raw_config, "Qwen3ForCausalLM")
