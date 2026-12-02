@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Nemotron shortcut registration for fitted-estimator simulation.
+
+The config is synthetic and tiny: it exercises every layer kind with sizes
+chosen for hand-checkable arithmetic, not the geometry of a real checkpoint.
+"""
+
+import json
+
+import pytest
+
+from aisim_core.sdk import common, utils
+from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models.nemotron_shortcut import OP_LEVEL_REFUSAL
+from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig
+
+pytestmark = pytest.mark.unit
+
+ARCHITECTURE = "Nemotron4ForConditionalGeneration"
+# Two GDP layers, two attention layers, two MoE layers and one dense MLP layer.
+LAYER_TYPES = ["linear_attention", "shortcut_moe_gdp", "attn", "mlp", "shortcut_moe_attn"]
+
+
+def _text_config():
+    return {
+        "layer_types": list(LAYER_TYPES),
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 16,
+        "intermediate_size": 128,
+        "vocab_size": 100,
+        "max_position_embeddings": 4096,
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 32,
+        "gdp_num_heads": 2,
+        "gdp_num_groups": 2,
+        "gdp_key_head_dim": 8,
+        "gdp_head_dim": 8,
+        "gdp_conv_kernel": 4,
+        "gdp_num_householder": 2,
+        "moe_latent_size": 16,
+        "moe_shared_expert_intermediate_size": 32,
+        "wide_residual_num_streams": 2,
+    }
+
+
+def _raw_config():
+    return {"architectures": [ARCHITECTURE], "text_config": _text_config()}
+
+
+@pytest.fixture
+def model_path(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(_raw_config()))
+    return str(tmp_path)
+
+
+def _model(model_path, tp_size=1):
+    model_config = sdk_config.ModelConfig(
+        tp_size=tp_size,
+        pp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        attention_dp_size=1,
+        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
+    )
+    return get_model(model_path, model_config, "vllm")
+
+
+def test_architecture_parses_text_config():
+    assert common.ARCHITECTURE_TO_MODEL_FAMILY[ARCHITECTURE] == "NEMOTRONSHORTCUT"
+    info = utils._parse_hf_config_json(_raw_config())
+    assert (info["layers"], info["hidden_size"], info["n"], info["n_kv"], info["d"]) == (5, 64, 4, 1, 16)
+    assert (info["num_experts"], info["topk"], info["moe_inter_size"]) == (8, 2, 32)
+    cfg = info["extra_params"]
+    assert isinstance(cfg, NemotronShortcutConfig)
+    assert cfg.layer_types == tuple(LAYER_TYPES)
+    assert cfg.index_head_dim == 128
+    # Convolution: keys once plus once per step, values once per step: 8*2*(1+2) + 8*2*2.
+    assert cfg.gdp_conv_dim == 80
+    # Packed in_proj: gate (8*2), convolution inputs (80), betas and decay (2*(2+1)).
+    assert cfg.gdp_in_proj_rows == 102
+
+
+def test_full_attention_spelling_matches_attn():
+    # vLLM names the attention block "full_attention"; internal checkpoints spell it "attn".
+    layer_types = ["full_attention" if kind == "attn" else kind for kind in LAYER_TYPES]
+    from aisim_core.sdk.nemotron_shortcut import ATTENTION_LAYER_KINDS
+
+    cfg = NemotronShortcutConfig.from_text_config({**_text_config(), "layer_types": layer_types})
+    assert cfg.count(ATTENTION_LAYER_KINDS) == 2
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"layer_types": ["attn", "unknown"]}, "Unknown Nemotron shortcut layer types"),
+        ({"layer_types": []}, "non-empty layer_types"),
+        ({"num_hidden_layers": 4}, "num_hidden_layers must equal"),
+        ({"gdp_num_groups": 1}, "gdp_num_groups equal to gdp_num_heads"),
+        ({"gdp_head_dim": 0}, "gdp_head_dim must be a positive integer"),
+        ({"index_head_dim": 64}, "128-dim indexer"),
+    ],
+)
+def test_invalid_config_is_refused(change, message):
+    with pytest.raises(ValueError, match=message):
+        NemotronShortcutConfig.from_text_config({**_text_config(), **change})
+
+
+def test_op_level_timing_is_refused(model_path):
+    model = _model(model_path)
+    for phase in ("context_ops", "generation_ops"):
+        with pytest.raises(NotImplementedError) as error:
+            getattr(model, phase)
+        assert str(error.value) == OP_LEVEL_REFUSAL
+
+
+def test_attention_kv_elements_per_token(model_path):
+    # Two attention layers x (K and V) x one KV head x head_dim 16.
+    assert _model(model_path).get_kvcache_elements_per_token() == 2 * 2 * 1 * 16
+
+
+def test_resident_weights_bytes_bf16_tp1(model_path):
+    bf16, fp32, hidden, streams = 2, 4, 64, 2
+    # Untied embedding and head: vocabulary 100 padded to 128 rows.
+    embeddings = 2 * 128 * hidden * bf16
+    final = hidden * bf16 + streams * fp32
+    # GDP: in_proj (102 rows), out_proj (value dim 16), conv (80 x 4), norm (16); A_log and dt_bias in FP32.
+    gdp = (102 * hidden + hidden * 16 + 80 * 4 + 16) * bf16 + 2 * 2 * fp32
+    # Attention: Q and O (64 x 64); one KV head (2 x 16 rows) and the 128-dim indexer Q/K (2 x 128 rows).
+    attention = 2 * 64 * hidden * bf16 + (2 * 16 + 2 * 128) * hidden * bf16
+    mlp = 2 * hidden * 128 * bf16
+    # Eight routed experts, each two 16 x 32 latent matrices, BF16 here (no MXFP8 checkpoint).
+    experts = 8 * 2 * 16 * 32 * bf16
+    # Latent projections, latent norm, router gate; FP32 router bias; shared expert; two input norms.
+    moe_rest = (2 * 16 * hidden + 16 + 8 * hidden) * bf16 + 8 * fp32 + 2 * hidden * 32 * bf16 + 2 * hidden * bf16
+    norm = hidden * bf16
+    dense_streams, moe_streams = 3 * streams * fp32, 7 * streams * fp32
+    layers = [
+        norm + gdp + dense_streams,  # linear_attention
+        norm + gdp + experts + moe_rest + moe_streams,  # shortcut_moe_gdp
+        norm + attention + dense_streams,  # attn
+        norm + mlp + dense_streams,  # mlp
+        norm + attention + experts + moe_rest + moe_streams,  # shortcut_moe_attn
+    ]
+    expected = embeddings + final + sum(layers)
+    assert expected == 264_608
+    assert _model(model_path).get_resident_weights_bytes() == expected
+
+
+def test_tensor_parallel_shards_weights(model_path):
+    # TP2 halves the sharded parts; the single KV head, indexer and latent projections stay replicated.
+    tp1 = _model(model_path).get_resident_weights_bytes()
+    tp2 = _model(model_path, tp_size=2).get_resident_weights_bytes()
+    assert tp1 / 2 < tp2 < tp1

@@ -71,6 +71,7 @@ TEXT_CONFIG_WRAPPERS = frozenset(
         "Qwen3VLMoeForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "Mistral3ForConditionalGeneration",
+        "Nemotron4ForConditionalGeneration",
     }
 )
 
