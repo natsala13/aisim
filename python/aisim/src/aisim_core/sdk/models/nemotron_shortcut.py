@@ -139,7 +139,8 @@ class NemotronShortcutModel(BaseModel):
         experts split over MoE TP x EP, sized for the EP rank holding the most
         experts. Routed experts are MXFP8 (one E8M0 scale
         byte per ``MXFP8_BLOCK_SIZE`` weights) unless the checkpoint excludes
-        that layer's experts; everything else is BF16. The vision tower is not
+        that layer's experts, plus any storage the serving MoE kernel keeps per
+        ``ModelConfig.nemotron_shortcut_residency``; everything else is BF16. The vision tower is not
         loaded (language-model-only), and MTP weights are not counted.
         """
         cfg = self._shortcut
@@ -175,6 +176,9 @@ class NemotronShortcutModel(BaseModel):
             + 2 * hidden * cfg.moe_shared_expert_intermediate_size * _BF16 // tp
             + 2 * hidden * _BF16  # pre-MoE and shortcut input norms
         )
+        residency = self.config.nemotron_shortcut_residency
+        local_experts = self._num_experts // (self.config.moe_ep_size or 1)
+        kernel_storage = residency.extra_bytes(expert_weights // MXFP8_BLOCK_SIZE, local_experts) if residency else 0
         for index, kind in enumerate(cfg.layer_types):
             total += hidden * _BF16  # input norm
             total += gdp if kind in GDP_LAYER_KINDS else 0
@@ -182,7 +186,7 @@ class NemotronShortcutModel(BaseModel):
             total += mlp if kind in MLP_LAYER_KINDS else 0
             if kind in MOE_LAYER_KINDS:
                 if self._mxfp8 and not self._is_excluded(f"{_LAYERS}.{index}.moe.experts"):
-                    total += expert_weights + expert_weights // MXFP8_BLOCK_SIZE
+                    total += expert_weights + expert_weights // MXFP8_BLOCK_SIZE + kernel_storage
                 else:
                     total += expert_weights * _BF16
                 # Mixer and MoE residual connections plus the shortcut read.
