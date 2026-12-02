@@ -60,6 +60,8 @@ class NemotronShortcutConfig:
         layer_types = config.get("layer_types")
         if not isinstance(layer_types, list) or not layer_types:
             raise ValueError("Nemotron shortcut config needs a non-empty layer_types list")
+        if not all(isinstance(kind, str) for kind in layer_types):
+            raise ValueError("Nemotron shortcut layer_types entries must be strings")
         if unknown := sorted(set(layer_types) - LAYER_KINDS):
             raise ValueError(f"Unknown Nemotron shortcut layer types: {unknown}; known: {sorted(LAYER_KINDS)}")
         if config.get("num_hidden_layers") not in (None, len(layer_types)):

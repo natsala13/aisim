@@ -1547,6 +1547,11 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
             return False
         # 'E' in pattern means MoE layers are present
         return "E" in extra_params.hybrid_override_pattern
+    if family == "NEMOTRONSHORTCUT":
+        from aisim_core.sdk.nemotron_shortcut import MOE_LAYER_KINDS
+
+        extra_params = model_info.get("extra_params")
+        return isinstance(extra_params, common.NemotronShortcutConfig) and extra_params.count(MOE_LAYER_KINDS) > 0
     return False
 
 

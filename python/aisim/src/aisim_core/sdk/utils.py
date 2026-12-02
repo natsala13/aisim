@@ -1418,7 +1418,8 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
 
     layers = config.get("num_hidden_layers")
     if layers is None and architecture == "Nemotron4ForConditionalGeneration":
-        layers = len(config["layer_types"])
+        layer_types = config.get("layer_types")
+        layers = len(layer_types) if isinstance(layer_types, list) and layer_types else None
     if layers is None:
         layer_blocks = config.get("layers_block_type")
         if isinstance(layer_blocks, list):

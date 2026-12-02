@@ -13,7 +13,7 @@ import pytest
 
 from aisim_core.sdk import common, utils
 from aisim_core.sdk import config as sdk_config
-from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models import check_is_moe, get_model
 from aisim_core.sdk.models.nemotron_shortcut import OP_LEVEL_REFUSAL
 from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig
 
@@ -59,12 +59,12 @@ def model_path(tmp_path):
     return str(tmp_path)
 
 
-def _model(model_path, tp_size=1):
+def _model(model_path, tp_size=1, moe_tp_size=1, moe_ep_size=1):
     model_config = sdk_config.ModelConfig(
         tp_size=tp_size,
         pp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=1,
+        moe_tp_size=moe_tp_size,
+        moe_ep_size=moe_ep_size,
         attention_dp_size=1,
         gemm_quant_mode=common.GEMMQuantMode.bfloat16,
         kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
@@ -101,6 +101,7 @@ def test_full_attention_spelling_matches_attn():
     [
         ({"layer_types": ["attn", "unknown"]}, "Unknown Nemotron shortcut layer types"),
         ({"layer_types": []}, "non-empty layer_types"),
+        ({"layer_types": ["attn", {"kind": "mlp"}]}, "entries must be strings"),
         ({"num_hidden_layers": 4}, "num_hidden_layers must equal"),
         ({"gdp_num_groups": 1}, "gdp_num_groups equal to gdp_num_heads"),
         ({"gdp_head_dim": 0}, "gdp_head_dim must be a positive integer"),
@@ -110,6 +111,30 @@ def test_full_attention_spelling_matches_attn():
 def test_invalid_config_is_refused(change, message):
     with pytest.raises(ValueError, match=message):
         NemotronShortcutConfig.from_text_config({**_text_config(), **change})
+
+
+def test_missing_layer_types_without_layer_count_is_refused():
+    text_config = _text_config()
+    del text_config["layer_types"]
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        utils._parse_hf_config_json({"architectures": [ARCHITECTURE], "text_config": text_config})
+
+
+def test_moe_classification_follows_layer_types():
+    info = utils._parse_hf_config_json(_raw_config())
+    assert check_is_moe("", model_info=info)
+    dense = {**_text_config(), "layer_types": ["linear_attention", "attn", "mlp"]}
+    assert not check_is_moe(
+        "", model_info=utils._parse_hf_config_json({"architectures": [ARCHITECTURE], "text_config": dense})
+    )
+
+
+def test_omitted_moe_dimension_is_inferred(model_path):
+    # TP2 with EP1 and no MoE TP shards the routed experts over moe_tp 2, as an explicit moe_tp 2 does.
+    inferred = _model(model_path, tp_size=2, moe_tp_size=None)
+    assert inferred.config.moe_tp_size == 2
+    explicit = _model(model_path, tp_size=2, moe_tp_size=2)
+    assert inferred.get_resident_weights_bytes() == explicit.get_resident_weights_bytes()
 
 
 def test_op_level_timing_is_refused(model_path):
@@ -156,5 +181,5 @@ def test_resident_weights_bytes_bf16_tp1(model_path):
 def test_tensor_parallel_shards_weights(model_path):
     # TP2 halves the sharded parts; the single KV head, indexer and latent projections stay replicated.
     tp1 = _model(model_path).get_resident_weights_bytes()
-    tp2 = _model(model_path, tp_size=2).get_resident_weights_bytes()
+    tp2 = _model(model_path, tp_size=2, moe_tp_size=2).get_resident_weights_bytes()
     assert tp1 / 2 < tp2 < tp1
