@@ -284,7 +284,8 @@ pub enum ReplayRuntimeInput {
 #[serde(default, deny_unknown_fields)]
 pub struct RoundRobinComposition {
     pub session_affinity: bool,
-    /// How the disaggregated decode pool picks a request's attention-DP rank.
+    /// How the aggregated pool, or the disaggregated decode pool, picks a
+    /// request's attention-DP rank.
     pub load_balance_method: LoadBalanceMethod,
 }
 
@@ -326,12 +327,9 @@ impl ReplayComposition for RoundRobinComposition {
         dp_size: u32,
         topology: Vec<WorkerTopology>,
     ) -> AnyResult<Self::AggregatedPlacement> {
-        anyhow::ensure!(
-            self.load_balance_method == LoadBalanceMethod::RoundRobin,
-            "load_balance_method applies only to a disaggregated decode pool"
-        );
         Ok(AggregatedRoundRobinPlacement::new(dp_size, topology)
-            .with_session_affinity(self.session_affinity))
+            .with_session_affinity(self.session_affinity)
+            .with_token_balance(self.load_balance_method == LoadBalanceMethod::TotalTokens))
     }
 
     fn create_disaggregated_placements(

@@ -82,20 +82,26 @@ def test_round_robin_decode_keeps_the_default_placement():
     assert runtime.execution_spec["spec"]["adapters"]["placement"]["config"] is None
 
 
-def test_load_balance_method_is_a_disaggregated_decode_setting():
-    with pytest.raises(ValueError, match="only for the disaggregated decode role"):
+def test_load_balance_method_is_an_aggregated_or_decode_setting():
+    with pytest.raises(ValueError, match="and the disaggregated decode role"):
         CorePredictionConfig.model_validate(_public(prefill={"load_balance_method": "total_tokens"}))
     aggregated = _public()
     aggregated["engine"]["mode"] = "aggregated"
     aggregated["engine"]["workers"] = {"aggregated": _worker(load_balance_method="total_tokens")}
-    with pytest.raises(ValueError, match="only for the disaggregated decode role"):
-        CorePredictionConfig.model_validate(aggregated)
+    CorePredictionConfig.model_validate(aggregated)
 
 
 def test_replay_spec_rejects_load_balance_method_outside_decode():
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(_public()))
     spec.backend_deployment.prefill_engine_args["load_balance_method"] = "total_tokens"
-    with pytest.raises(ValueError, match="applies only to the decode role"):
+    with pytest.raises(ValueError, match="applies only to the aggregated and decode roles"):
+        EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
+
+
+def test_replay_spec_rejects_non_boolean_session_affinity():
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(_public()))
+    spec.backend_deployment.prefill_engine_args["session_affinity"] = 0
+    with pytest.raises(ValueError, match="prefill session_affinity must be a boolean, got 0"):
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
 
 

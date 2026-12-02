@@ -182,9 +182,14 @@ class SchedulerPredictionConfig(StrictModel):
     load_balance_method: Literal["round_robin", "total_tokens"] = Field(
         default="round_robin",
         description=(
-            "SGLang PD decode only: how a request picks its attention-DP rank (SGLang --load-balance-method). "
-            "total_tokens sends it to the rank holding the fewest tokens; round_robin takes ranks in turn."
+            "Aggregated workers and SGLang PD decode: how a request picks its attention-DP rank (SGLang "
+            "--load-balance-method). total_tokens sends it to the rank holding the fewest tokens; round_robin takes "
+            "ranks in turn."
         ),
+    )
+    session_affinity: StrictBool = Field(
+        default=False,
+        description="Aggregated workers only: keep each session on the attention-DP rank of its first request.",
     )
     launch: PassLaunchConfig | None = Field(
         default=None,
@@ -1919,7 +1924,6 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
-            ("load_balance_method", "sglang", "round_robin"),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
@@ -1929,12 +1933,16 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
-        if worker.scheduler.load_balance_method != "round_robin" and (
-            role != "decode" or engine.mode != "disaggregated"
-        ):
-            raise ValueError(
-                f"workers.{role}.scheduler.load_balance_method is supported only for the disaggregated decode role"
-            )
+        if worker.scheduler.load_balance_method != "round_robin" and role != "aggregated":
+            if engine.backend != "sglang":
+                raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for backend=sglang")
+            if role != "decode" or engine.mode != "disaggregated":
+                raise ValueError(
+                    f"workers.{role}.scheduler.load_balance_method is supported only for aggregated workers "
+                    "and the disaggregated decode role"
+                )
+        if worker.scheduler.session_affinity and role != "aggregated":
+            raise ValueError(f"workers.{role}.scheduler.session_affinity is supported only for aggregated workers")
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:

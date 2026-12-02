@@ -118,6 +118,11 @@ pub struct AggregatedRoundRobinPlacement<Events: EngineEventBatch> {
     hints: AuthoredKvHintSources,
     events: PhantomData<Events>,
     session_pins: SessionPins,
+    /// `total_tokens`: tokens and requests each scheduler holds, booked at
+    /// placement and released at `request_terminal`.
+    token_balance: bool,
+    loads: FxHashMap<usize, TokenBudget>,
+    booked: FxHashMap<Uuid, (usize, usize)>,
 }
 
 impl<Events: EngineEventBatch> AggregatedRoundRobinPlacement<Events> {
@@ -135,12 +140,22 @@ impl<Events: EngineEventBatch> AggregatedRoundRobinPlacement<Events> {
                 .collect(),
             events: PhantomData,
             session_pins: SessionPins::default(),
+            token_balance: false,
+            loads: FxHashMap::default(),
+            booked: FxHashMap::default(),
         }
     }
 
     /// Pin each session to its first selected scheduler until that worker retires.
     pub fn with_session_affinity(mut self, enabled: bool) -> Self {
         self.session_pins = SessionPins(enabled.then(FxHashMap::default));
+        self
+    }
+
+    /// Place each unpinned request on the scheduler holding the fewest tokens
+    /// placed and not yet finished; ties use request count then scheduler order.
+    pub fn with_token_balance(mut self, enabled: bool) -> Self {
+        self.token_balance = enabled;
         self
     }
 }
@@ -169,7 +184,10 @@ where
             request.preferred_dp_rank(),
             &self.workers,
         )?;
-        let scheduler_id = if let Some(scheduler) = pinned {
+        let balanced = (self.token_balance && request.preferred_dp_rank().is_none())
+            .then(|| least_loaded(&self.workers, &self.loads))
+            .flatten();
+        let scheduler_id = if let Some(scheduler) = pinned.or(balanced) {
             scheduler
         } else {
             self.counter.next(
@@ -185,6 +203,13 @@ where
         };
         if pinned.is_none() {
             self.session_pins.insert(session_id, scheduler_id);
+        }
+        if self.token_balance {
+            let tokens = request.load_tokens();
+            self.booked.insert(request_id, (scheduler_id, tokens));
+            let budget = self.loads.entry(scheduler_id).or_default();
+            budget.tokens += tokens;
+            budget.requests += 1;
         }
         let kv_hints = self
             .hints
@@ -213,7 +238,13 @@ where
     }
 
     #[inline]
-    fn request_terminal(&mut self, _request_id: Uuid, _now_ms: f64) -> Result<Vec<Placement>> {
+    fn request_terminal(&mut self, request_id: Uuid, _now_ms: f64) -> Result<Vec<Placement>> {
+        if let Some((scheduler_id, tokens)) = self.booked.remove(&request_id)
+            && let Some(budget) = self.loads.get_mut(&scheduler_id)
+        {
+            budget.tokens -= tokens;
+            budget.requests -= 1;
+        }
         Ok(Vec::new())
     }
 
@@ -267,6 +298,17 @@ struct TokenBudget {
 }
 
 const LOAD_REFRESH_MS: f64 = 20.0;
+
+/// SGLang DPBudget: the scheduler with the fewest tokens, then requests, then lowest id.
+fn least_loaded(
+    workers: &BTreeMap<usize, Vec<usize>>,
+    loads: &FxHashMap<usize, TokenBudget>,
+) -> Option<usize> {
+    workers.values().flatten().copied().min_by_key(|id| {
+        let load = loads.get(id).copied().unwrap_or_default();
+        (load.tokens, load.requests, *id)
+    })
+}
 
 #[derive(Debug)]
 pub struct PoolRoundRobinPlacement<Events: EngineEventBatch> {
@@ -379,13 +421,7 @@ where
             }
             let index = self.next % active_count;
             let balanced = (self.token_balance && preferred_dp_rank.is_none())
-                .then(|| {
-                    // SGLang DPBudget: tokens, then request count, then rank order.
-                    self.workers.values().flatten().copied().min_by_key(|id| {
-                        let load = self.loads.get(id).copied().unwrap_or_default();
-                        (load.tokens, load.requests, *id)
-                    })
-                })
+                .then(|| least_loaded(&self.workers, &self.loads))
                 .flatten();
             let scheduler_id = if let Some(id) = balanced {
                 Some(id)

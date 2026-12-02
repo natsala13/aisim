@@ -1253,10 +1253,16 @@ def _worker_engine_args(
     if cache.hicache is not None:
         payload.setdefault("sglang", {})["hicache"] = cache.hicache.model_dump(mode="json")
     if worker.scheduler.load_balance_method != "round_robin":
-        if role != "decode":
-            raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for the decode role")
-        # Replay-only: the runner moves it to the decode pool's placement.
+        if role not in ("aggregated", "decode"):
+            raise ValueError(
+                f"workers.{role}.scheduler.load_balance_method is supported only for the aggregated and decode roles"
+            )
+        # Replay-only: the runner moves it to the aggregated or decode pool's placement.
         payload["load_balance_method"] = worker.scheduler.load_balance_method
+    if worker.scheduler.session_affinity:
+        if role != "aggregated":
+            raise ValueError(f"workers.{role}.scheduler.session_affinity is supported only for the aggregated role")
+        payload["session_affinity"] = True
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
             payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms
