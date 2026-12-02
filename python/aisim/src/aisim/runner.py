@@ -1564,7 +1564,10 @@ def _materialize_engine_role(
         raise ValueError(
             f"{role} load_balance_method={load_balance_method!r} applies only to the aggregated and decode roles"
         )
-    if role_config.pop("session_affinity", None) and role != "aggregated":
+    session_affinity = role_config.pop("session_affinity", None)
+    if session_affinity is not None and not isinstance(session_affinity, bool):
+        raise ValueError(f"{role} session_affinity must be a boolean, got {session_affinity!r}")
+    if session_affinity and role != "aggregated":
         raise ValueError(f"{role} session_affinity applies only to the aggregated role")
     model = role_config.pop("aic_model_path", None)
     system = role_config.pop("aic_system", None)
