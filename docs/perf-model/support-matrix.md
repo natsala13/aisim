@@ -66,7 +66,8 @@ Nemotron shortcut checkpoints that declare `Nemotron4ForConditionalGeneration`
 the layer kinds — gated delta product (GDP) mixers, sparse attention with a
 128-dim indexer, dense MLP and shortcut latent MoE — and computes attention
 KV per token and resident weights on one rank, with routed experts in BF16
-or MXFP8. It has no operation graph: `op_level` estimation is refused, so
+or MXFP8 as the checkpoint declares them; the configured `moe_quant_mode` does
+not change resident weights. It has no operation graph: `op_level` estimation is refused, so
 time Nemotron shortcut with `fpm_regression` or `fpm_learned`. GDP state-cache
 geometry is not derived; set the state cache size explicitly, covering both
 the GDP state and the sparse-attention indexer cache. Vision and
