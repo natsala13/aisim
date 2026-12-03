@@ -4,8 +4,10 @@
 """Nemotron shortcut (vLLM ``nemotron_shortcut``).
 
 The entry gives AISimulate what it cannot time: attention KV per token and the
-resident weights (for memory-derived capacity). It refuses op-level timing;
-time it with a fitted estimator.
+resident weights (for memory-derived capacity). By default it refuses op-level
+timing; time it with a fitted estimator. The explicit ``nemotron_shortcut_graph``
+policy exposes an incomplete source-ordered graph for inspection; its missing
+scopes still refuse full timing.
 
 Adapted from vLLM (Apache-2.0) at 418af607309d819bf091229bcc3d8ca8e5ce007f,
 modified to describe the layers without building them:
@@ -100,10 +102,11 @@ class NemotronShortcutModel(BaseModel):
                             f"{_LAYERS}.{index}.{name} is quantized in this checkpoint"
                         )
 
-    # No op-level graph: BaseModel may assign empty op lists; any read or non-empty write refuses.
+    # Default refusal: BaseModel may assign empty op lists; any read or non-empty write refuses.
+    # The opt-in graph exposes source order without timing qualification.
     @property
     def context_ops(self):
-        raise NotImplementedError(OP_LEVEL_REFUSAL)
+        return self._ordered_ops("prefill")
 
     @context_ops.setter
     def context_ops(self, ops) -> None:
@@ -112,18 +115,48 @@ class NemotronShortcutModel(BaseModel):
 
     @property
     def generation_ops(self):
-        raise NotImplementedError(OP_LEVEL_REFUSAL)
+        return self._ordered_ops("decode")
 
     @generation_ops.setter
     def generation_ops(self, ops) -> None:
         if ops:
             raise NotImplementedError(OP_LEVEL_REFUSAL)
 
+    def _ordered_ops(self, phase):
+        policy = getattr(self.config, "nemotron_shortcut_graph", None)
+        if policy is None:
+            raise NotImplementedError(OP_LEVEL_REFUSAL)
+        from aisim_core.sdk.nemotron_shortcut_graph import build_occurrences
+
+        cache = self.__dict__.setdefault("_ordered_graph_ops", {})
+        if phase not in cache:
+            cache[phase] = build_occurrences(self, phase, policy)
+        return cache[phase]
+
     def _is_excluded(self, module: str) -> bool:
         """vLLM's ModelOpt rule: an exact name, a substring of the module name, or a wildcard."""
         return module in self._excluded_names or any(
             pattern in module or fnmatch(module, pattern) for pattern in self._excluded
         )
+
+    def _require_ungraphed_cache(self):
+        if self.config.nemotron_shortcut_graph is not None:
+            raise ValueError(
+                "Nemotron shortcut source graph does not qualify cache capacity; GDP/indexer allocator and "
+                "non-weight overhead require their explicit runtime contract"
+            )
+
+    def get_kvcache_bytes_per_sequence(self, seq_len):
+        self._require_ungraphed_cache()
+        return super().get_kvcache_bytes_per_sequence(seq_len)
+
+    def get_kvcache_max_tokens(self, kv_budget_bytes):
+        self._require_ungraphed_cache()
+        return super().get_kvcache_max_tokens(kv_budget_bytes)
+
+    def get_kvcache_batch_capacity(self, kv_budget_bytes, max_batch_size):
+        self._require_ungraphed_cache()
+        return super().get_kvcache_batch_capacity(kv_budget_bytes, max_batch_size)
 
     def get_kvcache_elements_per_token(self) -> int:
         # Attention KV only; GDP states and the indexer are sized by the state cache.

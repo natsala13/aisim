@@ -1187,7 +1187,16 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
+    fn require_priced_graph(&self) -> Result<(), AicError> {
+        if self.has_nemotron_shortcut_graph() {
+            return Err(crate::operators::nemotron_shortcut_graph::unsupported(
+                "full graph has unresolved scopes; no timing or capacity query is supported",
+            ));
+        }
+        Ok(())
+    }
     fn require_common_profile(&self) -> Result<(), AicError> {
+        self.require_priced_graph()?;
         if self.legacy_profile {
             return Err(crate::operators::measured_composite::invalid(
                 "common forward-pass and mixed queries require execution profile schema_version 2; requalify the query coordinates and update the profile pin",
@@ -1288,6 +1297,12 @@ impl Engine {
             .as_ref()
             .and_then(|s| s.nextn)
             .unwrap_or(0);
+        crate::operators::nemotron_shortcut_graph::validate_wire(&spec)?;
+        crate::operators::nemotron_shortcut_graph::validate_graph(
+            &spec.context_ops,
+            &spec.generation_ops,
+            nextn,
+        )?;
         super::readiness::validate_glm53_kv(
             &db,
             spec.context_ops.iter().chain(&spec.generation_ops),
@@ -1937,6 +1952,28 @@ impl Engine {
         &self.spec_sha256
     }
 
+    pub fn has_nemotron_shortcut_graph(&self) -> bool {
+        matches!(
+            self.context_ops.first(),
+            Some(Op::NemotronShortcutOccurrence(_))
+        )
+    }
+    pub fn nemotron_shortcut_graph_report(
+        &self,
+    ) -> Result<crate::operators::nemotron_shortcut_graph::NemotronShortcutGraphReport, AicError>
+    {
+        crate::operators::nemotron_shortcut_graph::report(&self.context_ops, &self.generation_ops)
+    }
+    pub fn nemotron_shortcut_workload_report(
+        &self,
+        shape: &crate::operators::phase_scoped::PhaseWorkload,
+    ) -> Result<serde_json::Value, AicError> {
+        crate::operators::nemotron_shortcut_graph::workload_report(
+            &self.context_ops,
+            &self.generation_ops,
+            shape,
+        )
+    }
     /// Shared perf database handle.
     pub fn database(&self) -> &Arc<PerfDatabase> {
         &self.db
@@ -2009,6 +2046,7 @@ impl Engine {
         mode: StaticMode,
         stride: u32,
     ) -> Result<StaticResult, AicError> {
+        self.require_priced_graph()?;
         if runtime.beam_width != 1 {
             self.reject_full_round_surface("beam-search static phases")?;
         }
@@ -2202,6 +2240,7 @@ impl Engine {
     /// Thin shim over [`Self::run_static`] with `mode=Context` (osl is
     /// irrelevant for the context phase, so it is fixed at 1).
     pub fn predict_prefill_latency(&self, bs: u32, isl: u32, prefix: u32) -> Result<f64, AicError> {
+        self.require_priced_graph()?;
         self.predict_prefill_latency_with_coverage(bs, isl, prefix, None)
     }
 
@@ -2259,6 +2298,7 @@ impl Engine {
         total_prefill_tokens: u32,
         total_kv_read_tokens: u32,
     ) -> Result<f64, AicError> {
+        self.require_priced_graph()?;
         self.predict_prefill_latency_total_with_coverage(
             batch_size,
             total_prefill_tokens,
@@ -2370,6 +2410,7 @@ impl Engine {
     /// `mode=Generation`. Mocker passes `osl=2` (one decode step at
     /// `s = isl + 1`).
     pub fn predict_decode_latency(&self, bs: u32, isl: u32, osl: u32) -> Result<f64, AicError> {
+        self.require_priced_graph()?;
         let rt = RuntimeConfig {
             batch_size: bs,
             isl,
@@ -2390,6 +2431,7 @@ impl Engine {
         batch_size: u32,
         total_past_kv_tokens: u32,
     ) -> Result<f64, AicError> {
+        self.require_priced_graph()?;
         self.predict_decode_latency_total_with_coverage(batch_size, total_past_kv_tokens, None)
     }
 
@@ -2467,6 +2509,7 @@ impl Engine {
     /// Highest decode KV-read total covered by a compiled FPM engine.
     /// Op-level engines return `None`.
     pub fn fpm_decode_kv_ceiling(&self) -> Result<Option<u32>, AicError> {
+        self.require_priced_graph()?;
         let Some((_prefill, decode)) = self.fpm_ops() else {
             return Ok(None);
         };
@@ -2529,6 +2572,7 @@ impl Engine {
         seq_imbalance_correction_scale: f64,
         gen_seq_imbalance_correction_scale: f64,
     ) -> Result<f64, AicError> {
+        self.require_priced_graph()?;
         Ok(self.mixed_step_breakdown(
             ctx_tokens,
             gen_tokens,
@@ -2557,6 +2601,7 @@ impl Engine {
         seq_imbalance_correction_scale: f64,
         gen_seq_imbalance_correction_scale: f64,
     ) -> Result<[f64; 4], AicError> {
+        self.require_priced_graph()?;
         self.mixed_step_breakdown_with(
             ctx_tokens,
             gen_tokens,
@@ -2948,6 +2993,7 @@ impl Engine {
         osl: u32,
         gen_seq_imbalance_correction_scale: f64,
     ) -> Result<f64, AicError> {
+        self.require_priced_graph()?;
         self.check_profile_phase(false)?;
         self.reject_full_round_surface("mean-context static decode steps")?;
         if gen_tokens == 0 {
@@ -3259,6 +3305,7 @@ impl Engine {
         mode: StaticMode,
         stride: u32,
     ) -> Result<(Vec<PerOpValue>, Vec<PerOpValue>), AicError> {
+        self.require_priced_graph()?;
         let (context, generation, _, _) = self.run_static_per_op_impl(runtime, mode, stride)?;
         Ok((
             strip_per_op_metadata(context),
@@ -3405,6 +3452,7 @@ impl Engine {
         seq_imbalance_correction_scale: f64,
         gen_seq_imbalance_correction_scale: f64,
     ) -> Result<(Vec<PerOpValue>, Vec<PerOpValue>, Vec<PerOpValue>), AicError> {
+        self.require_priced_graph()?;
         let ((shared, context_attention, decode_attention), _) = self
             .mixed_step_breakdown_per_op_impl(
                 ctx_tokens,
@@ -3556,6 +3604,7 @@ impl Engine {
         osl: u32,
         gen_seq_imbalance_correction_scale: f64,
     ) -> Result<Vec<PerOpValue>, AicError> {
+        self.require_priced_graph()?;
         self.decode_step_per_op_impl(gen_tokens, isl, osl, gen_seq_imbalance_correction_scale)
             .map(strip_per_op_metadata)
     }
@@ -3614,6 +3663,7 @@ impl Engine {
         seq_imbalance_correction_scale: f64,
         x_override: Option<u32>,
     ) -> Result<Vec<PerOpValue>, AicError> {
+        self.require_priced_graph()?;
         self.check_profile_phase(true)?;
         self.reject_full_round_surface("per-operation context queries")?;
         let mut out = PerOpFold::new("context");
@@ -3650,6 +3700,7 @@ impl Engine {
         prefix: u32,
         x_override: Option<u32>,
     ) -> Result<Vec<PerOpValue>, AicError> {
+        self.require_priced_graph()?;
         self.check_profile_phase(false)?;
         self.reject_full_round_surface("per-operation generation queries")?;
         let mut out = PerOpFold::new("generation");
@@ -3690,6 +3741,7 @@ impl Engine {
         imbalance_correction_scale: f64,
         x_override: Option<u32>,
     ) -> Result<Vec<PerOpValue>, AicError> {
+        self.require_priced_graph()?;
         self.check_profile_phase(is_context)?;
         self.reject_full_round_surface("ad-hoc operation queries")?;
         let ops: Vec<Op> = serde_json::from_str(ops_json).map_err(|e| {
@@ -3740,6 +3792,7 @@ impl Engine {
         imbalance_correction_scale: f64,
         visual_block_upper_triangle: bool,
     ) -> Result<Vec<PerOpValue>, AicError> {
+        self.require_priced_graph()?;
         self.check_profile_phase(true)?;
         self.reject_full_round_surface("ad-hoc attention kernel queries")?;
         if visual_block_upper_triangle && prefix != 0 {
@@ -3796,6 +3849,7 @@ impl Engine {
         imbalance_correction_scale: f64,
         x_override: Option<u32>,
     ) -> Result<Vec<PerOpSolValue>, AicError> {
+        self.require_priced_graph()?;
         self.check_profile_phase(is_context)?;
         self.reject_full_round_surface("SOL operation queries")?;
         let ops: Vec<Op> = serde_json::from_str(ops_json).map_err(|e| {
@@ -3853,6 +3907,7 @@ impl Engine {
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
     ) -> Result<f64, AicError> {
+        self.require_priced_graph()?;
         self.forward_pass_time_ms_with_coverage(metrics_by_rank, None)
     }
 

@@ -980,6 +980,30 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
+            // Source-only append: no measured or invented timing belongs here.
+            OpSpec::NemotronShortcutOccurrence(
+                crate::operators::nemotron_shortcut_graph::NemotronShortcutOccurrence {
+                    name: "source_only".into(),
+                    layer: Some(0),
+                    phase: crate::operators::phase_scoped::PhaseRole::Decode,
+                    family: "gdp".into(),
+                    after_submission: vec![],
+                    owned_atoms: vec!["layer0.gdp".into()],
+                    dimensions: Default::default(),
+                    precision: "bf16".into(),
+                    returns_deferred_staged_handle: false,
+                    config_sha256: "config".into(),
+                    model_source_sha256: "model".into(),
+                    runtime_id: "runtime".into(),
+                    attention_tp: 4,
+                    attention_dp: 4,
+                    expert_ep: 16,
+                    expert_tp: 1,
+                    dp_rank: 0,
+                    tp_ranks: vec![0, 1, 2, 3],
+                    unresolved: vec!["unmeasured".into()],
+                },
+            ),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1031,6 +1055,7 @@ pub(crate) mod tests {
                 | OpSpec::Glm53Ffn(_)
                 | OpSpec::Glm53Primitive(_)
                 | OpSpec::MeasuredComposite(_)
+                | OpSpec::NemotronShortcutOccurrence(_)
                 | OpSpec::Dsv41Linear(_)
                 | OpSpec::AfdTransfer(_)
                 | OpSpec::AfdFAllGather(_)
@@ -1165,13 +1190,19 @@ pub(crate) mod tests {
             all_op_variants()
                 .iter()
                 .skip(47)
+                .take(4)
                 .map(index_of)
                 .collect::<Vec<_>>(),
             vec![47, 48, 49, 50],
             "AFD appended indices moved"
         );
         assert_eq!(
+            index_of(all_op_variants().last().unwrap()),
             51,
+            "NemotronShortcutOccurrence index moved"
+        );
+        assert_eq!(
+            52,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

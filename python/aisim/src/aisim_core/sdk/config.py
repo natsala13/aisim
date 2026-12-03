@@ -77,6 +77,8 @@ class ModelConfig:
     Model configuration.
     """
 
+    nemotron_shortcut_graph: dict | None = field(default=None, kw_only=True)
+
     dcp_size: int | None = field(default=None, kw_only=True)
     fpm_config: FpmCompileConfig | None = field(default=None, kw_only=True)
     tp_size: int = 1

@@ -783,6 +783,14 @@ class RustForwardPassPerfModel:
         """
         self._inner.save_online_checkpoint(os.fspath(path))
 
+    def nemotron_shortcut_graph_report(self) -> dict[str, Any]:
+        """Inspect compiled Nemotron shortcut occurrences; no timing or memory prediction."""
+        return json.loads(self._inner.nemotron_shortcut_graph_report())
+
+    def nemotron_shortcut_workload_report(self, workload: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate explicit phase geometry and report unresolved active occurrences."""
+        return json.loads(self._inner.nemotron_shortcut_workload_report(_json_dumps(workload)))
+
     def estimate_forward_pass_time_ms(
         self, metrics: dict[str, Any] | list[dict[str, Any]], *, draft_length: int | None = None
     ) -> float | None:

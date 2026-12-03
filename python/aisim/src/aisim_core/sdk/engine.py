@@ -415,6 +415,12 @@ def _engine_config_dict(
         "tolerate_dirless_version": bool(getattr(database, "dirless_next_load", False)),
         "extra": _memory_identity_extra(cfg),
     }
+    if getattr(cfg, "nemotron_shortcut_graph", None) is not None:
+        # This graph uses explicit per-occurrence precision. Generic MoE and
+        # attention dtype enums cannot represent this mixed-precision deployment.
+        engine["moe_dtype"] = None
+        engine["activation_dtype"] = None
+        engine["extra"]["nemotron_shortcut_graph"] = json.dumps(cfg.nemotron_shortcut_graph, sort_keys=True)
     # SpeculativeConfig (flattened, Option<>): emit nextn at the top level
     # when MTP is active. When inactive, omit it so the
     # flattened Option deserializes to None.
@@ -506,6 +512,7 @@ def compile_engine(
     strict_provenance: bool | None = None,
     fpm_parquet_path: str | None = None,
     encoder_parallel: str | None = None,
+    nemotron_shortcut_graph: dict | None = None,
 ) -> bytes:
     """Compile a model into bincoded ``EngineSpec`` bytes.
 
@@ -739,6 +746,7 @@ def compile_engine(
         resolve_sglang_mla_compute(
             model_config, model_path, backend, literal_version, load_system_spec(system, systems_path)
         )
+    model_config.nemotron_shortcut_graph = nemotron_shortcut_graph
     if (
         backend == "trtllm"
         and model_config.forward_model != "fpm"

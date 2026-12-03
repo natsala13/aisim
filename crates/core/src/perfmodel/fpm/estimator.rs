@@ -560,6 +560,9 @@ fn invalid_mixed_composition(reason: &str) -> AicError {
 #[serde(default, deny_unknown_fields)]
 pub struct OpLevelConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub nemotron_shortcut_graph:
+        Option<crate::operators::nemotron_shortcut_graph::NemotronShortcutGraphPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_profile: Option<crate::perfmodel::execution_profile::ExecutionProfileSelection>,
 }
 

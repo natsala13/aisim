@@ -525,6 +525,7 @@ enum ForwardPassPerfMode {
 
 impl ForwardPassPerfModel {
     fn validate_speculative_reference(&self) -> Result<(), AicError> {
+        self.require_complete_graph()?;
         // Path 2: measured complete SD rounds price speculation themselves.
         if matches!(&self.mode,
             ForwardPassPerfMode::Native { engine, .. } if engine.is_measured_speculative_round())
@@ -872,6 +873,41 @@ impl ForwardPassPerfModel {
         Self::select(config, registered)
     }
 
+    fn require_complete_graph(&self) -> Result<(), AicError> {
+        if let ForwardPassPerfMode::Native { engine, .. } = &self.mode {
+            if engine.has_nemotron_shortcut_graph() {
+                return Err(crate::operators::nemotron_shortcut_graph::unsupported(
+                    "full prediction unavailable: ordered graph has unresolved serving scopes; no child/DP alternatives may be summed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Source-bound structure and missing scopes, never a latency prediction.
+    pub fn nemotron_shortcut_graph_report(
+        &self,
+    ) -> Result<crate::operators::nemotron_shortcut_graph::NemotronShortcutGraphReport, AicError>
+    {
+        let ForwardPassPerfMode::Native { engine, .. } = &self.mode else {
+            return Err(crate::operators::nemotron_shortcut_graph::unsupported(
+                "native graph required",
+            ));
+        };
+        engine.nemotron_shortcut_graph_report()
+    }
+    pub fn nemotron_shortcut_workload_report(
+        &self,
+        shape: &crate::operators::phase_scoped::PhaseWorkload,
+    ) -> Result<serde_json::Value, AicError> {
+        let ForwardPassPerfMode::Native { engine, .. } = &self.mode else {
+            return Err(crate::operators::nemotron_shortcut_graph::unsupported(
+                "native graph required",
+            ));
+        };
+        engine.nemotron_shortcut_workload_report(shape)
+    }
+
     /// Select one estimator for a resolved configuration.
     fn select(
         config: ForwardPassPerfModelConfig,
@@ -1103,6 +1139,7 @@ impl ForwardPassPerfModel {
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
     ) -> Result<Option<f64>, AicError> {
+        self.require_complete_graph()?;
         if let Some(prediction) = self.mixed_expert_prediction(metrics_by_rank, false)? {
             return Ok(prediction.estimate.latency_ms);
         }
@@ -1280,6 +1317,7 @@ impl ForwardPassPerfModel {
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
     ) -> Result<crate::ForwardPassEstimate, AicError> {
+        self.require_complete_graph()?;
         if let Some(prediction) = self.mixed_expert_prediction(metrics_by_rank, true)? {
             return Ok(prediction.estimate);
         }
@@ -1710,6 +1748,10 @@ impl ForwardPassPerfModel {
                 }
             }
         };
+        if matches!(&self.mode, ForwardPassPerfMode::Native { engine, .. } if engine.has_nemotron_shortcut_graph())
+        {
+            diagnostics.readiness = ForwardPassPerfReadiness::UnsupportedConfig;
+        }
         if let Some(mixed) = &self.mixed_composition {
             let value = self
                 .mixed_composition_diagnostics()
@@ -1722,6 +1764,7 @@ impl ForwardPassPerfModel {
     }
 
     fn require_tunable(&self) -> Result<(), AicError> {
+        self.require_complete_graph()?;
         if self.snapshot_tuning == Some(StateSnapshotTuning::Reject) {
             return Err(AicError::InvalidEngineConfig(
                 "this model was restored from a state snapshot with estimator_config.state_snapshot.on_tune='reject'; \
@@ -2552,6 +2595,10 @@ impl ForwardPassPerfModel {
     }
 
     pub(crate) fn native_engine(&self) -> Option<Arc<Engine>> {
+        if matches!(&self.mode, ForwardPassPerfMode::Native { engine, .. } if engine.has_nemotron_shortcut_graph())
+        {
+            return None;
+        }
         match &self.mode {
             ForwardPassPerfMode::Native { engine, .. } => Some(Arc::clone(engine)),
             ForwardPassPerfMode::Regression { .. }
@@ -2699,7 +2746,16 @@ fn build_native_candidate(
         // root, so a snapshot can prove which data the model loaded.
         let fingerprint = super::snapshot::perf_db::loaded(&root, &config.system, fpm_parquet);
         match build_engine_via_python(config, &root).and_then(|engine| {
-            engine.validate_forward_pass_readiness(config.worker_type)?;
+            if config
+                .estimator_config
+                .op_level
+                .nemotron_shortcut_graph
+                .is_some()
+            {
+                engine.nemotron_shortcut_graph_report()?;
+            } else {
+                engine.validate_forward_pass_readiness(config.worker_type)?;
+            }
             Ok(engine)
         }) {
             Ok(engine) => return Ok((engine, root, fingerprint)),

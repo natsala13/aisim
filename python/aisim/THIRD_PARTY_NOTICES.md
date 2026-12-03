@@ -3163,3 +3163,20 @@ Upstream license: https://github.com/vllm-project/vllm/blob/418af607309d819bf091
 
 Modified by NVIDIA to describe the configuration and resident weights without
 building layers; no GPU implementation or measured timing is copied.
+
+## vLLM Nemotron shortcut source-order graph
+
+`python/aisim/src/aisim_core/sdk/nemotron_shortcut_graph.py` and
+`crates/core/src/perfmodel/operators/nemotron_shortcut_graph.rs` describe the
+submission order, call boundaries and sampling row selection of a vLLM model
+source at immutable revision `a482f4494766600417ad79f4062d3d7402803f2f`.
+Upstream project: https://github.com/vllm-project/vllm. This revision is not a
+public upstream commit; it is identified by its installed-source snapshots: the
+model file (SHA256
+`7970d5d688547e7e6b0a89a387551b4835563e48067075866c23221c2652a170`) and
+`vllm/v1/worker/gpu/model_runner.py` (SHA256
+`04ad516ab6dd3ac59f704c0d39654078db86f1605057a5c641642b754a7c5c39`).
+Copyright contributors to the vLLM project. Apache-2.0 (included in `LICENSE`).
+
+Modified by NVIDIA to describe source submission order with unresolved typed
+occurrences; no GPU implementation or measured timing is copied into the graph.

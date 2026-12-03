@@ -361,6 +361,13 @@ impl AicEngine {
         let engine =
             Python::attach(|py| py.detach(|| Engine::from_spec_bytes(bytes, &systems_root)))
                 .map_err(aic_to_py)?;
+        if engine.has_nemotron_shortcut_graph() {
+            return Err(aic_to_py(
+                crate::operators::nemotron_shortcut_graph::unsupported(
+                    "raw AicEngine cannot price the incomplete Nemotron shortcut graph; use best_available graph inspection",
+                ),
+            ));
+        }
         Ok(AicEngine::new(engine))
     }
 
@@ -1085,6 +1092,11 @@ fn engine_spec_bincode_from_json(spec_json: &str) -> PyResult<Vec<u8>> {
 fn weights_ops_json(ops_json: &str) -> PyResult<Vec<f64>> {
     let ops: Vec<crate::operators::Op> = serde_json::from_str(ops_json)
         .map_err(|e| PyValueError::new_err(format!("ops JSON decode: {e}")))?;
+    if crate::operators::nemotron_shortcut_graph::has_graph(&ops, &[]) {
+        return Err(PyValueError::new_err(
+            "Nemotron shortcut occurrence weight inventory is unqualified",
+        ));
+    }
     Ok(ops.iter().map(crate::operators::Op::weight_bytes).collect())
 }
 
@@ -1221,6 +1233,8 @@ struct EngineBuildRequest {
     attention_dp_size: u32,
     dcp_size: Option<u32>,
     fpm_options: crate::FpmInterpolationConfig,
+    nemotron_shortcut_graph:
+        Option<crate::operators::nemotron_shortcut_graph::NemotronShortcutGraphPolicy>,
     execution_profile: Option<(
         crate::perfmodel::execution_profile::ExecutionProfileSelection,
         crate::ForwardPassWorkerType,
@@ -1286,6 +1300,7 @@ impl AicEngineBuilder {
                 dcp_size: None,
                 fpm_options: crate::FpmInterpolationConfig::default(),
                 execution_profile: None,
+                nemotron_shortcut_graph: None,
                 moe_tp_size: None,
                 moe_ep_size: None,
                 cp_size: None,
@@ -1678,6 +1693,14 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
     let spec_bytes: Vec<u8> = Python::attach(|py| -> PyResult<Vec<u8>> {
         let engine_mod = py.import("aisim_core.sdk.engine")?;
         let kwargs = pyo3::types::PyDict::new(py);
+        if let Some(policy) = &request.nemotron_shortcut_graph {
+            let encoded =
+                serde_json::to_string(policy).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            kwargs.set_item(
+                "nemotron_shortcut_graph",
+                PyModule::import(py, "json")?.call_method1("loads", (encoded,))?,
+            )?;
+        }
         kwargs.set_item("backend_version", request.backend_version.as_deref())?;
         if let Some(role) = request.afd_pool_role {
             kwargs.set_item(
@@ -1904,6 +1927,11 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         attention_dp_size: config.attention_dp,
         dcp_size: config.dcp,
         fpm_options: config.estimator_config.fpm_interpolation.clone(),
+        nemotron_shortcut_graph: config
+            .estimator_config
+            .op_level
+            .nemotron_shortcut_graph
+            .clone(),
         execution_profile: config
             .estimator_config
             .op_level
@@ -2073,6 +2101,7 @@ fn engine_build_request(
         dcp_size: config.parallel.dcp_size,
         fpm_options: crate::FpmInterpolationConfig::default(),
         execution_profile: None,
+        nemotron_shortcut_graph: None,
         moe_tp_size: config.parallel.moe_tp_size,
         moe_ep_size: config.parallel.moe_ep_size,
         cp_size: config.parallel.cp_size,
@@ -2242,6 +2271,28 @@ impl PyForwardPassPerfModel {
         let config = parse_forward_pass_config(config_json)?;
         let inner = crate::ForwardPassPerfModel::best_available(config).map_err(aic_to_py)?;
         Ok(Self { inner })
+    }
+
+    fn nemotron_shortcut_graph_report(&self) -> PyResult<String> {
+        serde_json::to_string(
+            &self
+                .inner
+                .nemotron_shortcut_graph_report()
+                .map_err(aic_to_py)?,
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    fn nemotron_shortcut_workload_report(&self, workload_json: &str) -> PyResult<String> {
+        let shape = serde_json::from_str(workload_json).map_err(|e| {
+            PyValueError::new_err(format!("invalid Nemotron shortcut workload: {e}"))
+        })?;
+        serde_json::to_string(
+            &self
+                .inner
+                .nemotron_shortcut_workload_report(&shape)
+                .map_err(aic_to_py)?,
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// Expand and validate the canonical schema without constructing an engine.
