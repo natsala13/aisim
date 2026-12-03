@@ -113,6 +113,8 @@ from aisim_core.sdk.models.helpers import (
     resolve_sglang_mla_compute,
     resolve_trtllm_mla_compute,
 )
+from aisim_core.sdk.nemotron_shortcut import ARCHITECTURE as NEMOTRON_SHORTCUT
+from aisim_core.sdk.nemotron_shortcut_residency import NemotronShortcutResidency
 from aisim_core.sdk.utils import (
     GEMMA4_DEFAULT_INTERMEDIATE_SIZE,
     _attach_inferred_quant_fields,
@@ -1401,6 +1403,7 @@ class KVCacheEstimator:
         colocated_encoder: bool = False,
         reserved_bytes: int = 0,
         encoder_parallel: str | None = None,
+        nemotron_shortcut_residency: NemotronShortcutResidency | None = None,
     ) -> KVCacheEstimator:
         """Build the model/backend/perf-DB and the non-KV memory breakdown.
 
@@ -1409,7 +1412,8 @@ class KVCacheEstimator:
         over the tensor-parallel group, ``"dp"`` replicates it; sharded when
         unset, as SGLang lays the tower out by default); ``reserved_bytes`` is a
         fixed rank-local reservation outside the KV pool (SGLang's multimodal
-        embedding cache).
+        embedding cache). ``nemotron_shortcut_residency`` adds the routed-expert
+        storage the serving MoE kernel keeps to a Nemotron shortcut model's weights.
 
         Reuses the exact AIC machinery the latency path uses: ``build_model_config``
         + ``apply_nextn`` (so the built model is spec-decode aware) + ``get_model``
@@ -1461,6 +1465,7 @@ class KVCacheEstimator:
             wideep_num_slots=wideep_num_slots,
             cp_size=cp_size,
             dcp_size=dcp_size,
+            nemotron_shortcut_residency=nemotron_shortcut_residency,
             **encoder_layout,
         )
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
@@ -1482,6 +1487,8 @@ class KVCacheEstimator:
         resolve_sglang_mla_compute(model_config, model_path, backend, database.version, database.system_spec)
         resolve_trtllm_mla_compute(model_config, model_path, backend, database.system_spec)
         model = get_model(model_path, model_config, backend, database=database)
+        if nemotron_shortcut_residency is not None and getattr(model, "architecture", None) != NEMOTRON_SHORTCUT:
+            raise ValueError("nemotron_shortcut_residency applies to Nemotron shortcut models only")
         if backend == "vllm" and getattr(model, "architecture", None) == "Gemma4ForConditionalGeneration":
             raw = _load_model_config_from_model_path(model_path)
             text = raw.get("text_config", raw)
@@ -3853,6 +3860,7 @@ def estimate_kv_cache(
     colocated_encoder: bool = False,
     reserved_bytes: int = 0,
     encoder_parallel: str | None = None,
+    nemotron_shortcut_residency: NemotronShortcutResidency | None = None,
 ) -> dict[str, Any]:
     """Compute the KV-cache memory estimate (raw + optional tolerance margin).
 
@@ -3920,6 +3928,8 @@ def estimate_kv_cache(
             tower, its layout over the tensor-parallel group, and a fixed rank-local
             reservation, charged by the model build path only; an FPM profile
             records the rank's memory as measured and rejects them.
+        nemotron_shortcut_residency: extra routed-expert storage held by the
+            serving MoE kernel; model build path only, without naive fallback.
 
     Returns:
         A flat dict with ``total_gpu_capacity_bytes``, ``total_kv_size_bytes``,
@@ -3941,6 +3951,8 @@ def estimate_kv_cache(
     _validate_cuda_graph_reservation(cuda_graph_reserved_bytes)
     _validate_encoder_parallel(encoder_parallel)
     _validate_reserved_bytes(reserved_bytes)
+    if nemotron_shortcut_residency is not None and (allow_naive_fallback or fpm_profile is not None):
+        raise ValueError("nemotron_shortcut_residency needs the model build path: no naive fallback or FPM profile")
     # Before the model build and the naive fallback, which would swallow the error.
     validate_parallel_size("cp_size", cp_size)
     explicit_dcp = dcp_size is not None
@@ -4131,6 +4143,7 @@ def estimate_kv_cache(
             colocated_encoder=colocated_encoder,
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,
+            nemotron_shortcut_residency=nemotron_shortcut_residency,
         )
     except (perf_database.UnlistedQueryVersionError, perf_database.StrictProvenanceError):
         # A selected catalog explicitly rejected the request. Fallback cannot qualify a different root.

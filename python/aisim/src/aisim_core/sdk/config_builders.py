@@ -22,6 +22,7 @@ from aisim_core.sdk.common import (
 )
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
+from aisim_core.sdk.nemotron_shortcut_residency import NemotronShortcutResidency
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ def build_model_config(
     cp_size: int = 1,
     dcp_size: int | None = None,
     fpm_fmha_quant_mode: str | None = None,
+    nemotron_shortcut_residency: NemotronShortcutResidency | None = None,
 ) -> ModelConfig:
     """Build a ModelConfig with optional quant mode overrides."""
     validate_moe_controls(
@@ -65,6 +67,7 @@ def build_model_config(
         moe_ep_size=moe_ep_size,
         cp_size=cp_size,
         dcp_size=dcp_size,
+        nemotron_shortcut_residency=nemotron_shortcut_residency,
         gemm_quant_mode=GEMMQuantMode[gemm_quant_mode] if gemm_quant_mode else None,
         kvcache_quant_mode=KVCacheQuantMode[kvcache_quant_mode] if kvcache_quant_mode else None,
         fmha_quant_mode=FMHAQuantMode[fmha_quant_mode] if fmha_quant_mode else None,

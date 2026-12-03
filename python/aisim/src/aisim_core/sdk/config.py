@@ -9,6 +9,7 @@ from typing import TypeVar, Union
 
 from aisim_core.sdk import common
 from aisim_core.sdk.fpm_config import FpmCompileConfig
+from aisim_core.sdk.nemotron_shortcut_residency import NemotronShortcutResidency
 from aisim_core.sdk.speculation.base import SpeculationConfig
 
 KernelBackendT = TypeVar("KernelBackendT", bound=StrEnum)
@@ -78,6 +79,7 @@ class ModelConfig:
     """
 
     dcp_size: int | None = field(default=None, kw_only=True)
+    nemotron_shortcut_residency: NemotronShortcutResidency | None = field(default=None, kw_only=True)
     fpm_config: FpmCompileConfig | None = field(default=None, kw_only=True)
     tp_size: int = 1
     pp_size: int = 1
