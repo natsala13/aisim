@@ -23,7 +23,10 @@ or infer another topology's resources from its GPU count.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 from aisim.generator.naive import _estimate_model_weight_bytes
@@ -53,6 +56,14 @@ _GQA_MOE_ARCHITECTURES = frozenset({"Qwen3MoeForCausalLM"})
 
 class NoViableParallelConfig(ValueError):
     """No parallel config can hold the model+sequence within the GPU budget."""
+
+
+class NoWarmParallelConfig(NoViableParallelConfig):
+    """Every compatible deployment in the requested domain lacks the requested prefix policy."""
+
+
+class NoTransferParallelConfig(NoViableParallelConfig):
+    """Every compatible pair lacks required transfer evidence."""
 
 
 @dataclass(frozen=True)
@@ -137,6 +148,8 @@ def parallel_configs_for(
     fpm_profile: dict[str, Any] | None = None,
     worker_type: str = "aggregated",
     model_controls: dict[str, str | int | bool] | None = None,
+    prefill_enable_prefix_caching: bool = True,
+    decode_enable_prefix_caching: bool = False,
     nextn: int = 0,
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
 ) -> list[ReplicaParallelConfig] | list[DisaggParallelConfig]:
@@ -156,8 +169,18 @@ def parallel_configs_for(
     ``deployment_mode`` is ``"agg"`` (-> ``list[ReplicaParallelConfig]``) or
     ``"disagg"`` (-> ``list[DisaggParallelConfig]``). Raises
     :class:`NoViableParallelConfig` when no shape can hold the sequence within the
-    budget.
+    budget. Grouped P/D defaults to prefix caching on prefill and cold decode. A role that requests
+    prefix caching requires captured warm geometry.
     """
+
+    def runtime_for(role):
+        values = (role_runtime or {}).get(role, (max_num_tokens, max_batch_size, memory_fraction))
+        if len(values) == 3:
+            return (*values, None)
+        if len(values) == 4:
+            return values
+        raise ValueError("role_runtime values must be (tokens, batch, memory) or (tokens, batch, memory, fixed_tokens)")
+
     profile = None
     if fpm_profile is not None:
         from aisim_core.sdk.fpm_profile import load_fpm_profile
@@ -166,21 +189,18 @@ def parallel_configs_for(
         if profile.model != model_name:
             raise ValueError("FPM profile model identity does not match the requested model")
         seq_len = max_seq_len if max_seq_len is not None else profile.context_length
-        if seq_len > profile.context_length:
-            raise ValueError("max_seq_len exceeds FPM profile context_length")
-        configs = (
-            candidate_configs
-            if candidate_configs is not None
-            else _profile_parallel_configs(
-                profile,
-                hardware_sku=hardware_sku,
-                backend=backend,
-                backend_version=backend_version,
-                gpu_budget=gpu_budget,
-                min_gpu_budget=min_gpu_budget,
-                deployment_mode=deployment_mode,
-                worker_type=worker_type,
-            )
+        configs = _profile_parallel_configs(
+            profile,
+            prefix_caching=(prefill_enable_prefix_caching, decode_enable_prefix_caching),
+            max_batched_tokens_for=lambda role: runtime_for("agg" if deployment_mode == "agg" else role)[0],
+            hardware_sku=hardware_sku,
+            backend=backend,
+            backend_version=backend_version,
+            gpu_budget=gpu_budget,
+            min_gpu_budget=min_gpu_budget,
+            deployment_mode=deployment_mode,
+            worker_type=worker_type,
+            candidate_configs=candidate_configs,
         )
     else:
         mh = resolve_model_hardware(model_name, hardware_sku, backend=backend, systems_paths=systems_paths)
@@ -242,20 +262,13 @@ def parallel_configs_for(
         resolved = seq_len if configured_role_seq_len is None else configured_role_seq_len
         if resolved is None:
             raise ValueError(f"max_seq_len is required: {model_name} config exposes no max context length")
+        if profile is not None and resolved > profile.context_length:
+            raise ValueError(f"{role} max_seq_len exceeds FPM profile context_length")
         return resolved
 
     def feasible_for(role: str, shapes):
         profile_role = worker_type if role == "agg" else role
-        runtime = (role_runtime or {}).get(role, (max_num_tokens, max_batch_size, memory_fraction))
-        if len(runtime) == 3:
-            role_tokens, role_batch, role_memory = runtime
-            fixed_tokens = None
-        elif len(runtime) == 4:
-            role_tokens, role_batch, role_memory, fixed_tokens = runtime
-        else:
-            raise ValueError(
-                "role_runtime values must be (tokens, batch, memory) or (tokens, batch, memory, fixed_tokens)"
-            )
+        role_tokens, role_batch, role_memory, fixed_tokens = runtime_for(role)
         role_seq_len = resolved_role_seq_len(role)
         grouped_shapes = set()
         if profile is not None:
@@ -280,34 +293,28 @@ def parallel_configs_for(
                     grouped_shapes.add(shape)
         grouped_feasible = set()
         if grouped_shapes:
-            from .kv_estimate import estimate_grouped_cache_budget
+            from .kv_estimate import grouped_request_fits
 
-            if deployment_mode != "agg" or nextn:
-                raise ValueError("grouped FPM cache requires aggregated replay without speculation")
+            if nextn:
+                raise ValueError("grouped FPM cache requires replay without speculation")
             if fixed_tokens is not None:
                 raise ValueError("grouped FPM cache cannot use a fixed scalar token capacity")
             for shape in grouped_shapes:
-                try:
-                    budget = estimate_grouped_cache_budget(
-                        shape,
-                        model_name=model_name,
-                        hardware_sku=hardware_sku,
-                        backend=backend,
-                        backend_version=backend_version,
-                        systems_paths=systems_paths,
-                        fpm_profile=fpm_profile,
-                        worker_type=profile_role,
-                        context_length=role_seq_len,
-                        max_num_tokens=role_tokens,
-                        max_batch_size=role_batch,
-                        memory_fraction=role_memory,
-                        model_controls=model_controls,
-                    )
-                except ValueError as exc:
-                    if "no KV budget" in str(exc):
-                        continue
-                    raise
-                if budget["total_kv_size_bytes"] >= budget["request_peak_cache_bytes"]:
+                if grouped_request_fits(
+                    shape,
+                    model_name=model_name,
+                    hardware_sku=hardware_sku,
+                    backend=backend,
+                    backend_version=backend_version,
+                    systems_paths=systems_paths,
+                    fpm_profile=fpm_profile,
+                    worker_type=profile_role,
+                    context_length=role_seq_len,
+                    max_num_tokens=role_tokens,
+                    max_batch_size=role_batch,
+                    memory_fraction=role_memory,
+                    model_controls=model_controls,
+                ):
                     grouped_feasible.add(shape)
             shapes = [shape for shape in shapes if shape not in grouped_shapes]
         if fixed_tokens is not None:
@@ -351,6 +358,8 @@ def parallel_configs_for(
 def _profile_parallel_configs(
     profile,
     *,
+    prefix_caching: tuple[bool, bool] = (True, False),
+    max_batched_tokens_for: Callable[[str], int] | None = None,
     hardware_sku: str,
     backend: str,
     backend_version: str | None,
@@ -359,44 +368,264 @@ def _profile_parallel_configs(
     deployment_mode: str,
     decode_hardware_sku: str | None = None,
     worker_type: str = "aggregated",
+    candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
+    kv_transfer=None,
+    validate_transfer: bool = True,
+    require_pinned_pairs: bool = False,
+    filter_warm_aggregate: bool = False,
+    skip_transfer_errors: tuple[type[ValueError], ...] = (),
+    validate_grouped_role=None,
+    replica_counts: Callable[[str, ParallelShape, int, int | None], Sequence[int]] | None = None,
 ):
     """Enumerate only declared deployment shapes; replicas do not change a cell."""
+    from aisim.config.engine import (
+        GroupedPrefixEvidenceError,
+        GroupedTransferUnsupported,
+        grouped_pd_observation,
+        grouped_pd_pair_requirement,
+        grouped_pd_transfer_geometry,
+        grouped_pd_transfer_requirements,
+        grouped_prefix_caching_requirements,
+        require_grouped_transfer_auto,
+    )
 
-    def replicas_for(system, role):
-        deployments = [
-            deployment
-            for deployment in profile.deployments
-            if deployment.system == system
-            and deployment.backend == backend
-            and deployment.backend_version == backend_version
-            and deployment.worker_type in (None, role)
-        ]
-        replicas = []
-        for deployment in deployments:
-            shape = ParallelShape(
+    @cache
+    def shapes_for(system, role):
+        return {
+            ParallelShape(
                 tp=deployment.tp,
                 pp=deployment.pp,
                 dp=deployment.dp,
                 moe_tp=deployment.moe_tp,
                 moe_ep=deployment.moe_ep,
-            )
-            replicas.extend(
-                ReplicaParallelConfig(shape=shape, replicas=count)
-                for count in range(1, gpu_budget // shape.gpus_per_worker + 1)
-            )
-        return replicas
+            ): deployment
+            for deployment in profile.deployments
+            if deployment.system == system
+            and deployment.backend == backend
+            and deployment.backend_version == backend_version
+            and deployment.worker_type in (None, role)
+        }
 
-    replicas = replicas_for(hardware_sku, worker_type if deployment_mode == "agg" else "prefill")
-    if deployment_mode == "agg":
-        configs = replicas
-    elif deployment_mode == "disagg":
-        decode_replicas = replicas_for(decode_hardware_sku or hardware_sku, "decode")
-        configs = [
-            DisaggParallelConfig(prefill=prefill, decode=decode)
-            for prefill in replicas
-            for decode in decode_replicas
-            if prefill.total_gpus + decode.total_gpus <= gpu_budget
+    observations = {}
+
+    def observe(role, deployment):
+        # Selected model objects live for this enumeration; replicas and peer choices share their identity.
+        key = role, id(deployment)
+        if key not in observations:
+            observations[key] = grouped_pd_observation(role, deployment, profile.architecture, profile.model)
+        return observations[key]
+
+    first_prefix_error = None
+
+    @cache
+    def prefix_requirement(role, shape):
+        if role != "agg" and not prefix_caching[0 if role == "prefill" else 1]:
+            return None
+        system = (decode_hardware_sku or hardware_sku) if role == "decode" else hardware_sku
+        deployment = shapes_for(system, worker_type if role == "agg" else role)[shape]
+        if deployment.resources.cache_layout != "grouped":
+            return None
+        try:
+            grouped_prefix_caching_requirements(
+                deployment,
+                backend_version=backend_version,
+                architecture=profile.architecture,
+                prefix_match_unit=None,
+                max_batched_tokens=(
+                    deployment.resources.max_num_tokens
+                    if deployment.resources.runtime_memory is not None
+                    else max_batched_tokens_for(role)
+                    if max_batched_tokens_for
+                    else DEFAULT_MAX_NUM_TOKENS
+                ),
+                field=f"{role}_enable_prefix_caching",
+                pd_rank=role != "agg",
+            )
+        except ValueError as error:
+            return error
+        return None
+
+    def supports_prefix(error):
+        nonlocal first_prefix_error
+        if isinstance(error, GroupedPrefixEvidenceError):
+            first_prefix_error = first_prefix_error or error
+            return False
+        if error is not None:
+            raise error
+        return True
+
+    @cache
+    def validate_role(role, shape):
+        system = (decode_hardware_sku or hardware_sku) if role == "decode" else hardware_sku
+        deployment = shapes_for(system, worker_type if role == "agg" else role)[shape]
+        if deployment.resources.cache_layout == "grouped":
+            validate_grouped_role(role, deployment)
+
+    def replicas(shape, budget):
+        return (
+            ReplicaParallelConfig(shape=shape, replicas=count)
+            for count in range(1, budget // shape.gpus_per_worker + 1)
+        )
+
+    @cache
+    def allowed_counts(role, shape, pinned=None):
+        maximum = gpu_budget // shape.gpus_per_worker
+        return replica_counts(role, shape, maximum, pinned) if replica_counts is not None else range(1, maximum + 1)
+
+    if candidate_configs is not None:
+        candidate_configs = [
+            config for config in candidate_configs if (min_gpu_budget or 0) <= config.total_gpus <= gpu_budget
         ]
+        if replica_counts is not None:
+            if deployment_mode == "agg":
+                candidate_configs = [c for c in candidate_configs if allowed_counts("agg", c.shape, c.replicas)]
+            else:
+                candidate_configs = [
+                    c
+                    for c in candidate_configs
+                    if allowed_counts("prefill", c.prefill.shape, c.prefill.replicas)
+                    and allowed_counts("decode", c.decode.shape, c.decode.replicas)
+                ]
+    if deployment_mode == "agg":
+        shapes = shapes_for(hardware_sku, worker_type)
+        if candidate_configs is not None:
+            configs = [config for config in candidate_configs if config.shape in shapes]
+        else:
+            configs = [
+                ReplicaParallelConfig(shape, count)
+                for shape in shapes
+                for count in allowed_counts("agg", shape)
+                if count * shape.gpus_per_worker >= (min_gpu_budget or 0)
+            ]
+        if filter_warm_aggregate:
+            configs = [c for c in configs if supports_prefix(prefix_requirement("agg", c.shape))]
+        if validate_grouped_role is not None:
+            for shape in dict.fromkeys(config.shape for config in configs):
+                validate_role("agg", shape)
+        if worker_type in ("prefill", "decode"):
+
+            @cache
+            def viable(shape):
+                deployment = shapes[shape]
+                if deployment.resources.cache_layout != "grouped":
+                    return True
+                observation = observe(worker_type, deployment)
+                grouped_pd_transfer_geometry(deployment, backend_version=backend_version)
+                if not supports_prefix(prefix_requirement(worker_type, shape)):
+                    return False
+                if prefix_caching[0 if worker_type == "prefill" else 1]:
+                    observation.require_warm_version()
+                return True
+
+            configs = [config for config in configs if viable(config.shape)]
+    elif deployment_mode == "disagg":
+        prefill_shapes = shapes_for(hardware_sku, "prefill")
+        decode_shapes = shapes_for(decode_hardware_sku or hardware_sku, "decode")
+        requirements = {}
+        transfer_error = None
+
+        def compatible(prefill_shape, decode_shape):
+            nonlocal transfer_error
+            prefill, decode = prefill_shapes[prefill_shape], decode_shapes[decode_shape]
+            requirement = grouped_pd_pair_requirement(prefill, decode, observe=observe)
+            if requirement:
+                if require_pinned_pairs:
+                    raise ValueError(
+                        f"grouped FPM cache P/D requires prefill and decode deployments with {requirement}"
+                    )
+                requirements[requirement] = None
+                return False
+            if prefill.resources.cache_layout != "grouped":
+                return True
+            if validate_grouped_role is not None:
+                validate_role("prefill", prefill_shape)
+                validate_role("decode", decode_shape)
+            require_grouped_transfer_auto(kv_transfer)
+            errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
+            # Check both roles even if missing warm evidence excludes the first.
+            try:
+                prefill_available, decode_available = map(supports_prefix, errors)
+                if validate_transfer:
+                    grouped_pd_transfer_requirements(
+                        prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
+                    )
+                else:
+                    # Enumeration must keep excluding unsupported geometry that
+                    # SearchSpace already validated as a skippable P/D pair.
+                    grouped_pd_transfer_geometry(prefill, backend_version=backend_version)
+            except GroupedTransferUnsupported as error:
+                if require_pinned_pairs or not isinstance(error, skip_transfer_errors):
+                    raise
+                transfer_error = transfer_error or error
+                requirements[str(error)] = None
+                return False
+            if not prefill_available or not decode_available:
+                return False
+            for role, deployment, warm in zip(("prefill", "decode"), (prefill, decode), prefix_caching, strict=True):
+                if warm:
+                    observe(role, deployment).require_warm_version()
+            return True
+
+        if candidate_configs is not None:
+            # Replica counts do not change a deployment's transfer geometry.
+            pairs = dict.fromkeys((config.prefill.shape, config.decode.shape) for config in candidate_configs)
+            allowed = {
+                (prefill, decode)
+                for prefill, decode in pairs
+                if prefill in prefill_shapes and decode in decode_shapes and compatible(prefill, decode)
+            }
+            configs = [config for config in candidate_configs if (config.prefill.shape, config.decode.shape) in allowed]
+        elif replica_counts is not None:
+            # The admissible replica counts are sorted. Check a shape pair once, only when a
+            # joint count survives the caller's domains and GPU budget.
+            configs = []
+            compatible = cache(compatible)
+            decode_replica = cache(ReplicaParallelConfig)
+            for shape in prefill_shapes:
+                for count in allowed_counts("prefill", shape):
+                    prefill = ReplicaParallelConfig(shape, count)
+                    for dest in decode_shapes:
+                        choices = allowed_counts("decode", dest)
+                        width = dest.gpus_per_worker
+                        minimum = ((min_gpu_budget or 0) - prefill.total_gpus + width - 1) // width
+                        start = bisect_left(choices, minimum)
+                        stop = bisect_right(choices, (gpu_budget - prefill.total_gpus) // width)
+                        if start < stop and compatible(shape, dest):
+                            configs.extend(
+                                DisaggParallelConfig(prefill, decode_replica(dest, n)) for n in choices[start:stop]
+                            )
+        else:
+            configs = []
+
+            def fits_budget(prefill, decode):
+                p, d = prefill.gpus_per_worker, decode.gpus_per_worker
+                if min_gpu_budget is None:
+                    return p + d <= gpu_budget
+                # At a fixed prefill count, fill the remaining GPUs with decode ranks.
+                # The unused remainder repeats after at most d prefill counts.
+                counts = range(1, min(d, (gpu_budget - d) // p) + 1)
+                return any(gpu_budget - (gpu_budget - count * p) % d >= min_gpu_budget for count in counts)
+
+            # Replica configurations are immutable. Share each selected decode shape/count across prefill candidates.
+            decode_replica = cache(ReplicaParallelConfig)
+            for shape in prefill_shapes:
+                destinations = [dest for dest in decode_shapes if fits_budget(shape, dest) and compatible(shape, dest)]
+                if not destinations:
+                    continue
+                for replica in replicas(shape, gpu_budget - min(dest.gpus_per_worker for dest in destinations)):
+                    available = gpu_budget - replica.total_gpus
+                    for dest in destinations:
+                        width = dest.gpus_per_worker
+                        needed = max(0, (min_gpu_budget or 0) - replica.total_gpus)
+                        minimum = max(1, (needed + width - 1) // width)
+                        for count in range(minimum, available // width + 1):
+                            configs.append(DisaggParallelConfig(prefill=replica, decode=decode_replica(dest, count)))
+        if not configs and transfer_error is not None:
+            raise NoTransferParallelConfig(str(transfer_error)) from transfer_error
+        if requirements and not configs and first_prefix_error is None:
+            raise NoViableParallelConfig(f"no prefill/decode deployment pair with {' and '.join(requirements)}")
     else:
         raise ValueError("FPM profiles support only agg or disagg deployment modes")
-    return [config for config in configs if min_gpu_budget is None or config.total_gpus >= min_gpu_budget]
+    if not configs and first_prefix_error is not None:
+        raise NoWarmParallelConfig(str(first_prefix_error)) from first_prefix_error
+    return configs

@@ -26,6 +26,8 @@ pub enum HandoffFact {
     },
     DestinationReserved {
         handoff_id: HandoffId,
+        /// Footprint missing at the destination, in tokens for linear caches or bytes for grouped
+        /// caches. Adapters forward this value unchanged to the source timing model.
         transferable_prompt_tokens: usize,
     },
     TransferCompleted {
@@ -617,7 +619,11 @@ mod tests {
     use crate::engine::TransferTimingMode;
     use uuid::Uuid;
 
-    fn start_transfer_delay(timing: HandoffTransferTiming, fallback_ms: f64) -> f64 {
+    fn start_transfer_delay(
+        timing: HandoffTransferTiming,
+        fallback_ms: f64,
+        destination_units: usize,
+    ) -> f64 {
         let handoff_id = HandoffId::new(Uuid::from_u128(1));
         let mut coordinator = HandoffCoordinatorCore::new_with_fallback(
             handoff_id,
@@ -652,13 +658,32 @@ mod tests {
         let transfer = coordinator
             .on_fact(HandoffFact::DestinationReserved {
                 handoff_id,
-                transferable_prompt_tokens: 3,
+                transferable_prompt_tokens: destination_units,
             })
             .unwrap()
             .remove(0);
         match transfer.action {
             HandoffAction::StartTransfer { delay_ms, .. } => delay_ms,
             action => panic!("expected transfer action, got {action:?}"),
+        }
+    }
+
+    #[test]
+    fn destination_reserved_preserves_historical_json() {
+        let handoff_id = HandoffId::new(Uuid::from_u128(1));
+        for transferable_prompt_tokens in [0, 37] {
+            let historical = serde_json::json!({
+                "DestinationReserved": { "handoff_id": handoff_id, "transferable_prompt_tokens": transferable_prompt_tokens }
+            });
+            let fact = HandoffFact::DestinationReserved {
+                handoff_id,
+                transferable_prompt_tokens,
+            };
+            assert_eq!(serde_json::to_value(&fact).unwrap(), historical);
+            assert_eq!(
+                serde_json::from_value::<HandoffFact>(historical).unwrap(),
+                fact
+            );
         }
     }
 
@@ -672,7 +697,7 @@ mod tests {
             bandwidth_gb_s: None,
             pipeline_fill_ms: 0.0,
         };
-        assert_eq!(start_transfer_delay(missing, 7.5), 7.5);
+        assert_eq!(start_transfer_delay(missing, 7.5, 3), 7.5);
 
         let zero_bandwidth = HandoffTransferTiming {
             kv_bytes_per_token: Some(1024),
@@ -680,14 +705,25 @@ mod tests {
             ..missing
         };
         validate_transfer_timing(zero_bandwidth).unwrap();
-        assert_eq!(start_transfer_delay(zero_bandwidth, 7.5), 7.5);
+        assert_eq!(start_transfer_delay(zero_bandwidth, 7.5, 3), 7.5);
+
+        for unpriced in [missing, zero_bandwidth] {
+            assert_eq!(start_transfer_delay(unpriced, 7.5, 0), 7.5);
+        }
+        let priced = HandoffTransferTiming {
+            bandwidth_gb_s: Some(1.0),
+            kv_bytes_per_token: Some(1),
+            ..zero_bandwidth
+        };
+        assert_eq!(start_transfer_delay(priced, 7.5, 0), 0.0);
+        assert!((start_transfer_delay(priced, 7.5, 4096) - 0.004096).abs() < 1e-12);
 
         let filled = HandoffTransferTiming {
             pipeline_fill_ms: 2.0,
             ..missing
         };
         assert_eq!(
-            start_transfer_delay(filled, 7.5),
+            start_transfer_delay(filled, 7.5, 3),
             7.5,
             "the fill is not link work"
         );

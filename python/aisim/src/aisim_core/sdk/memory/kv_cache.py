@@ -1951,6 +1951,11 @@ class NaiveKVCacheEstimator:
         if not isinstance(architectures, list) or not all(isinstance(name, str) for name in architectures):
             raise ValueError(f"HF config architectures must be a list of strings, got {architectures!r}")
         architecture = next(iter(architectures), None)
+        if any(ARCHITECTURE_TO_MODEL_FAMILY.get(name) == "NEMOTRONSHORTCUT" for name in architectures):
+            raise ValueError(
+                "naive KV-cache estimation does not support Nemotron shortcut GDP state and sparse-attention "
+                "indexer caches; use runtime cache reservations or qualified FPM resource geometry"
+            )
         # V4.1 shares a compressed representation with source-layer ownership and position-dependent growth.
         # The original V4 checkpoints, including sgl-project's deepseek_ref exports, have no such ownership.
         model_type = hf_config.get("model_type")
@@ -3914,7 +3919,8 @@ def estimate_kv_cache(
             cache peak, also checked against runtime memory's ``max_model_len``.
             Defaults to the profile context and does not change its byte budget.
         request_occupancy_tokens: optional logical request length for a separate
-            native one-token decode occupancy estimate. Requires an FPM profile;
+            native occupancy estimate using the prefill chunk budget on a prefill rank
+            and one decode token on a decode or aggregated rank. Requires an FPM profile;
             context and scheduler admission still use their original settings.
         colocated_encoder, encoder_parallel, reserved_bytes: the resident vision
             tower, its layout over the tensor-parallel group, and a fixed rank-local

@@ -54,6 +54,7 @@ def _runner(tmp_path) -> KubernetesCellRunner:
     runner = object.__new__(KubernetesCellRunner)
     runner.namespace = "test"
     runner.cell_dir = tmp_path
+    runner.output_dir = tmp_path
     runner.expected_labels = {}
     return runner
 
@@ -196,12 +197,12 @@ def _plan(cell: FPMCell):
     )
 
 
-def _native_payload(*, phase: str, rank: int, dp: int, run_id: str = "run") -> dict:
+def _native_payload(*, phase: str, rank: int, dp: int, run_id: str = "run", prefill_history: int = 128) -> dict:
     point = {
         "point_type": phase,
         "benchmark_id": 1,
         "total_prefill_tokens": 257 if phase == "prefill" else 0,
-        "total_kv_read_tokens": 128,
+        "total_kv_read_tokens": prefill_history if phase == "prefill" else 128,
         "batch_size": 4,
         "expected_cudagraph_mode": "PIECEWISE" if phase == "prefill" else "FULL",
         "expected_capture_size": 272 if phase == "prefill" else 4,
@@ -211,7 +212,7 @@ def _native_payload(*, phase: str, rank: int, dp: int, run_id: str = "run") -> d
     scheduled = {
         "num_prefill_requests": 4 if phase == "prefill" else 0,
         "sum_prefill_tokens": 257 if phase == "prefill" else 0,
-        "sum_prefill_kv_tokens": 128 if phase == "prefill" else 0,
+        "sum_prefill_kv_tokens": prefill_history if phase == "prefill" else 0,
         "num_decode_requests": 0 if phase == "prefill" else 4,
         "sum_decode_kv_tokens": 0 if phase == "prefill" else 128,
     }
@@ -577,8 +578,11 @@ def test_prepare_attempt_clears_results_and_writes_runtime_provenance(tmp_path):
     )
 
     assert calls[0][1][:2] == ["find", "/results"]
-    assert calls[1][1][:2] == ["python3", "-c"]
-    payload = json.loads(calls[1][1][3])
+    assert calls[1][1][:2] == ["bash", "-c"]
+    assert "source /tmp/fpm-bench/collector-runtime-env.sh" in calls[1][1][2]
+    command = calls[1][1][4:]
+    assert command[:2] == ["python3", "-c"]
+    payload = json.loads(command[3])
     assert payload == {
         "schema_name": "aic_fpm_collector_provenance",
         "schema_version": 1,
@@ -586,7 +590,124 @@ def test_prepare_attempt_clears_results_and_writes_runtime_provenance(tmp_path):
         "plan_sha256": "plan-sha",
         "attempt_id": "attempt-1",
     }
-    assert calls[1][1][4] == "collector-provenance.json"
+    assert command[4] == "collector-provenance.json"
+
+
+@pytest.mark.parametrize("overlay_variable", ["PYTHONPATH", "PYTHONUSERBASE"])
+@pytest.mark.parametrize("overlay,drift", [(False, False), (True, False), (True, True)])
+def test_kubernetes_detection_and_preparation_use_same_runtime_environment(
+    tmp_path, monkeypatch, overlay, drift, overlay_variable
+):
+    from aisim.support import versioning
+    from aisim.support.schema import FPMDeployment
+
+    image_site, overlay_site = tmp_path / "image-site", tmp_path / "overlay $(OVERLAY_ROOT) $$ site"
+    for site, version in ((image_site, "0.28.0+image"), (overlay_site, "0.28.0+overlay")):
+        package_site = (
+            site
+            if overlay_variable == "PYTHONPATH"
+            else site / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+        )
+        metadata = package_site / f"vllm-{version}.dist-info" / "METADATA"
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text(f"Name: vllm\nVersion: {version}\n")
+    deployment = FPMDeployment(
+        image="synthetic:image",
+        extra_env=[
+            {"name": "OVERLAY_ROOT", "value": "expanded-wrong-path"},
+            {"name": overlay_variable, "value": str(overlay_site)},
+        ]
+        if overlay
+        else None,
+    )
+    image_env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+    image_env[overlay_variable] = str(image_site)
+    image_env.pop("PYTHONNOUSERSITE", None)
+    base_python = sys._base_executable
+    probe_output = ""
+
+    def probe_transport(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        nonlocal probe_output
+        if "create" in command:
+            container = json.loads(payload)["spec"]["containers"][0]
+            assert overlay_variable not in {item["name"] for item in container.get("env", [])}
+            if not overlay:
+                probe_output = subprocess.run(
+                    [base_python, *container["command"][1:]], env=image_env, capture_output=True, text=True, check=True
+                ).stdout
+        if "exec" in command:
+            assert overlay and json.loads(payload)[overlay_variable] == str(overlay_site)
+            return subprocess.run(
+                [base_python, *command[command.index("--") + 2 :]],
+                input=payload,
+                env={**image_env, "PATH": str(Path(base_python).parent) + os.pathsep + image_env["PATH"]},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        if "logs" in command:
+            return probe_output
+        if "get" in command:
+            return json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", probe_transport)
+    detected = versioning.detect_runtime_versions(deployment)
+    expected = "0.28.0+overlay" if overlay else "0.28.0+image"
+    assert detected["backend_version"] == expected
+
+    cell_dir, results = tmp_path / "cell", tmp_path / "results"
+    cell_dir.mkdir()
+    results.mkdir()
+    cell = _cell()
+    worker_environment = {}
+    _render_cell(
+        _plan(cell),
+        cell,
+        cell_dir,
+        {"K8sConfig": {"k8s_image": deployment.image, "extra_env": deployment.extra_env or []}},
+        worker_environment=worker_environment,
+    )
+    workload = fpm_runner._workload_document(fpm_runner._manifest_documents(cell_dir / "k8s_deploy.yaml"))
+    assert workload["kind"] == "Pod"
+    assert "env" not in workload["spec"]["containers"][0]
+    assert str(overlay_site) not in (cell_dir / fpm_runner.RUNTIME_ENV_FILENAME).read_text()
+    monkeypatch.setattr(fpm_runner, "REMOTE_WORKDIR", str(cell_dir))
+    monkeypatch.setattr(fpm_runner, "FPM_RESULTS_DIR", str(results))
+    runner = _runner(cell_dir)
+    runner._worker_environment = worker_environment
+    if drift:
+        runner._worker_environment[overlay_variable] = str(image_site)
+
+    def kubectl(*args, timeout, check=True, stdin_text=None):
+        assert args[0] == "exec" and ("-i" in args) == bool(stdin_text)
+        program = list(args[args.index("--") + 1 :])
+        # Run the emitted container command locally with our isolated image interpreter.
+        program[-1] = program[-1].replace("python3", base_python)
+        return subprocess.run(
+            program, input=stdin_text, env=image_env, capture_output=True, text=True, timeout=timeout, check=check
+        )
+
+    runner._kubectl = kubectl
+    if drift:
+        with pytest.raises(RuntimeError, match="FPM observed runtime changed"):
+            runner.prepare_attempt(
+                ["pod-0"],
+                cell_id=cell.cell_id,
+                plan_sha256="plan-sha",
+                attempt_id="attempt-1",
+                runtime_backend_version=detected["backend_version"],
+            )
+        return
+    runner.prepare_attempt(
+        ["pod-0"],
+        cell_id=cell.cell_id,
+        plan_sha256="plan-sha",
+        attempt_id="attempt-1",
+        runtime_backend_version=detected["backend_version"],
+    )
+    provenance = json.loads((results / "collector-provenance.json").read_text())
+    assert provenance["runtime"]["backend_version"] == expected
 
 
 def test_passed_checkpoint_requires_attempt_identity():
@@ -923,6 +1044,68 @@ def test_collect_accepts_exact_remote_manifest(tmp_path):
     runner._kubectl = kubectl
     runner.collect(["pod-0"])
     assert (tmp_path / "raw" / "pod-0" / "benchmark.json").read_bytes() == payloads["benchmark.json"]
+
+
+@pytest.mark.parametrize("failure", ["interrupted_copy", "redaction", None])
+def test_collect_only_publishes_sanitized_diagnostics(tmp_path, monkeypatch, failure):
+    import tempfile
+
+    runner = _runner(tmp_path)
+    # A campaign-local TMPDIR must still keep private bytes out of the archive.
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    # A short private value can also occur in the native measurement.
+    runner._private_values = ("42",)
+    payloads = {
+        "benchmark.json": b'{"latency_ms": 42}\n',
+        "benchmark.repetitions.jsonl": b'{"elapsed":42}\n',
+        "nested/server-info.json": b'{"environment":"42"}',
+        "resolved-config.json": b'{"worker":"42"}',
+        "worker.log": b"debug 42",
+        "worker.bin": b"\xff42",
+        "third-party.json": b'{"schema_version":"aisimulate-runtime-observation/v1","value":"42"}',
+    }
+    raw = tmp_path / "raw" / "pod-0"
+    runner._remote_result_manifest = lambda pod: {name: _expected_meta(data) for name, data in payloads.items()}
+
+    def kubectl(*args, **kwargs):
+        if args[0] == "cp":
+            name = args[1].split(":/results/", 1)[1]
+            destination = Path(args[2])
+            destination.write_bytes(payloads[name])
+            if not name.startswith("benchmark"):
+                assert not destination.is_relative_to(tmp_path)
+                assert not (raw / name).exists()
+                if failure == "interrupted_copy":
+                    raise KeyboardInterrupt
+        return subprocess.CompletedProcess(args, 0, stdout="worker 42", stderr="")
+
+    runner._kubectl = kubectl
+    if failure == "redaction":
+
+        def deny_redaction(*args, **kwargs):
+            raise OSError("redaction failed")
+
+        monkeypatch.setattr(fpm_runner, "redact_diagnostics", deny_redaction)
+
+    if failure:
+        with pytest.raises(KeyboardInterrupt if failure == "interrupted_copy" else OSError):
+            runner.collect(["pod-0"])
+        assert sorted(path.name for path in raw.rglob("*") if path.is_file()) == [
+            "benchmark.json",
+            "benchmark.repetitions.jsonl",
+        ]
+    else:
+        runner.collect(["pod-0"])
+        assert json.loads((raw / "nested/server-info.json").read_text()) == {"environment": "<redacted>"}
+        assert json.loads((raw / "resolved-config.json").read_text()) == {"worker": "<redacted>"}
+        assert (raw / "worker.log").read_text() == "debug <redacted>"
+        assert (tmp_path / "logs/pod-0.container.log").read_text() == "worker <redacted>"
+        assert not (raw / "worker.bin").exists()
+        assert json.loads((raw / "third-party.json").read_text())["value"] == "<redacted>"
+    for name in ("benchmark.json", "benchmark.repetitions.jsonl"):
+        assert (raw / name).read_bytes() == payloads[name]
 
 
 def test_collect_accepts_headless_worker_without_benchmark_artifact(tmp_path):
@@ -1632,7 +1815,9 @@ def test_run_collection_stages_owned_runtime_files(monkeypatch, tmp_path, pendin
 
     errors = run_collection(
         plan,
-        generator_overrides={},
+        generator_overrides={
+            "K8sConfig": {"extra_env": [{"name": "HF_TOKEN", "value": "synthetic-private-credential"}]}
+        },
         checkpoint_dir=str(checkpoint_dir),
         artifact_root=str(tmp_path / "artifacts"),
         resume=False,
@@ -1643,6 +1828,14 @@ def test_run_collection_stages_owned_runtime_files(monkeypatch, tmp_path, pendin
     )
 
     assert errors == []
+    archived = next((tmp_path / "artifacts").rglob("generator-overrides.json")).read_text()
+    assert "synthetic-private-credential" not in archived
+    entry = json.loads(archived)["K8sConfig"]["extra_env"][0]
+    assert entry == {
+        "name": "HF_TOKEN",
+        "value_from_env": "HF_TOKEN",
+        "value_sha256": hashlib.sha256(b"synthetic-private-credential").hexdigest(),
+    }
     assert events.count("execute") == 1
     # One verified delete BEFORE apply (workload names are deterministic, so a
     # fresh checkpoint proves nothing about the cluster) and one after.
@@ -1666,8 +1859,8 @@ def test_run_collection_stages_owned_runtime_files(monkeypatch, tmp_path, pendin
     assert "database" not in checkpoint
 
 
-def _staged_run(monkeypatch, root: Path, plan, *, smoke: bool, every_cell: bool = True):
-    """Run the cells of ``plan`` on an in-process cluster: every cell, or the default selection of the run.
+def _staged_run(monkeypatch, root: Path, plan, *, smoke: bool, overrides=None, every_cell: bool = True):
+    """Run the selected cells of ``plan`` on an in-process cluster.
 
     Return the names that each cell stages, the point-list receipt that each cell records after execution, and the
     checkpoint. The receipt comes from the collector's own in-container check of the staged list.
@@ -1725,7 +1918,7 @@ def _staged_run(monkeypatch, root: Path, plan, *, smoke: bool, every_cell: bool 
     )
     errors = run_collection(
         plan,
-        generator_overrides={},
+        generator_overrides=overrides or {},
         checkpoint_dir=str(root / "checkpoints"),
         artifact_root=str(root / "artifacts"),
         resume=False,
@@ -1813,8 +2006,8 @@ def test_run_collection_stages_the_smoke_of_a_prefill_role_glm_plan(monkeypatch,
 def test_formal_glm_run_stages_the_full_point_list(monkeypatch, tmp_path):
     from .test_fpm_runtime_memory import _probe_backed_glm_plan
 
-    plan, _overrides = _probe_backed_glm_plan(tmp_path)
-    staged, receipts, checkpoint = _staged_run(monkeypatch, tmp_path / "run", plan, smoke=False)
+    plan, overrides = _probe_backed_glm_plan(tmp_path)
+    staged, receipts, checkpoint = _staged_run(monkeypatch, tmp_path / "run", plan, smoke=False, overrides=overrides)
 
     full = plan.options.benchmark_points_json.encode()
     full_sha256 = hashlib.sha256(full).hexdigest()
@@ -2900,7 +3093,97 @@ def test_resume_publishes_saved_zero_kv_prefill_without_rerun(monkeypatch, tmp_p
         assert checkpoint["cells"][decode.cell_id] == records[decode.cell_id]
 
 
-def test_plain_resume_recovers_interrupted_attempt_without_rerun(monkeypatch, tmp_path):
+@pytest.mark.parametrize("repeated_failure", [False, True])
+@pytest.mark.parametrize("initial_cleanup_error", [False, True])
+@pytest.mark.parametrize("failure_stage", ["teardown", "reclamation", "receipt_unlink"])
+def test_slurm_resume_recovers_after_transient_private_sweep_failure(
+    tmp_path, monkeypatch, repeated_failure, initial_cleanup_error, failure_stage
+):
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
+
+    cell = _cell()
+    plan = _plan(cell)
+    plan.options.executor = "slurm"
+    plan.options.slurm_cpus_per_task = 8
+    plan.options.slurm_cpu_bind = "cores"
+    artifacts = tmp_path / "artifacts"
+    directory = artifacts / plan.sha256[:16] / "smoke/cells" / cell.cell_id
+    raw = directory / "raw/pod-0"
+    raw.mkdir(parents=True)
+    _write_provenance(raw / "collector-provenance.json", cell_id=cell.cell_id, plan_sha256=plan.sha256, attempt_id="a1")
+    (raw / "benchmark.json").write_text(json.dumps(_native_payload(phase="prefill", rank=0, dp=1)))
+    checkpoint = tmp_path / "checkpoints"
+    checkpoint.mkdir()
+    path = checkpoint / "fpm_forward_smoke.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": fpm_runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": plan.sha256,
+                "cells": {
+                    cell.cell_id: {
+                        "status": "cleanup_failed" if initial_cleanup_error else "interrupted",
+                        "attempt_id": "a1",
+                        **(
+                            {"cleanup_error": "initial teardown failed", "diagnostic_error": "failed rewrite"}
+                            if initial_cleanup_error
+                            else {}
+                        ),
+                    }
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    delivery = SlurmDelivery(artifacts, directory)
+    calls = []
+
+    def fail_once():
+        calls.append(True)
+        if len(calls) == 1 or repeated_failure:
+            raise RuntimeError("transient verified-teardown failure")
+
+    reclaim = fpm_runner.reclaim_delivery
+
+    def cleanup():
+        if failure_stage == "teardown":
+            fail_once()
+
+    def reclaim_after_teardown(directory):
+        if failure_stage == "receipt_unlink":
+            if Path(delivery.name).exists():
+                shutil.rmtree(delivery.name)
+            fail_once()
+        elif failure_stage == "reclamation":
+            fail_once()
+        reclaim(directory)
+
+    monkeypatch.setattr(fpm_runner, "reclaim_delivery", reclaim_after_teardown)
+    monkeypatch.setattr(fpm_runner, "_cell_runner", lambda *args: SimpleNamespace(cleanup=cleanup))
+    monkeypatch.setattr(fpm_runner, "_render_cell", lambda *a, **kw: pytest.fail("must reuse the completed attempt"))
+    kwargs = dict(
+        generator_overrides={},
+        checkpoint_dir=str(checkpoint),
+        artifact_root=str(artifacts),
+        resume=True,
+        retry_failed=False,
+        smoke=True,
+    )
+    assert run_collection(plan, **kwargs)
+    assert json.loads(path.read_text())["cells"][cell.cell_id]["status"] == "cleanup_failed"
+    errors = run_collection(plan, **kwargs)
+    entry = json.loads(path.read_text())["cells"][cell.cell_id]
+    assert bool(errors) == repeated_failure
+    assert entry["status"] == ("cleanup_failed" if repeated_failure else "passed")
+    assert ("private_sweep_cleanup_error" in entry) == repeated_failure
+    assert ("cleanup_error" in entry) == (initial_cleanup_error and repeated_failure)
+    assert entry["attempt_id"] == "a1"
+    assert Path(delivery.name).exists() == (repeated_failure and failure_stage != "receipt_unlink")
+    assert (directory / RECEIPT).exists() == repeated_failure
+
+
+@pytest.mark.parametrize("status", ["interrupted", "failed"])
+def test_plain_resume_recovers_complete_attempt_without_rerun(monkeypatch, tmp_path, status):
     cell = _cell()
     plan = _plan(cell)
     artifact_root = tmp_path / "artifacts"
@@ -2917,12 +3200,15 @@ def test_plain_resume_recovers_interrupted_attempt_without_rerun(monkeypatch, tm
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
     checkpoint_path = checkpoint_dir / "fpm_forward_smoke.json"
+    entry = {"status": status, "attempt_id": "attempt-1"}
+    if status == "failed":
+        entry.update(diagnostic_error="cannot sanitize", diagnostic_cleanup_error="cannot discard")
     checkpoint_path.write_text(
         json.dumps(
             {
                 "schema": fpm_runner.CHECKPOINT_SCHEMA,
                 "plan_sha256": plan.sha256,
-                "cells": {cell.cell_id: {"status": "interrupted", "attempt_id": "attempt-1"}},
+                "cells": {cell.cell_id: entry},
             }
         )
     )
@@ -2946,10 +3232,14 @@ def test_plain_resume_recovers_interrupted_attempt_without_rerun(monkeypatch, tm
     assert errors == []
     record = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
     assert record["status"] == "passed"
-    assert record["artifact_recovery"]["original_status"] == "interrupted"
+    assert record["artifact_recovery"]["original_status"] == status
+    assert "diagnostic_error" not in record and "diagnostic_cleanup_error" not in record
 
 
-def test_recovery_rejects_entries_with_cleanup_error(tmp_path):
+@pytest.mark.parametrize(
+    "failure", ["cleanup_error", "private_cleanup_error", "private_sweep_cleanup_error", "redaction", "wrong_attempt"]
+)
+def test_recovery_requires_verified_cleanup_and_diagnostics(tmp_path, monkeypatch, failure):
     cell = _cell()
     plan = _plan(cell)
     root = tmp_path / "artifacts" / plan.sha256[:16] / "smoke"
@@ -2967,18 +3257,49 @@ def test_recovery_rejects_entries_with_cleanup_error(tmp_path):
         "attempt_id": "attempt-1",
         "error_type": "RuntimeError",
         "error": "result copy was interrupted",
-        "cleanup_error": "kubectl delete timed out",
+        "diagnostic_error": "previous rewrite failed",
     }
 
-    # Identical artifacts, but the unverified teardown quarantines the entry:
-    # only a rerun re-drives the verified deletion of the leaked resource.
-    assert fpm_runner._recover_completed_attempt(plan, cell, root, entry) is None
-    del entry["cleanup_error"]
+    if failure.endswith("cleanup_error"):
+        entry[failure] = "teardown failed"
+    elif failure == "wrong_attempt":
+        entry["attempt_id"] = "attempt-2"
+
+    with monkeypatch.context() as scoped:
+        if failure == "redaction":
+
+            def deny_redaction(*args, **kwargs):
+                raise OSError("diagnostic storage still unavailable")
+
+            scoped.setattr(fpm_runner, "sanitize_recovered_diagnostics", deny_redaction)
+        assert fpm_runner._recover_completed_attempt(plan, cell, root, entry) is None
+    assert entry["diagnostic_error"] == "previous rewrite failed"
+    entry.pop(failure, None)
+    entry["attempt_id"] = "attempt-1"
     recovered = fpm_runner._recover_completed_attempt(plan, cell, root, entry)
     assert recovered is not None and recovered["status"] == "passed"
 
 
-def test_cleanup_failure_marks_passed_cell_retryable(monkeypatch, tmp_path):
+@pytest.mark.parametrize("status", ["cleanup_failed", "running"])
+def test_legacy_kubernetes_resume_scrubs_diagnostics_even_if_recovery_is_ineligible(tmp_path, status):
+    cell = _cell()
+    plan = _plan(cell)
+    raw = tmp_path / "cells" / cell.cell_id / "raw/pod-0"
+    raw.mkdir(parents=True)
+    diagnostics = raw / "server-info.json"
+    diagnostics.write_text('{"private": "old-secret"}')
+    benchmark = raw / "benchmark.json"
+    benchmark.write_bytes(b'{"latency": 42}\n')
+    overrides = {"K8sConfig": {"extra_env": [{"name": "PRIVATE_TOKEN", "value": "old-secret"}]}}
+    entry = {"status": status, "attempt_id": "attempt-1"}
+    assert fpm_runner._recover_completed_attempt(plan, cell, tmp_path, entry, generator_overrides=overrides) is None
+    assert json.loads(diagnostics.read_bytes()) == {"private": "<redacted>"}
+    assert benchmark.read_bytes() == b'{"latency": 42}\n'
+
+
+@pytest.mark.parametrize("private_cleanup", [False, True])
+@pytest.mark.parametrize("diagnostic_failure", [False, True])
+def test_cleanup_failure_marks_passed_cell_retryable(monkeypatch, tmp_path, private_cleanup, diagnostic_failure):
     cell = _cell()
     plan = _plan(cell)
 
@@ -3018,7 +3339,7 @@ def test_cleanup_failure_marks_passed_cell_retryable(monkeypatch, tmp_path):
             # fails the cell before any work); only the post-run teardown
             # raises, which is the state this test pins.
             FakeResource.cleanup_calls += 1
-            if FakeResource.cleanup_calls > 1:
+            if FakeResource.cleanup_calls > 1 and not private_cleanup:
                 raise RuntimeError("owned pod remains")
 
     monkeypatch.setattr(fpm_runner, "_render_cell", render_cell)
@@ -3036,9 +3357,36 @@ def test_cleanup_failure_marks_passed_cell_retryable(monkeypatch, tmp_path):
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
 
+    delivery = tmp_path / "private-staging"
+    if private_cleanup:
+        delivery.mkdir()
+
+        def cleanup():
+            raise OSError("private staging deletion denied")
+
+        monkeypatch.setattr(
+            fpm_runner, "new_delivery_directory", lambda *a: SimpleNamespace(name=str(delivery), cleanup=cleanup)
+        )
+
+    if diagnostic_failure:
+        calls = 0
+
+        def sanitize(directory, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                logs = directory / "logs"
+                logs.mkdir(exist_ok=True)
+                (logs / "unsafe.log").write_text("synthetic private diagnostic")
+                raise OSError("diagnostic rewrite denied")
+
+        monkeypatch.setattr(fpm_runner, "redact_diagnostics", sanitize)
+
     errors = run_collection(
         plan,
-        generator_overrides={},
+        generator_overrides={"K8sConfig": {"extra_env": [{"name": "HF_TOKEN", "value": "synthetic-token"}]}}
+        if private_cleanup
+        else {},
         checkpoint_dir=str(checkpoint_dir),
         artifact_root=str(tmp_path / "artifacts"),
         resume=False,
@@ -3047,11 +3395,21 @@ def test_cleanup_failure_marks_passed_cell_retryable(monkeypatch, tmp_path):
         cell_limit=1,
     )
 
-    assert [error["classification"] for error in errors] == ["resource_cleanup_failed"]
+    assert [error["classification"] for error in errors] == [
+        "private_cleanup_failed" if private_cleanup else "resource_cleanup_failed"
+    ] + (["diagnostic_sanitization_failed"] if diagnostic_failure else [])
     checkpoint = json.loads((checkpoint_dir / "fpm_forward_smoke.json").read_text())
     record = checkpoint["cells"][cell.cell_id]
     assert record["status"] == "cleanup_failed"
-    assert record["cleanup_error"] == "owned pod remains"
+    if diagnostic_failure:
+        assert record["diagnostic_error"] == "diagnostic rewrite denied"
+        assert not (Path(record["artifact_dir"]) / "logs" / "unsafe.log").exists()
+    if private_cleanup:
+        assert record["private_cleanup_error"] == "private staging deletion denied"
+        assert record["completed_at"] and "duration_seconds" in record
+        assert (tmp_path / "artifacts/plan-sha/smoke/run-manifest.json").exists()
+    else:
+        assert record["cleanup_error"] == "owned pod remains"
     assert "smoke" not in checkpoint
 
 
@@ -3326,6 +3684,9 @@ def test_render_uses_frozen_model_config_without_resolving_model_path(tmp_path, 
         selected_ops={"dsa_context_module", "dsa_generation_module"},
         options=FPMCollectionOptions.from_args(args),
         model_config_path=str(config_dir),
+        # Pin the runtime as a cluster-only campaign would. Rendering frozen
+        # metadata must not depend on downloading operation timing tables.
+        collector_config={"aic_database_version": "0.27.0"},
     )
     assert plan.capability.model_config.source_kind == "explicit"
 
@@ -3846,9 +4207,15 @@ def test_resume_survives_pruned_raw_artifacts_of_passed_cell(monkeypatch, tmp_pa
     assert manifest["cells"] == {}
 
 
-def test_completed_formal_database_is_terminal_after_commit_validation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("raw_survives", [True, False])
+def test_completed_formal_database_is_terminal_after_commit_validation(monkeypatch, tmp_path, raw_survives):
     cell = _cell()
     plan = _plan(cell)
+    plan.runtime_instrumentation = SimpleNamespace(sha256="bundle", manifest={})
+    monkeypatch.setattr(
+        "collector.fpm_forward.runtime_probe.prepare_collection_observations",
+        lambda *args: plan.runtime_instrumentation,
+    )
     artifact_root = tmp_path / "artifacts"
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
@@ -3870,6 +4237,8 @@ def test_completed_formal_database_is_terminal_after_commit_validation(monkeypat
             }
         )
     )
+    if raw_survives:
+        (artifact_root / plan.sha256[:16] / "cells" / cell.cell_id / "raw").mkdir(parents=True)
     validated = []
 
     def validate(parquet_path, metadata_path, plan_arg, **_kwargs):
@@ -3882,6 +4251,7 @@ def test_completed_formal_database_is_terminal_after_commit_validation(monkeypat
     monkeypatch.setattr("collector.fpm_forward.database.validate_formal_database_commit", validate)
     monkeypatch.setattr("collector.fpm_forward.database.aggregate_cell", forbid_republication)
     monkeypatch.setattr("collector.fpm_forward.database.write_formal_database", forbid_republication)
+    monkeypatch.setattr("collector.fpm_forward.runtime_probe.record_collection_observations", forbid_republication)
 
     errors = run_collection(
         plan,
@@ -4140,6 +4510,34 @@ def test_user_extra_env_reaches_the_render_request_alongside_collector_identitie
     resolved = {item["name"]: item["value"] for item in merged["K8sConfig"]["extra_env"]}
     assert resolved["VLLM_FLASHINFER_ALLREDUCE_BACKEND"] == "trtllm"
     assert resolved["FPM_RUN_ID"] == cell.cell_id
+
+
+@pytest.mark.parametrize("name", ["FPM_NODE_RANK", "FPM_MASTER_ADDR", "FPM_LOCAL_GPU_COUNT"])
+def test_slurm_launcher_owned_environment_is_reserved(name):
+    cell = _cell()
+    plan = _plan(cell)
+    plan.options.executor = "slurm"
+    with pytest.raises(ValueError, match=f"{name} is owned by the Slurm launcher"):
+        _cell_generator_overrides(plan, cell, {"K8sConfig": {"extra_env": [{"name": name, "value": "1"}]}})
+
+
+@pytest.mark.parametrize(
+    ("name", "rejected"),
+    [
+        ("DYN_BENCH_PREFILL_CONTENT", "private-invalid-input"),
+        ("DYN_BENCH_PREFILL_CONTENT", "zeros"),
+        ("FPM_FINALIZATION_TIMEOUT_SECONDS", "private-invalid-input"),
+    ],
+)
+def test_direct_delivery_rejects_invalid_collection_controls(name, rejected):
+    from collector.fpm_forward.config import archive_generator_overrides, resolve_archived_generator_overrides
+
+    overrides = {"K8sConfig": {"extra_env": [{"name": name, "value": rejected}]}}
+    archived = archive_generator_overrides(overrides)
+    for inputs in (overrides, archived):
+        with pytest.raises(ValueError, match=name) as error:
+            resolve_archived_generator_overrides(inputs, environment={name: rejected})
+        assert rejected not in str(error.value)
 
 
 def test_user_extra_env_conflicting_with_collector_identity_fails_closed():
@@ -4469,7 +4867,7 @@ def test_runtime_readiness_configuration_rejects_invalid_budget(seconds):
 def test_runtime_environment_uses_configured_path_and_budget_before_engine(tmp_path):
     cell = _cell()
     plan = _plan(cell)
-    plan.capability = SimpleNamespace(architecture="DeepseekV41ForCausalLM")
+    plan.capability.architecture = "DeepseekV41ForCausalLM"
     plan.options.decoder_replay = False
     settings = {
         "K8sConfig": {
@@ -4479,24 +4877,30 @@ def test_runtime_environment_uses_configured_path_and_budget_before_engine(tmp_p
             ]
         }
     }
-    overrides = _cell_generator_overrides(plan, cell, settings)
-    fpm_runner._write_runtime_environment(tmp_path, overrides)
-    actual = subprocess.run(
+    worker = {}
+    _render_cell(plan, cell, tmp_path, settings, worker_environment=worker)
+    runtime_path = tmp_path / fpm_runner.RUNTIME_ENV_FILENAME
+    assert "/custom/runtime components/src" not in runtime_path.read_text()
+    assert "DYN_FPM_DSV41_REAL_KV=1" in runtime_path.read_text()
+    program, delivery = fpm_runner._worker_command(
         [
             "bash",
             "-c",
             'source "$1"; printf "%s\\n%s\\n" "$PYTHONPATH" "$FPM_READINESS_TIMEOUT_SECONDS"',
             "bash",
-            str(tmp_path / fpm_runner.RUNTIME_ENV_FILENAME),
+            str(runtime_path),
         ],
+        worker,
+    )
+    actual = subprocess.run(
+        program,
+        input=delivery["stdin_text"],
         check=True,
         capture_output=True,
         text=True,
     )
     assert actual.stdout.splitlines() == ["/tmp/fpm-bench:/custom/runtime components/src", "600"]
-    env = {item["name"]: item["value"] for item in overrides["K8sConfig"]["extra_env"]}
-    assert env["PYTHONPATH"] == actual.stdout.splitlines()[0]
-    assert env["DYN_FPM_DSV41_REAL_KV"] == "1"
+    assert worker["PYTHONPATH"] == actual.stdout.splitlines()[0]
 
 
 def test_runtime_default_path_is_adapter_owned():
@@ -4735,14 +5139,16 @@ def test_startup_environment_activates_the_runtime_adapter_before_preflight(tmp_
             directory = tmp_path / kind / phase
             directory.mkdir(parents=True)
             fpm_runner._write_runtime_environment(directory, _cell_generator_overrides(plan, cell, {}))
-            # The default and V4.1 files are the ones from before the GLM-5.3-Flash adapter.
-            assert (directory / fpm_runner.RUNTIME_ENV_FILENAME).read_text().splitlines() == [
-                "# Generated Collector startup environment; engine settings remain in run.sh.",
-                *lines,
-                "export FPM_READINESS_TIMEOUT_SECONDS=900",
-                "export DYN_BENCH_KV_WARMUP=on",
-                "export DYN_BENCH_PREFILL_REAL_SEED=on",
-            ]
+            startup = (directory / fpm_runner.RUNTIME_ENV_FILENAME).read_text().splitlines()
+            assert set(lines) <= set(startup)
+            assert f"export FPM_RUN_ID={cell.cell_id}" in startup
+            assert "export DYN_FPM_BENCHMARK_OUTPUT_PATH=/results/benchmark.json" in startup
+            assert "export FPM_READINESS_TIMEOUT_SECONDS=900" in startup
+            assert "export DYN_BENCH_KV_WARMUP=on" in startup
+            assert "export DYN_BENCH_PREFILL_REAL_SEED=on" in startup
+            for other, other_lines in adapter_lines.items():
+                if other != kind:
+                    assert not set(other_lines).difference(lines).intersection(startup)
 
 
 @pytest.mark.parametrize("transport", ["kubernetes", "slurm"])
@@ -4768,6 +5174,12 @@ def test_generated_finalization_budget_reaches_staged_collector(
     base = {"K8sConfig": {"k8s_image": "nvcr.io/nvidia/ai-dynamo/vllm-runtime:test"}}
     if budget is not None:
         base["K8sConfig"]["extra_env"] = [{"name": "FPM_FINALIZATION_TIMEOUT_SECONDS", "value": budget}]
+    invalid_budget = budget in ("", "0", "3601", "invalid")
+    if invalid_budget:
+        with pytest.raises(ValueError, match="collection control FPM_FINALIZATION_TIMEOUT_SECONDS"):
+            _render_cell(_plan(cell), cell, tmp_path, base)
+        del base["K8sConfig"]["extra_env"]
+        inherited = budget
     _render_cell(_plan(cell), cell, tmp_path, base)
     files = [tmp_path / name for name in ("fpm_env.sh", "collector-runtime-env.sh", "run.sh")]
 
@@ -4829,7 +5241,7 @@ def test_generated_finalization_budget_reaches_staged_collector(
         timeout=10,
         check=False,
     )
-    if budget in ("", "0", "3601", "invalid"):
+    if invalid_budget:
         assert completed.returncode == 2, completed.stderr
         assert "FPM_FINALIZATION_TIMEOUT_SECONDS must be an integer from 1 through 3600" in completed.stderr
         assert not completed.stdout
@@ -4930,3 +5342,845 @@ def test_nested_llm_config_checkpoint_reaches_the_parsed_metadata_and_the_render
     assert request["ModelConfig"]["is_moe"] is True
     assert request["ModelConfig"]["required_tp"] == 1
     assert "--model private-org/pod-only-omni" in (cell_dir / "run.sh").read_text()
+
+
+def test_checkpoint_metadata_uses_already_audited_bundle_without_reopening_source():
+    from collector.fpm_forward import runtime_k31
+
+    cell = _cell(phase="decode", strategy="tep")
+    base = _plan(cell)
+    base.capability.architecture = "KimiK31ForConditionalGeneration"
+    runtime = json.loads((Path(runtime_k31.__file__).parent / "runtime/vllm-kimi-k31.example.json").read_text())[
+        "runtime"
+    ]
+
+    class FrozenPlan:
+        def __getattr__(self, name):
+            if name == "runtime_instrumentation":
+                raise AssertionError("metadata reopened the original source bundle")
+            return getattr(base, name)
+
+    assert _configured_sampling_metadata(
+        FrozenPlan(), cell, smoke=False, bundle=SimpleNamespace(manifest={"runtime": runtime})
+    ) == {"decode_prefix_caching": "disabled"}
+
+
+@pytest.mark.parametrize("history", [0, 128])
+def test_k31_prefill_acceptance_and_recovery_require_zero_history(tmp_path, history):
+    cell = _cell(phase="prefill")
+    plan = _plan(cell)
+    plan.capability.architecture = "KimiK31ForConditionalGeneration"
+    raw = tmp_path / "cells" / cell.cell_id / "raw" / "pod-0"
+    raw.mkdir(parents=True)
+    payload = _native_payload(phase="prefill", rank=0, dp=1, prefill_history=history)
+    path = raw / "benchmark.json"
+    path.write_text(json.dumps(payload))
+    before = path.read_bytes()
+    _write_provenance(
+        raw / "collector-provenance.json", cell_id=cell.cell_id, plan_sha256=plan.sha256, attempt_id="attempt"
+    )
+    if history:
+        from collector.fpm_forward.database import KdaSeedError
+
+        with pytest.raises(KdaSeedError, match="zero historical KV"):
+            _runtime_collection_summary(cell, raw.parent, plan=plan)
+    else:
+        assert _runtime_collection_summary(cell, raw.parent, plan=plan)["measured_point_count"] == 1
+    recovered = fpm_runner._recover_completed_attempt(
+        plan, cell, tmp_path, {"status": "failed", "attempt_id": "attempt"}
+    )
+    assert (recovered is None) == bool(history)
+    if not history:
+        assert recovered["status"] == "passed"
+    assert path.read_bytes() == before  # rejection never rewrites retained truth
+
+
+@pytest.mark.parametrize("status", ["passed", "failed"])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "kvwarm_fake_fallback",
+        "kvwarm_real_kv",
+        "disabled",
+        "contradictory-row",
+        "malformed-flag",
+        "mixed-stamps",
+        "explicit-real",
+    ],
+)
+def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_path, monkeypatch, status, marker):
+    from .test_fpm_forward import _WARM_ELIGIBLE, _synthetic_decode_cell
+
+    _, cell, source = _synthetic_decode_cell(
+        tmp_path,
+        kvwarm=_WARM_ELIGIBLE,
+        markers=(marker if marker.startswith("kvwarm_") else "kvwarm_real_kv",),
+        parallel_strategy="pure_tp" if marker == "disabled" else "tp",
+    )
+    plan = _plan(cell)
+    plan.capability.model_config = ResolvedModelConfig(
+        {"linear_attn_config": {"num_heads": 12, "head_dim": 128}},
+        source_kind="test",
+        source_reference="synthetic KDA state",
+    )
+    artifact_root = tmp_path / "campaign"
+    cell_dir = artifact_root / plan.sha256[:16] / "smoke" / "cells" / cell.cell_id
+    shutil.copytree(source, cell_dir)
+    payload = json.loads((cell_dir / "raw/pod-0/benchmark.json").read_text())
+    if marker in {"disabled", "contradictory-row", "malformed-flag"}:
+        invalid = {**payload, "kvwarm": {**payload["kvwarm"], "enabled": False}}
+        if marker == "malformed-flag":
+            invalid["kvwarm"]["enabled"] = "true"
+        if marker == "contradictory-row":
+            invalid["results"] = [{**payload["results"][0], "kv_seed_regime": "real_kv"}]
+        (cell_dir / "raw/pod-0/benchmark.json").write_text(json.dumps(invalid))
+    elif marker in {"mixed-stamps", "explicit-real"}:
+        recorded = json.loads(json.dumps(payload))
+        row = recorded["results"][0]
+        row["kv_seed_regime"] = "real_kv"
+        if marker == "mixed-stamps":
+            row["point"]["sample_reasons"].append("kvwarm_fake_fallback")
+        (cell_dir / "raw/pod-0/benchmark.json").write_text(json.dumps(recorded))
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    checkpoint_path = checkpoint_dir / "fpm_forward_smoke.json"
+    checkpoint_path.write_text(
+        json.dumps(
+            {
+                "schema": fpm_runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": plan.sha256,
+                "cells": {cell.cell_id: {"status": status, "attempt_id": "attempt"}},
+            }
+        )
+    )
+    attempts = []
+
+    def render(*args, **kwargs):
+        attempts.append(True)
+        directory = args[2]
+        (directory / "k8s_deploy.yaml").write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
+        for name in ("run.sh", "fpm_env.sh", "collector-runtime-env.sh"):
+            (directory / name).write_text("#!/bin/sh\n")
+
+    class Resource:
+        def __init__(self, *_args):
+            pass
+
+        def cleanup(self):
+            pass
+
+        def apply(self):
+            pass
+
+        def wait_ready(self, *_args):
+            return ["pod-0"]
+
+        def stage(self, *_args):
+            pass
+
+        def prepare_attempt(self, _pods, **kwargs):
+            self.identity = kwargs
+
+        def execute(self, *_args):
+            pass
+
+        def collect(self, *_args, **kwargs):
+            raw = cell_dir / "raw/pod-0"
+            raw.mkdir(parents=True, exist_ok=True)
+            # The fresh synthetic attempt supplies publishable state evidence.
+            (raw / "benchmark.json").write_text(json.dumps(payload).replace("kvwarm_fake_fallback", "kvwarm_real_kv"))
+            _write_provenance(
+                raw / "collector-provenance.json",
+                cell_id=cell.cell_id,
+                plan_sha256=plan.sha256,
+                attempt_id=self.identity["attempt_id"],
+            )
+
+    monkeypatch.setattr(fpm_runner, "_render_cell", render)
+    monkeypatch.setattr(fpm_runner, "KubernetesCellRunner", Resource)
+    assert (
+        run_collection(
+            plan,
+            generator_overrides={},
+            checkpoint_dir=str(checkpoint_dir),
+            artifact_root=str(artifact_root),
+            resume=True,
+            retry_failed=True,
+            smoke=True,
+        )
+        == []
+    )
+    record = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
+    assert record["status"] == "passed"
+    reused = marker in {"kvwarm_real_kv", "explicit-real"}
+    assert attempts == ([] if reused else [True])
+    assert (record["attempt_id"] == "attempt") == reused
+
+
+@pytest.mark.parametrize("original", ["retained-test-value", ""])
+def test_replacement_verifies_original_credential_before_discarding_failed_attempt(tmp_path, monkeypatch, original):
+    from collector.fpm_forward.config import archive_generator_overrides, resolve_archived_generator_overrides
+
+    cell = _cell()
+    plan = _plan(cell)
+    name = "FPM_PRIVATE_FIXTURE"
+    overrides = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": name, "value": original}]}})
+    root = tmp_path / "campaign"
+    directory = root / plan.sha256[:16] / "smoke" / "cells" / cell.cell_id
+    evidence = directory / "raw" / "prior-attempt"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_bytes(b"retained evidence")
+    checkpoint_path = tmp_path / "checkpoints" / "fpm_forward_smoke.json"
+    checkpoint_path.parent.mkdir()
+    checkpoint_path.write_text(
+        json.dumps(
+            {
+                "schema": fpm_runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": plan.sha256,
+                "cells": {cell.cell_id: {"status": "failed", "attempt_id": "original"}},
+            }
+        )
+    )
+    before = checkpoint_path.read_bytes()
+    kwargs = dict(
+        generator_overrides=overrides,
+        checkpoint_dir=str(checkpoint_path.parent),
+        artifact_root=str(root),
+        resume=True,
+        retry_failed=True,
+        smoke=True,
+    )
+    for value in (None, "changed-test-value"):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match="requires the original value"):
+            run_collection(plan, **kwargs)
+        assert checkpoint_path.read_bytes() == before
+        assert evidence.read_bytes() == b"retained evidence"
+
+    delivered = []
+
+    def record_render(*args, **kwargs):
+        if kwargs.get("resolve_environment") is False:
+            monkeypatch.setenv(name, "changed-after-verification")
+            return
+        delivered.extend(resolve_archived_generator_overrides(overrides)["K8sConfig"]["extra_env"])
+        raise ValueError("end of synthetic launch")
+
+    monkeypatch.setenv(name, original)
+    monkeypatch.setattr(fpm_runner, "_render_cell", record_render)
+    assert run_collection(plan, **kwargs)
+    assert {item["name"]: item["value"] for item in delivered}[name] == original
+    assert not evidence.exists()
+    assert json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]["attempt_id"] != "original"
+
+
+@pytest.mark.parametrize("missing_rank", [None, 0, 1])
+def test_k31_native_exact_context_is_required_on_every_decode_rank(tmp_path, missing_rank):
+    cell = _cell(phase="decode", dp=2)
+    plan = _plan(cell)
+    plan.capability.architecture = "KimiK31ForConditionalGeneration"
+    plan.capability.model_config = ResolvedModelConfig(
+        {"linear_attn_config": {}}, source_kind="test", source_reference="synthetic KDA"
+    )
+    for rank in range(2):
+        raw = tmp_path / str(rank)
+        raw.mkdir()
+        _write_provenance(raw / "collector-provenance.json", cell_id=cell.cell_id)
+        payload = _native_payload(phase="decode", rank=rank, dp=2)
+        payload["kvwarm"] = {"enabled": True, "warm_eligible": True, "skip_reason": None}
+        if rank != missing_rank:
+            payload["kvwarm"]["initialization_strategy"] = "native_exact_context"
+
+        def stamp(value):
+            if isinstance(value, dict):
+                if "point_type" in value:
+                    value["sample_reasons"] = ["kvwarm_real_kv"]
+                for item in value.values():
+                    stamp(item)
+            elif isinstance(value, list):
+                for item in value:
+                    stamp(item)
+
+        stamp(payload)
+        (raw / "benchmark.json").write_text(json.dumps(payload))
+    if missing_rank is None:
+        assert _runtime_collection_summary(cell, tmp_path, plan=plan)["measured_point_count"] == 1
+    else:
+        with pytest.raises(ValueError, match="KDA decode publication requires real_kv"):
+            _runtime_collection_summary(cell, tmp_path, plan=plan)
+    # Older KDA models retain their existing envelope contract.
+    plan.capability.architecture = "OtherKdaModel"
+    assert _runtime_collection_summary(cell, tmp_path, plan=plan)["measured_point_count"] == 1
+
+
+@pytest.mark.parametrize("history", [0, 128])
+@pytest.mark.parametrize("status", ["passed", "failed"])
+def test_k31_prefill_resume_retries_historical_kv_and_retains_zero_history(tmp_path, monkeypatch, history, status):
+    cell = _cell(phase="prefill")
+    plan = _plan(cell)
+    plan.capability.architecture = "KimiK31ForConditionalGeneration"
+    root = tmp_path / "artifacts" / plan.sha256[:16] / "smoke"
+    raw = root / "cells" / cell.cell_id / "raw" / "pod-0"
+    raw.mkdir(parents=True)
+    payload = _native_payload(phase="prefill", rank=0, dp=1, prefill_history=history)
+    (raw / "benchmark.json").write_text(json.dumps(payload))
+    _write_provenance(
+        raw / "collector-provenance.json", cell_id=cell.cell_id, plan_sha256=plan.sha256, attempt_id="original"
+    )
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint_path = checkpoint_dir / "fpm_forward_smoke.json"
+    checkpoint_path.write_text(
+        json.dumps(
+            {
+                "schema": fpm_runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": plan.sha256,
+                "cells": {cell.cell_id: {"status": status, "attempt_id": "original"}},
+            }
+        )
+    )
+    # This CPU fixture tests retry admission, independently of the existing
+    # source-bound worker/instrumentation qualification tests.
+    monkeypatch.setattr(fpm_runner, "_require_k31_execution_inputs", lambda _: None)
+    attempts = []
+
+    def render(*args, **kwargs):
+        attempts.append(True)
+        raise RuntimeError("synthetic retry admitted; no GPU launch")
+
+    monkeypatch.setattr(fpm_runner, "_render_cell", render)
+    errors = run_collection(
+        plan,
+        generator_overrides={},
+        checkpoint_dir=str(checkpoint_dir),
+        artifact_root=str(tmp_path / "artifacts"),
+        resume=True,
+        retry_failed=True,
+        smoke=True,
+    )
+    record = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
+    assert attempts == ([True] if history else [])
+    assert record["status"] == ("failed" if history else "passed")
+    assert bool(errors) == bool(history)
+    if not history:
+        assert record["attempt_id"] == "original"
+
+
+def test_preflight_rejects_replaced_public_environment(tmp_path, monkeypatch):
+    cell = _cell()
+    write = fpm_runner._atomic_json
+
+    def replace_request(path, payload):
+        write(path, payload)
+        if path.name == "generator-request.json":
+            changed = json.loads(path.read_bytes())
+            for entry in changed["K8sConfig"]["extra_env"]:
+                if entry["name"] == "DYN_BENCH_POOL_TAG":
+                    entry["value"] = "another-pool"
+            path.write_text(json.dumps(changed))
+
+    monkeypatch.setattr(fpm_runner, "_atomic_json", replace_request)
+    overrides = {"K8sConfig": {"extra_env": [{"name": "DYN_BENCH_POOL_TAG", "value": "original-pool"}]}}
+    with pytest.raises(ValueError, match="environment changed after"):
+        _render_cell(_plan(cell), cell, tmp_path, overrides)
+    assert not (tmp_path / fpm_runner.RUNTIME_ENV_FILENAME).exists()
+
+
+@pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
+def test_real_renderer_archives_environment_digest_and_delivers_runtime_value(tmp_path, monkeypatch, executor):
+    token = 'synthetic-"private"-$746 café'
+    expected = {
+        "HF_TOKEN": token,
+        "PRIVATE_EMPTY": "",
+        "PYTHONPATH": "/synthetic/$overlay 'one'",
+        "PYTHONUSERBASE": "/synthetic/user site",
+    }
+    cell = _cell(dp=4)
+    worker = {}
+    _render_cell(
+        _plan(cell),
+        cell,
+        tmp_path,
+        {"K8sConfig": {"extra_env": [{"name": k, "value": v} for k, v in expected.items()]}},
+        worker_environment=worker,
+    )
+    assert worker == expected
+    saved = json.loads((tmp_path / "generator-request.json").read_text())
+    for name, value in expected.items():
+        assert {
+            "name": name,
+            "value_from_env": name,
+            "value_sha256": hashlib.sha256(value.encode()).hexdigest(),
+        } in saved["K8sConfig"]["extra_env"]
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            for value in expected.values():
+                if value:
+                    assert value.encode() not in data and json.dumps(value)[1:-1].encode() not in data
+    assert "export PRIVATE_EMPTY=" not in (tmp_path / fpm_runner.RUNTIME_ENV_FILENAME).read_text()
+
+    command = [
+        sys.executable,
+        "-c",
+        "import hashlib, json, os, sys; "
+        "print(json.dumps([hashlib.sha256(os.environ[k].encode()).hexdigest() for k in sys.argv[1:]]))",
+        *expected,
+    ]
+
+    for name in expected:
+        monkeypatch.delenv(name, raising=False)
+
+    def transport(argv, *, stdin_text, **kwargs):
+        assert json.loads(stdin_text) == expected and token not in str(argv)
+        if executor == "kubernetes":
+            assert argv[0] == "exec" and "-i" in argv
+            local = argv[argv.index("--") + 1 :]
+        else:
+            assert argv[0] == "srun"
+            local = argv[argv.index("/usr/bin/env") :]
+        return fpm_runner._run_command(local, stdin_text=stdin_text, **kwargs)
+
+    if executor == "kubernetes":
+        resource = _runner(tmp_path)
+        resource._kubectl = lambda *argv, **kwargs: transport(list(argv), **kwargs)
+        completed = resource._exec_checked("pod0", command, timeout=30, worker_environment=worker)
+    else:
+        monkeypatch.setenv("SLURM_JOB_ID", "1234")
+        resource = SlurmCellRunner(
+            tmp_path / "k8s_deploy.yaml",
+            tmp_path,
+            image="test-image",
+            mounts=(),
+            total_gpus=8,
+            cpus_per_task=16,
+            cpu_bind="cores",
+        )
+        resource._worker_environment = worker
+        resource.hosts = ["node0"]
+        resource._command = transport
+        completed = resource._exec("node0000", command, timeout=30)
+    assert json.loads(completed.stdout.splitlines()[0]) == [
+        hashlib.sha256(v.encode()).hexdigest() for v in expected.values()
+    ]
+
+
+def test_pythonhome_is_rejected_before_fpm_startup_artifacts(tmp_path):
+    cell = _cell(dp=4)
+    with pytest.raises(ValueError, match="PYTHONHOME"):
+        _render_cell(
+            _plan(cell), cell, tmp_path, {"K8sConfig": {"extra_env": [{"name": "PYTHONHOME", "value": "/alternate"}]}}
+        )
+    assert not (tmp_path / "fpm_env.sh").exists()
+    assert not (tmp_path / "run.sh").exists()
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_collection_checks_deployment_identity_before_writing_or_scheduling(tmp_path, monkeypatch, archived):
+    from collector.fpm_forward.config import archive_generator_overrides, semantic_generator_overrides
+    from collector.fpm_forward.planner import _canonical_hash
+
+    plan = _plan(_cell())
+    accepted = {"K8sConfig": {"extra_env": [{"name": "OMP_NUM_THREADS", "value": "4"}]}}
+    plan.generator_config_sha256 = _canonical_hash(semantic_generator_overrides(accepted))
+    changed = {"K8sConfig": {"extra_env": [{"name": "OMP_NUM_THREADS", "value": "8"}]}}
+    monkeypatch.setattr(fpm_runner, "_render_cell", lambda *_a, **_k: pytest.fail("scheduled a changed deployment"))
+    with pytest.raises(ValueError, match="differ from the frozen collection plan"):
+        run_collection(
+            plan,
+            generator_overrides=archive_generator_overrides(changed) if archived else changed,
+            checkpoint_dir=str(tmp_path / "checkpoint"),
+            artifact_root=str(tmp_path / "artifacts"),
+            resume=False,
+            retry_failed=False,
+        )
+    assert not (tmp_path / "artifacts").exists()
+    assert not (tmp_path / "checkpoint").exists()
+    # Matching references pass identity verification without replay credentials.
+    overrides = archive_generator_overrides(accepted) if archived else accepted
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+
+    def identity_accepted(_plan):
+        raise RuntimeError("identity accepted")
+
+    monkeypatch.setattr(fpm_runner, "_require_k31_execution_inputs", identity_accepted)
+    with pytest.raises(RuntimeError, match="identity accepted"):
+        run_collection(
+            plan,
+            generator_overrides=overrides,
+            checkpoint_dir=str(tmp_path / "checkpoint"),
+            artifact_root=str(tmp_path / "artifacts"),
+            resume=False,
+            retry_failed=False,
+        )
+
+
+@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("token", ['synthetic-private-"worker-stream"', "private-\"both'-quotes"])
+def test_kubernetes_worker_streams_redact_configured_private_values(tmp_path, monkeypatch, failure, token):
+    resource = _runner(tmp_path)
+    resource._private_values = (token,)
+
+    def run(pod, timeout):
+        if failure:
+            raise RuntimeError("worker stderr " + token)
+        return pod, subprocess.CompletedProcess([], 0, "stdout " + token, "stderr " + token)
+
+    resource._run_pod = run
+    if failure:
+        with pytest.raises(RuntimeError, match="worker stderr <redacted>"):
+            resource.execute(["pod-0"])
+    else:
+        resource.execute(["pod-0"])
+    logs = list((tmp_path / "logs").glob("*.log"))
+    assert logs
+    assert all(token not in path.read_text() and "<redacted>" in path.read_text() for path in logs)
+
+
+@pytest.mark.parametrize("failure", [None, "teardown", "publication", "host_loss"])
+def test_private_slurm_result_mount_and_resume_keep_measurements(tmp_path, monkeypatch, failure):
+    from collector.fpm_forward.private_inputs import RECEIPT, private_delivery_path
+
+    cell = _cell()
+    plan = _plan(cell)
+    plan.options.executor = "slurm"
+    plan.options.slurm_cpus_per_task = 8
+    plan.options.slurm_cpu_bind = "cores"
+    artifacts = tmp_path / "campaign"
+    checkpoints = tmp_path / "checkpoints"
+    directory = artifacts / plan.sha256[:16] / "smoke/cells" / cell.cell_id
+    secret = "synthetic-private-cache-dir"
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    native = json.dumps(_native_payload(phase="prefill", rank=0, dp=1)).encode()
+    launches = []
+    repaired = False
+    live = None
+
+    def render(_plan, _cell, stage, *args, **kwargs):
+        for filename in ("k8s_deploy.yaml", "run.sh", "fpm_env.sh", "collector-runtime-env.sh"):
+            (stage / filename).write_text("synthetic")
+        (stage / "k8s_deploy.yaml").write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
+
+    class Resource:
+        def __init__(self):
+            self.cell_dir = self.output_dir = directory
+
+        def cleanup(self):
+            if launches and failure == "teardown" and not repaired:
+                raise OSError("worker still running")
+
+        def apply(self):
+            launches.append("launch")
+
+        def wait_ready(self, expected):
+            return ["node0000"]
+
+        def stage(self, pods, files):
+            nonlocal live
+            live = self.output_dir / "raw" / pods[0]
+            assert not live.is_relative_to(artifacts)
+            assert live.is_relative_to(private_delivery_path(directory))
+            live.mkdir(parents=True)
+            self.runtime_dir.mkdir()
+            (self.runtime_dir / "run.sh").write_text("secret worker script " + secret)
+            (self.runtime_dir / "runtime-error.log").write_text("diagnosis " + secret)
+
+        def prepare_attempt(self, pods, *, cell_id, plan_sha256, attempt_id, **kwargs):
+            _write_provenance(
+                live / "collector-provenance.json", cell_id=cell_id, plan_sha256=plan_sha256, attempt_id=attempt_id
+            )
+
+        def execute(self, pods):
+            (live / "benchmark.json").write_bytes(native)
+            (live / "resolved-config.json").write_text(json.dumps({"private_cache": secret}))
+            assert not (directory / "raw/node0000/resolved-config.json").exists()
+            if failure == "host_loss":
+                raise SystemExit("host stopped")
+
+        collect = SlurmCellRunner.collect
+
+    monkeypatch.setattr(fpm_runner, "_render_cell", render)
+    monkeypatch.setattr(fpm_runner, "_cell_runner", lambda *args: Resource())
+    snapshot = fpm_runner.publish_private_diagnostics
+
+    def publish(*args, **kwargs):
+        if failure in {"publication", "host_loss"} and not repaired:
+            if failure == "host_loss":
+                raise SystemExit("host stopped")
+            raise OSError("archive storage unavailable")
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(fpm_runner, "publish_private_diagnostics", publish)
+    kwargs = dict(
+        generator_overrides={"K8sConfig": {"extra_env": [{"name": "HF_HUB_CACHE", "value": secret}]}},
+        artifact_root=str(artifacts),
+        checkpoint_dir=str(checkpoints),
+        smoke=True,
+        retry_failed=False,
+    )
+    if failure == "host_loss":
+        with pytest.raises(SystemExit):
+            run_collection(plan, resume=False, **kwargs)
+    else:
+        assert bool(run_collection(plan, resume=False, **kwargs)) == bool(failure)
+    assert (directory / RECEIPT).exists() == bool(failure)
+    if failure == "teardown":
+        (live / "late.log").write_text("late " + secret)
+        assert not (directory / "raw/node0000/late.log").exists()
+    for path in artifacts.rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes()
+    repaired = True
+    assert run_collection(plan, resume=True, **kwargs) == []
+    assert launches == ["launch"]
+    assert not (directory / RECEIPT).exists() and not live.exists()
+    retained = directory / "raw/node0000"
+    assert (retained / "benchmark.json").read_bytes() == native
+    assert (directory / "logs/slurm-runtime/runtime-error.log").read_text() == "diagnosis <redacted>"
+    assert not (directory / "logs/slurm-runtime/run.sh").exists()
+    assert json.loads((retained / "resolved-config.json").read_text()) == {"private_cache": "<redacted>"}
+    if failure == "teardown":
+        assert (retained / "late.log").read_text() == "late <redacted>"
+
+
+@pytest.mark.parametrize("teardown_fails", [False, True])
+def test_collection_reclaims_private_slurm_receipt_after_verified_teardown(tmp_path, monkeypatch, teardown_fails):
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
+
+    cell = _cell()
+    plan = _plan(cell)
+    plan.options.executor = "slurm"
+    plan.options.slurm_cpus_per_task = 8
+    plan.options.slurm_cpu_bind = "cores"
+    artifacts = tmp_path / "artifacts"
+    directory = artifacts / plan.sha256[:16] / "smoke/cells" / cell.cell_id
+    directory.mkdir(parents=True)
+    (directory / "k8s_deploy.yaml").write_text("synthetic owned Slurm identity")
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "shared-private-delivery"))
+    abandoned = SlurmDelivery(artifacts, directory)
+    private_path = Path(abandoned.name)
+    (private_path / "run.sh").write_text("synthetic private delivery")
+    events = []
+
+    def cleanup():
+        events.append("teardown")
+        assert private_path.exists() == (len(events) == 1 or teardown_fails)
+        if teardown_fails:
+            raise RuntimeError("owned Slurm step remains")
+
+    def render(*args, **kwargs):
+        events.append("render")
+        assert not private_path.exists()
+        raise RuntimeError("synthetic stop after verified reclaim")
+
+    monkeypatch.setattr(fpm_runner, "_cell_runner", lambda *args: SimpleNamespace(cleanup=cleanup))
+    monkeypatch.setattr(fpm_runner, "_render_cell", render)
+    errors = run_collection(
+        plan,
+        generator_overrides={},
+        checkpoint_dir=str(tmp_path / "checkpoint"),
+        artifact_root=str(artifacts),
+        resume=False,
+        retry_failed=False,
+        smoke=True,
+    )
+    assert errors
+    assert private_path.exists() == teardown_fails
+    assert (directory / RECEIPT).exists() == teardown_fails
+    assert events == (["teardown"] if teardown_fails else ["teardown", "teardown", "render"])
+
+
+def test_config_redaction_keeps_numeric_measurements_and_backend_markers(tmp_path):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    measured = raw / "benchmark.json"
+    measured.write_text(json.dumps({"latency_ms": 0.044, "batch_size": 4}))
+    before = measured.read_bytes()
+    config = raw / "resolved-config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "config": {
+                    "engine_args": {"kernel_config": {"moe_backend": "triton"}},
+                    "environment": {"OMP_NUM_THREADS": "4", "PRIVATE_INPUT": "triton"},
+                    "max_model_len": 4096,
+                }
+            }
+        )
+    )
+    cell = SimpleNamespace(
+        backend_policy=SimpleNamespace(expected_markers={"config.engine_args.kernel_config.moe_backend": "triton"})
+    )
+    binary = raw / "bad-config.log"
+    binary.write_bytes(b"\xfftriton")
+    redact_diagnostics(tmp_path, ("4", "triton"), cell=cell)
+    assert not binary.exists()
+    assert measured.read_bytes() == before
+    saved = json.loads(config.read_text())["config"]
+    assert saved["max_model_len"] == 4096
+    assert saved["environment"]["OMP_NUM_THREADS"] == "<redacted>"
+    assert saved["environment"]["PRIVATE_INPUT"] == "<redacted>"
+    assert saved["engine_args"]["kernel_config"]["moe_backend"] == "triton"
+
+
+@pytest.mark.parametrize("flag, digit", [("HF_HUB_OFFLINE", "1"), ("TRANSFORMERS_OFFLINE", "0")])
+@pytest.mark.parametrize("historical_control", [False, True])
+def test_offline_flags_preserve_configuration_and_repeat_redaction(
+    tmp_path, monkeypatch, flag, digit, historical_control
+):
+    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.database import _validate_backend_markers
+    from collector.fpm_forward.private_inputs import private_values, redact_diagnostics, sanitize_recovered_diagnostics
+
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    inputs = {flag: digit, name: "sharegpt", "HF_TOKEN": "synthetic-secret"}
+    entries = [{"name": key, "value": value} for key, value in inputs.items()]
+    if historical_control:
+        entries[1] = {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(b"sharegpt").hexdigest()}
+    archived = archive_generator_overrides({"K8sConfig": {"extra_env": entries}})
+    marker = "config.engine_args.attention_config.indexer_kv_dtype"
+    cell = SimpleNamespace(backend_policy=SimpleNamespace(expected_markers={marker: "fp8"}))
+    original = {
+        "config": {
+            "engine_args": {"attention_config": {"indexer_kv_dtype": "fp8"}},
+            "env": [{"name": flag, "value": digit}, {"name": "OTHER", "value": digit}],
+            "environment": inputs,
+            "rank10": "max_model_len=1024",
+        }
+    }
+    trace = (
+        f"max_model_len=1024 rank=10; export {flag}='{digit}'\n"
+        + json.dumps({"name": flag, "value": digit})
+        + "\n"
+        + json.dumps({"value": digit, "name": flag})
+        + "\n"
+        + json.dumps({"name": "OTHER", "value": digit})
+        + "\nsharegpt synthetic-secret"
+    )
+    initial, retry = tmp_path / "initial", tmp_path / "retry"
+    native = b'{"latency_ms": 0.01, "rank": 10}\n'
+    for target in (initial, retry):
+        raw = target / "raw" / "worker"
+        raw.mkdir(parents=True)
+        (raw / "resolved-config.json").write_text(json.dumps(original))
+        (raw / "benchmark.json").write_bytes(native)
+        (raw / "worker.log").write_text(trace)
+    for key, value in inputs.items():
+        monkeypatch.setenv(key, value)
+    redact_diagnostics(initial, private_values(archived), cell=cell)
+    for key in inputs:
+        monkeypatch.delenv(key)
+    sanitize_recovered_diagnostics(retry, archived, environment=inputs, cell=cell)
+    initial_raw, retry_raw = (target / "raw" / "worker" for target in (initial, retry))
+    for filename in ("resolved-config.json", "worker.log", "benchmark.json"):
+        assert (initial_raw / filename).read_bytes() == (retry_raw / filename).read_bytes()
+    assert (retry_raw / "benchmark.json").read_bytes() == native
+    _validate_backend_markers(cell, retry)
+    retained = json.loads((retry_raw / "resolved-config.json").read_text())["config"]
+    assert retained["rank10"] == "max_model_len=1024"
+    assert retained["env"] == [{"name": flag, "value": "<redacted>"}, {"name": "OTHER", "value": digit}]
+    assert retained["environment"] == {
+        flag: "<redacted>",
+        name: "<redacted>" if historical_control else "sharegpt",
+        "HF_TOKEN": "<redacted>",
+    }
+    logs = (retry_raw / "worker.log").read_text().splitlines()
+    assert logs[0] == f"max_model_len=1024 rank=10; export {flag}='<redacted>'"
+    assert json.loads(logs[1]) == json.loads(logs[2]) == {"name": flag, "value": "<redacted>"}
+    assert json.loads(logs[3]) == {"name": "OTHER", "value": digit}
+    assert logs[4] == ("<redacted> <redacted>" if historical_control else "sharegpt <redacted>")
+
+
+@pytest.mark.parametrize("marker_value", ["fp8", "unexpected"])
+def test_private_secret_matching_offline_digit_is_still_redacted(tmp_path, marker_value):
+    from collector.fpm_forward.database import _validate_backend_markers
+    from collector.fpm_forward.private_inputs import private_values, redact, redact_diagnostics
+
+    entries = [{"name": "HF_HUB_OFFLINE", "value": "1"}, {"name": "HF_TOKEN", "value": "1"}]
+    values = private_values({"K8sConfig": {"extra_env": entries}})
+    assert redact("unlabeled secret 1", values) == "unlabeled secret <redacted>"
+    cell = SimpleNamespace(
+        backend_policy=SimpleNamespace(expected_markers={"config.dtype": "fp8"}, policy_id="synthetic")
+    )
+    path = tmp_path / "raw" / "resolved-config.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"config": {"dtype": marker_value}, "private-key-1": "other private diagnostic"}))
+    redact_diagnostics(tmp_path, values, cell=cell)
+    if marker_value == "fp8":
+        assert json.loads(path.read_text()) == {"config": {"dtype": "fp8"}}
+        _validate_backend_markers(cell, tmp_path)
+    else:
+        assert json.loads(path.read_text()) == {}
+        with pytest.raises(ValueError, match="backend marker mismatch"):
+            _validate_backend_markers(cell, tmp_path)
+
+
+def test_private_fp8_value_preserves_the_declared_kimi_indexer_marker(tmp_path):
+    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.database import _validate_backend_markers
+    from collector.fpm_forward.private_inputs import sanitize_recovered_diagnostics
+
+    override = {"name": "PRIVATE_INPUT", "value": "fp8"}
+    archived = archive_generator_overrides({"K8sConfig": {"extra_env": [override]}})
+    assert archived["K8sConfig"]["extra_env"][0]["value_from_env"] == "PRIVATE_INPUT"
+    marker = "config.engine_args.attention_config.indexer_kv_dtype"
+    cell = SimpleNamespace(backend_policy=SimpleNamespace(expected_markers={marker: "fp8"}))
+    path = tmp_path / "raw" / "worker" / "resolved-config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "config": {
+                    "engine_args": {"attention_config": {"indexer_kv_dtype": "fp8"}},
+                    "environment": {"PRIVATE_INPUT": "fp8"},
+                }
+            }
+        )
+    )
+    sanitize_recovered_diagnostics(tmp_path, archived, cell=cell, environment={"PRIVATE_INPUT": "fp8"})
+    _validate_backend_markers(cell, tmp_path)
+    assert json.loads(path.read_text())["config"]["environment"]["PRIVATE_INPUT"] == "<redacted>"
+
+
+def test_worker_repr_error_redacts_both_quote_characters(tmp_path, monkeypatch):
+    from collector.fpm_forward.private_inputs import redact
+
+    token = "synthetic-'both\"-quotes\\secret"
+    resource = _runner(tmp_path)
+    resource._private_values = (token,)
+    resource._kubectl = lambda *a, **kw: subprocess.CompletedProcess([], 1, "", "worker stderr " + token)
+    resource._run_pod = lambda pod, timeout: resource._exec_checked(pod, ["worker"], timeout=timeout)
+    with pytest.raises(RuntimeError) as error:
+        resource.execute(["pod-0"])
+    diagnostics = str(error.value) + (tmp_path / "logs/pod-0.run.stderr.log").read_text()
+    for encoded in (token, repr(token)[1:-1], json.dumps(token)[1:-1]):
+        assert encoded not in diagnostics
+    assert "<redacted>" in diagnostics
+    assert redact(token, (token,)) == "<redacted>"
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_slurm_private_delivery_requires_explicit_shared_root(tmp_path, monkeypatch, configured):
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
+
+    campaign = tmp_path / "campaign"
+    cell = campaign / "cell"
+    cell.mkdir(parents=True)
+    root = tmp_path / "shared"
+    monkeypatch.delenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", raising=False)
+    if not configured:
+        with pytest.raises(ValueError, match="requires AISIMULATE_PRIVATE_DELIVERY_ROOT"):
+            SlurmDelivery(campaign, cell)
+        assert not (cell / RECEIPT).exists()
+        return
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(root))
+    delivery = SlurmDelivery(campaign, cell)
+    assert Path(delivery.name).parent == root
+    assert root.stat().st_mode & 0o777 == 0o700
+    delivery.cleanup()
+    assert not Path(delivery.name).exists()

@@ -1,0 +1,336 @@
+{
+ "acceptance": {
+  "golden_curve": {
+   "at_commit": "d06564bc533cc54584ef6a35837336a2b4b84421",
+   "blob_sha": "46800f97e0b9f291753fba5869b19bcb4e16be0e",
+   "file": "inferencex-e2e/infx/golden_al_distribution/qwen3.8next_mtp.yaml",
+   "measured_on": "qwen3.8-flash-next-fp8, B300, vLLM native MTP, SPEED-Bench coding, output_len 4096",
+   "source_run": "https://github.com/SemiAnalysisAI/InferenceX/actions/runs/33034290269",
+   "thinking_mode": "thinking_on",
+   "values": {
+    "1": 1.65,
+    "2": 2.06,
+    "3": 2.32,
+    "4": 2.47,
+    "5": 2.59,
+    "6": 2.66
+   }
+  },
+  "length_includes_bonus_token": true,
+  "logged": {
+   "intervals": 25170,
+   "max": 3.0,
+   "mean_accept_len": 2.3194755661502935,
+   "min": 2.0,
+   "source": "worker log 'accept len' values"
+  },
+  "mechanism": "SGLang simulated acceptance (SGLANG_SIMULATE_ACC_*), injected by the InferenceX srt-slurm synthetic_acceptance connector for AgentX throughput runs",
+  "method": "match-expected",
+  "pinned_length": 2.32,
+  "sampling": "one draw per verify step shared by the whole batch: floor or ceil of the pinned length, probabilities chosen so the mean equals it (SGLang v0.5.23 spec_utils.sample_simulated_acc_len)",
+  "speculative_num_steps": 3,
+  "token_mode": "real-draft-token"
+ },
+ "corpus": {
+  "filename": "traces.jsonl",
+  "loader": "semianalysis_cc_traces_weka_062126_256k",
+  "repository": "semianalysisai/cc-traces-weka-062126-256k",
+  "revision": "8fecd2fc56694469f758f0afbbb6335ad3043740",
+  "sha256": "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef"
+ },
+ "corpus_cursor": 1,
+ "harness": {
+  "command": "agentx profile --url http://HOST:8000 --model nvidia/Qwen3.8-Flash-Next-NVFP4 --tokenizer nvidia/Qwen3.8-Flash-Next-NVFP4 --concurrency 1 --benchmark-duration 3600 --tokenizer-trust-remote-code --server-metrics http://HOST:8000/metrics --output-artifact-dir DIR --public-dataset semianalysis_cc_traces_weka_062126_256k",
+  "package": "agentx-harness",
+  "random_seed": 42,
+  "seed_basis": "input_config.datasets[0].random_seed; also reproduces every logged lane sample_time percentage",
+  "start_ratio_range_logged": [
+   0.25,
+   0.75
+  ],
+  "version": "1.0.14",
+  "wheel_sha256": "43707f5377ef8095d9afec60aab1ecc8782aa878d022e528332a0b793d56ceaf"
+ },
+ "kv": {
+  "pool_tokens_all_ranks": 3211136,
+  "pool_tokens_per_rank": 3211136,
+  "rest_equals_per_rank_times_tp": true,
+  "source": "REST trace-server-metrics.kvCachePoolTokens"
+ },
+ "lane_count_log": 1,
+ "lanes": [
+  {
+   "corpus_index": 0,
+   "expected_primer_src_outer": 44,
+   "first_request_at_or_after_t_star_flat_index": 45,
+   "lane": 0,
+   "namespace": "weka:fffc8b0f1578cbcf",
+   "primer_check": "match",
+   "root_next_logged": 45,
+   "root_turns_logged": 61,
+   "sample_pct_derived": 53,
+   "sample_pct_logged": 53,
+   "source_end_s": 93846.206,
+   "source_start_s": 0.0,
+   "t_star_ms": 49938007.299016066,
+   "t_star_s": 49938.00729901606,
+   "timeline_first_warmup_src_outer": 44,
+   "trace_id": "002001296e8a8c38ad9d7cc436d691afc602",
+   "validated_pct": true
+  }
+ ],
+ "lanes_all_validated": true,
+ "lanes_in_corpus_order": true,
+ "measured": {
+  "isl_mean": 89618.61378205128,
+  "osl_mean": 1015.5272435897435,
+  "profile_cancelled": 0,
+  "profile_completed_with_ttft": 624,
+  "profile_duration_s": 3626.822118912,
+  "profile_requests": 624,
+  "requests_with_tpot": 624,
+  "timeline_requests": 635,
+  "tpot_ms_mean": 3.285034321249817,
+  "tpot_ms_p50": 3.1482345338785045,
+  "tpot_ms_p90": 3.5678945503962094,
+  "ttft_ms_mean": 336.48589203685924,
+  "ttft_ms_p50": 232.49716,
+  "ttft_ms_p90": 598.8905338000006,
+  "warmup_requests": 11
+ },
+ "plays": {
+  "002001296e8a8c38ad9d7cc436d691afc602": {
+   "corpus_index": 0,
+   "namespace": "weka:fffc8b0f1578cbcf"
+  },
+  "006c98de37d819e95b0840e25426bb7ca99d": {
+   "corpus_index": 1,
+   "namespace": "weka:a16362af2eafb047"
+  },
+  "00ca01c4aaeccee751ae6285beb54dea262f": {
+   "corpus_index": 2,
+   "namespace": "weka:96cec9713732968f"
+  },
+  "0196085d85d2075a50b74cd8795ffbdcea9a": {
+   "corpus_index": 3,
+   "namespace": "weka:fab1ae0945c9682e"
+  },
+  "02bc0afb13f7a2d9efa86c28511261d85c0e": {
+   "corpus_index": 4,
+   "namespace": "weka:18ea2a149dc6c048"
+  },
+  "03e110ac6921c2fe9ac7772a9654314a2beb": {
+   "corpus_index": 5,
+   "namespace": "weka:eb37b4acec2a4807"
+  },
+  "0470d446a4514dfe0c6ad0be92853bd13287": {
+   "corpus_index": 6,
+   "namespace": "weka:51aec66790d22d4a"
+  }
+ },
+ "point": {
+  "conc": 1,
+  "date": "2026-11-03",
+  "decode_ep": 1,
+  "decode_tp": 1,
+  "framework": "sglang",
+  "hardware": "b300",
+  "id": "447135",
+  "image": "lmsysorg/sglang:nightly-dev-cu13-20261028-586355a8@sha256:b4f09a2ccbcfcc262d49600c3cd7f8581a793ea7d104947257b6a95500953b90",
+  "offload_mode": "off",
+  "precision": "fp4",
+  "recipe_fingerprint": "9583feb09f5923138cfa3493b6bec8cda97725ac14ffc7f184b9f31efd19a39b",
+  "spec_method": "mtp"
+ },
+ "producer": {
+  "head_sha": "d06564bc533cc54584ef6a35837336a2b4b84421",
+  "run_attempt": 1,
+  "run_started_at": "2026-10-30T19:39:47Z",
+  "run_url": "https://github.com/SemiAnalysisAI/InferenceX/actions/runs/41117066222/attempts/1"
+ },
+ "profile": {
+  "concurrency": 1,
+  "duration_seconds": 3600.0,
+  "grace_period_seconds": 30.0,
+  "input_config_source": "agentic.zip:aiperf_artifacts/profile_export_aiperf.json#/input_config",
+  "random_seed": 42,
+  "system_idle_gap_cap_seconds": 10.0,
+  "trace_idle_gap_cap_seconds": 300.0,
+  "trajectory_start_max_ratio": 0.75,
+  "trajectory_start_min_ratio": 0.25,
+  "warmup_requests_per_lane": 10
+ },
+ "runtime_caveat": {
+  "evidence_env": {
+   "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH": "1",
+   "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH": "1",
+   "SGLANG_Q35MF_BK_VEC_COPY": "1",
+   "SGLANG_Q35MF_EDGE_PACKED_VERIFY_BCAST": "1",
+   "SGLANG_Q35MF_EDGE_SHM_SYNC": "1"
+  },
+  "kind": "nightly-fast-paths",
+  "measured_runtime": "0.0.0.dev1+g586355a83",
+  "reasons": [
+   "spec-verify fast paths absent in v0.5.23: post-verify CUDA graph, packed verify broadcast, shm sync, vectorized copy (env-gated, enabled by the recipe)"
+  ],
+  "reference_runtime": "0.5.23",
+  "source": "AISIM-2533 write-up"
+ },
+ "schema": "aisim.inferencex-agentx-workload/v1",
+ "server": {
+  "accept_log": {
+   "intervals": 25170,
+   "max": 3.0,
+   "mean": 2.3194755661502935,
+   "min": 2.0
+  },
+  "args": {
+   "attention-backend": "trtllm_mha",
+   "chunked-prefill-size": 16384,
+   "context-length": 262144,
+   "cuda-graph-backend-decode": "full",
+   "cuda-graph-backend-prefill": "breakable",
+   "cuda-graph-bs-decode": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    10,
+    12,
+    14,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    72,
+    80,
+    88,
+    96
+   ],
+   "cuda-graph-max-bs-decode": 96,
+   "data-parallel-size": 1,
+   "decode-log-interval": 10,
+   "disable-shared-experts-fusion": true,
+   "enable-cache-report": true,
+   "enable-linear-replayssm-spec": true,
+   "enable-metrics": true,
+   "expert-parallel-size": 1,
+   "kv-cache-dtype": "bfloat16",
+   "linear-attn-decode-backend": "flashinfer",
+   "linear-attn-prefill-backend": "flashinfer",
+   "linear-attn-verify-backend": "triton",
+   "mamba-ssm-dtype": "bfloat16",
+   "max-prefill-tokens": 16384,
+   "max-running-requests": 96,
+   "mem-fraction-static": 0.88,
+   "moe-a2a-backend": "none",
+   "moe-runner-backend": "flashinfer_trtllm",
+   "page-size": 64,
+   "pipeline-parallel-size": 1,
+   "ple-offload-backend": "pinned",
+   "ple-offload-embedding": true,
+   "quantization": "modelopt_mixed",
+   "random-seed": 35,
+   "reasoning-parser": "auto",
+   "revision": "fc694b54fb0174e0913e6adf86691ef85a4ead47",
+   "scheduler-recv-interval": 1,
+   "served-model-name": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+   "speculative-algorithm": "NEXTN",
+   "speculative-draft-kv-cache-dtype": "bfloat16",
+   "speculative-draft-model-revision": "fc694b54fb0174e0913e6adf86691ef85a4ead47",
+   "speculative-eagle-topk": 1,
+   "speculative-moe-runner-backend": "flashinfer_trtllm",
+   "speculative-num-draft-tokens": 4,
+   "speculative-num-steps": 3,
+   "stream-interval": 20,
+   "tensor-parallel-size": 1,
+   "tokenizer-worker-num": 6,
+   "trust-remote-code": true,
+   "watchdog-timeout": 1800
+  },
+  "container": "lmsysorg/sglang:nightly-dev-cu13-20261028-586355a8@sha256:b4f09a2ccbcfcc262d49600c3cd7f8581a793ea7d104947257b6a95500953b90",
+  "driver": "580.159.03",
+  "effective": {
+   "kv_cache": {
+    "allocated_dtype": "bfloat16"
+   },
+   "server_args": {
+    "attention_backend": "trtllm_mha",
+    "chunked_prefill_size": 16384,
+    "context_length": 262144,
+    "disable_radix_cache": false,
+    "dp_size": 1,
+    "enable_dp_attention": false,
+    "enable_hierarchical_cache": false,
+    "enable_linear_replayssm_spec": true,
+    "ep_size": 1,
+    "hicache_io_backend": "kernel",
+    "hicache_mem_layout": "page_first",
+    "hicache_ratio": 2.0,
+    "hicache_size": 0,
+    "hicache_storage_backend": null,
+    "hicache_write_policy": "write_through",
+    "kv_cache_dtype": "bfloat16",
+    "mamba_radix_cache_strategy": "extra_buffer",
+    "mamba_ssm_dtype": "bfloat16",
+    "max_mamba_cache_size": null,
+    "max_prefill_tokens": 16384,
+    "max_running_requests": 96,
+    "mem_fraction_static": 0.88,
+    "model_path": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+    "page_size": 64,
+    "pp_size": 1,
+    "quantization": "modelopt_mixed",
+    "speculative_algorithm": "EAGLE",
+    "speculative_eagle_topk": 1,
+    "speculative_num_draft_tokens": 4,
+    "speculative_num_steps": 3,
+    "tp_size": 1
+   },
+   "source": "server_logs.zip:srt-single-node-logs.tar.gz:./logs/HOST_agg_w0.out",
+   "startup": {
+    "chunked_prefill_size": 16384,
+    "context_len": 262144,
+    "max_prefill_tokens": 16384,
+    "max_running_requests": 96,
+    "max_total_num_tokens_per_rank": 3211136
+   }
+  },
+  "env_sglang": {
+   "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH": "1",
+   "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE": "0",
+   "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH": "1",
+   "SGLANG_Q35MF_BK_VEC_COPY": "1",
+   "SGLANG_Q35MF_EDGE_PACKED_VERIFY_BCAST": "1",
+   "SGLANG_Q35MF_EDGE_SHM_SYNC": "1",
+   "SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING": "1",
+   "SGLANG_Q35MF_MKH_N3B": "1",
+   "SGLANG_Q35MF_MKH_N3C": "1",
+   "SGLANG_SIMULATE_ACC_LEN": "2.32",
+   "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
+   "SGLANG_SIMULATE_ACC_TOKEN_MODE": "real-draft-token",
+   "SGLANG_TIMEOUT_KEEP_ALIVE": "1800"
+  },
+  "fingerprint_sha256": "0e656fe469bae4c6c5435dc4f97b74962e05790e35169cd4f03d908f2d43d507",
+  "gpu": [
+   "NVIDIA B300 SXM6 AC"
+  ],
+  "gpus": 1,
+  "model_repo": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+  "model_revision": "fc694b54fb0174e0913e6adf86691ef85a4ead47",
+  "recipe_lock_sha256": "39ca9e1a96694815e6849cc25291cbbb76dd8b2e449d3be97a8a24fa0c3ec4aa",
+  "sglang_runtime_version": "0.0.0.dev1+g586355a83",
+  "simulated_acceptance_length": 2.32,
+  "workers": 1
+ },
+ "silicon": {
+  "request_timeline": "points/447135/request-timeline.json"
+ }
+}

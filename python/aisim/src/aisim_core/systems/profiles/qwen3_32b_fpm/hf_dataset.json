@@ -1,0 +1,25 @@
+{
+  "format_version": 1,
+  "repo_id": "ai-dynamo/aisim-data",
+  "revision": "d52be03b2c3b986921674122d5402eed6a2b8af2",
+  "profiles": {
+    "h200_sxm-vllm-fp8-tp2": {
+      "admission": "development",
+      "admission_reason": "Schema-v8 table with measured GPU power. No serving qualification: end-to-end Replay power has not been compared with measured power. No archived collection system YAML is published for this table; the bundled system configuration is a reference for reproduction.",
+      "system_config_source": "packaged_reference_not_collection",
+      "files": [
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/h200-sxm/vllm/0.34.0/pure-tp2/fpm/fpm_forward_perf.parquet",
+          "target": "data/h200_sxm/vllm/0.34.0/fpm_forward_perf.parquet",
+          "sha256": "9daa1ac9e5ae0d3e485123c85008c3feed28da7a214c98cdfefa696503dce520"
+        },
+        {
+          "path": "data/fpm/Qwen--Qwen3-32B-FP8/h200-sxm/vllm/0.34.0/pure-tp2/fpm/fpm_forward_perf.metadata.json",
+          "target": "data/h200_sxm/vllm/0.34.0/fpm_forward_perf.metadata.json",
+          "sha256": "66389b3e01ed11e90bcd344eaeb320687be7987ed9483b76ea65775fd3231c1c"
+        }
+      ],
+      "packaged_system": "h200_sxm"
+    }
+  }
+}

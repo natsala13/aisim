@@ -1,0 +1,34 @@
+# DeepSeek-V4.1-Flash, one aggregated worker on four B200s.
+#
+# Workload-facing limits follow the SGLang aggregated recipe (Example D):
+# 262,144-token context, 256 running requests, an 8,192-token prefill budget
+# and prefix reuse on. Parallelism, serial scheduling and the timing settings
+# are unchanged from the 2026-11-24 TRT-LLM pilot.
+tensor_parallel_size: 4
+pipeline_parallel_size: 1
+moe_expert_parallel_size: 4
+enable_attention_dp: false
+max_batch_size: 256
+max_num_tokens: 8192
+max_seq_len: 262144
+enable_chunked_prefill: true
+disable_overlap_scheduler: true
+speculative_config: null
+enable_iter_perf_stats: true
+iter_perf_stats_interval: 1
+attn_backend: TRTLLM
+allreduce_strategy: NCCL
+trust_remote_code: true
+custom_tokenizer: deepseek_v41
+cuda_graph_config:
+  enable_padding: true
+  # AgentX runs at concurrency 15 here, so decode batches stay at or below 16.
+  batch_sizes: [1, 2, 4, 8, 16]
+kv_cache_config:
+  host_cache_size: 0
+  tokens_per_block: 128
+  enable_block_reuse: true
+  enable_partial_reuse: false
+  # TRT-LLM's fraction applies to memory left after the weights load. 0.6 is
+  # its V4.1 baseline and gave 37.4M KV tokens in the pilot (SGLang: 26.8M).
+  free_gpu_memory_fraction: 0.6

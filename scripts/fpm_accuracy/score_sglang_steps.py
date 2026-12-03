@@ -58,6 +58,11 @@ FORWARDS = {
     ),
     "prefill": (("prefill", "extend", r"(context_|draft_.*_prefill_)"),),
 }
+# Operations a decode iteration prices outside every forward pass: the GPU work SGLang runs between the forwards'
+# device timers and the GPU idle there (``iteration_*``, such as Qwen3.8 MTP's sampling and GDN state commit). The
+# recorded ``wall_time`` spans the first timer's start to the last one's end, so they are part of the iteration row;
+# no forward pass measures them, so none is priced with them.
+ITERATION_ONLY = {"decode": r"iteration_"}
 # A phase passes up to its nominal gate plus this many points (owner decision for the Qwen3.8 campaign).
 PASS_MARGIN_POINTS = 1.0
 # Share of a phase's priceable steps (scored plus unavailable) that must have a prediction before its MAPE is judged.
@@ -702,7 +707,9 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
     operations whose names match the forward's pattern; an estimator without that breakdown, or a breakdown with no
     matching operation, leaves the forward ``unavailable``. So does an iteration with an operation that matches none
     of its kind's patterns (its time would be missing from every forward pass) or more than one (it would be counted
-    in several), beyond ``ASSIGNMENT_TOLERANCE`` of the estimate. An estimator without the breakdown
+    in several), beyond ``ASSIGNMENT_TOLERANCE`` of the estimate. An operation of the kind's ``ITERATION_ONLY``
+    pattern belongs to the iteration alone: it is in no forward pass and is not unassigned (matching a forward pass's
+    pattern too makes it ambiguous). An estimator without the breakdown
     (``AttributeError``) is ``prediction_unsupported``; one whose breakdown raises ``ValueError`` or ``RuntimeError``
     after the iteration priced is a ``prediction_error`` carrying the message. A response without rank or operation
     evidence (learned, regression and whole-model estimators, or no rank at all) is ``prediction_unsupported``; a
@@ -745,10 +752,14 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
         phase: re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
         for phase, _, default in FORWARDS[iteration["kind"]]
     }
+    outside = re.compile(ITERATION_ONLY[iteration["kind"]]) if iteration["kind"] in ITERATION_ONLY else None
     unassigned = ambiguous = None
     if operations:
         total = sum(o["latency_ms"] for o in operations)
-        hits = [sum(1 for p in patterns.values() if p.match(o["name"])) for o in operations]
+        hits = [
+            sum(1 for p in patterns.values() if p.match(o["name"])) + bool(outside and outside.match(o["name"]))
+            for o in operations
+        ]
         unassigned = sum(o["latency_ms"] for o, n in zip(operations, hits, strict=True) if n == 0)
         ambiguous = sum(o["latency_ms"] for o, n in zip(operations, hits, strict=True) if n > 1)
     rows = []

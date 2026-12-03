@@ -1654,7 +1654,7 @@ def test_remote_text_kv_loads_no_llama4_processor(monkeypatch):
         assert filename == "hf_quant_config.json"
         return None
 
-    monkeypatch.setattr(utils, "_download_hf_config", lambda _: raw)
+    monkeypatch.setattr(utils, "_download_hf_config", lambda _, **_kwargs: raw)
     monkeypatch.setattr(utils, "_download_hf_json", fetch)
     assert estimate_kv_bytes_per_token(model, tp_size=1, pp_size=1, kvcache_quant_mode="bfloat16") == 4096
     with pytest.raises(TimeoutError, match="processor service unavailable"):

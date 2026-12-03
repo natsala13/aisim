@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from aisim.sdk.common import ARCHITECTURE_TO_MODEL_FAMILY, MULTIMODAL_TEXT_CONFIG_KEY
+from aisim.sdk.hf_model_files import ModelFiles
 from aisim.sdk.memory import NaiveKVCacheEstimator
 from aisim.sdk.utils import (
     HuggingFaceDownloadError,
@@ -41,6 +42,26 @@ _ATTENTION_SOURCE_OPS = {
     "mla_module": frozenset({"mla_context_module", "mla_generation_module"}),
     "dense_attention": frozenset({"attention_context", "attention_generation"}),
 }
+
+
+def kimi_k31_native_attention_backend(architecture: str | None, backend: str | None) -> str | None:
+    """Map an explicit K3.1 cache-layout policy to its native vLLM backend.
+
+    Source: vllm/vllm-openai:kimi-k31 amd64 manifest
+    sha256:88175ddf4f59944ccbb24c6b60c1bc535a160be3c4f09a3b08702c5e301a599e,
+    model_executor/models/config.py::KimiK3ForConditionalGenerationConfig
+    and v1/attention/backends/registry.py. This mapping does not attest a
+    runtime build, its hybrid memory adapter, or successful GPU collection.
+    """
+    if architecture != "KimiK31ForConditionalGeneration":
+        return None
+    return {"flashmla": "FLASHMLA_SPARSE", "trtllm_mla": "FLASHINFER_MLA_SPARSE"}.get(backend)
+
+
+def validate_kimi_k31_checkpoint_compute(attention_backend: str, checkpoint: dict[str, Any]) -> None:
+    # The pinned vLLM FlashMLASparseBackend declares BF16 as its only supported compute dtype.
+    if attention_backend == "flashmla" and (checkpoint.get("dtype") or checkpoint.get("torch_dtype")) != "bfloat16":
+        raise ValueError("K3.1 FLASHMLA_SPARSE requires a bfloat16 checkpoint")
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -115,8 +136,8 @@ class ResolvedModelConfig:
         raw_config = _attach_inferred_quant_fields(self.effective_payload)
         parser_config = raw_config
         architecture = (raw_config.get("architectures") or [None])[0]
-        text_key = MULTIMODAL_TEXT_CONFIG_KEY.get(architecture)
         source = self.payload
+        text_key = MULTIMODAL_TEXT_CONFIG_KEY.get(architecture)
         if text_key and isinstance(source.get(text_key), dict):
             # Registered wrapper parsers require their original encoder and
             # processor context, but read model geometry from the decoder.
@@ -238,8 +259,12 @@ def _load_file_config(path: Path, *, source_kind: str, cached: bool = False) -> 
 
 def _download_model_config(model_path: str) -> ResolvedModelConfig:
     try:
-        payload = _download_hf_json(model_path, "config.json", raise_on_404=True)
-        quant_config = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False)
+        # One session reads both files from one commit, even if a concurrent `aisim data fetch --refresh` moves the
+        # cached pin between the reads; otherwise the geometry and the quantization metadata could disagree. A
+        # freshly resolved commit is pinned only once both files are accepted, so a rejected one is resolved again.
+        files = ModelFiles(model_path, defer_pin=True)
+        payload = _download_hf_json(model_path, "config.json", raise_on_404=True, files=files)
+        quant_config = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
     except HuggingFaceDownloadError as error:
         raise ValueError(
             f"cannot resolve a real model config for {model_path!r} from local files, "
@@ -255,11 +280,19 @@ def _download_model_config(model_path: str) -> ResolvedModelConfig:
         if not isinstance(quant_config, dict):
             raise TypeError(f"Hugging Face hf_quant_config.json must be a mapping for model {model_path!r}")
         payload = _attach_modelopt_sidecar(payload, quant_config)
-    return ResolvedModelConfig(
+    resolved = ResolvedModelConfig(
         payload,
         source_kind="huggingface",
         source_reference=model_path,
     )
+    try:
+        resolved.parsed_payload()  # the parse a render reads
+    except Exception:
+        # Intake is unchanged and the render reports the error, but the commit stays unpublished, so a retry
+        # resolves the revision again and finds a corrected commit once the repository has one.
+        return resolved
+    files.commit_pin()
+    return resolved
 
 
 def load_model_config(model_path: str, *, explicit_config_path: str | None = None) -> ResolvedModelConfig:

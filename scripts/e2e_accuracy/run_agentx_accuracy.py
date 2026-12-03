@@ -46,7 +46,7 @@ from scripts.e2e_accuracy.agentx_inputs import (
 from scripts.e2e_accuracy.agentx_learned import LEARNED, OP_LEVEL, STEP_CAPTURES, score_steps, speculative_supported
 from scripts.e2e_accuracy.agentx_learned import artifacts as learned_artifacts
 from scripts.e2e_accuracy.agentx_learned import supported as learned_supported
-from scripts.e2e_accuracy.agentx_metrics import request_metrics
+from scripts.e2e_accuracy.agentx_metrics import request_metrics, warmup_metrics, warmup_requests
 from scripts.e2e_accuracy.simulation_features import compare_speculation
 from scripts.e2e_accuracy.simulation_features import unavailable as unavailable_features
 from scripts.e2e_accuracy.simulation_features import validate as validate_simulation
@@ -175,30 +175,46 @@ def prepare_trace(root, run, output):
     if "overrides" not in run["artifacts"]:
         shutil.copyfile(source, target)
         return target
-    changes = read(artifact(root, run, "overrides"))
+    apply_output_overrides(source, target, read(artifact(root, run, "overrides")))
+    return target
+
+
+def apply_output_overrides(source, target, changes):
+    """Copy a replay corpus with the silicon's observed output lengths substituted for the recorded ones.
+
+    ``changes`` are ``{"play", "outer", "inner", "output"}`` rows; every one must address an existing request.
+    """
     by_play = {}
     identities = set()
     for change in changes:
+        if (
+            type(change["outer"]) is not int
+            or change["outer"] < 0
+            or (change["inner"] is not None and (type(change["inner"]) is not int or change["inner"] < 0))
+        ):
+            raise ValueError("Observed request indices must be nonnegative integers")
         key = (change["play"], change["outer"], change["inner"])
         if key in identities:
             raise ValueError("Duplicate observed output substitution")
         identities.add(key)
         by_play.setdefault(change["play"], []).append(change)
     applied = 0
-    with source.open("rb") as incoming, target.open("wb") as outgoing:
+    with Path(source).open("rb") as incoming, Path(target).open("wb") as outgoing:
         for line in incoming:
             play = json.loads(line)
             replacements = by_play.pop(play["id"], [])
             for change in replacements:
-                row = play["requests"][change["outer"]]
-                if change["inner"] is not None:
-                    row = row["requests"][change["inner"]]
-                row["out"] = change["output"]
+                try:
+                    row = play["requests"][change["outer"]]
+                    if change["inner"] is not None:
+                        row = row["requests"][change["inner"]]
+                    row["out"] = change["output"]
+                except (IndexError, KeyError, TypeError):
+                    raise ValueError("Observed requests are missing from the replay corpus") from None
                 applied += 1
             outgoing.write(canonical(play) if replacements else line)
     if by_play or applied != len(changes):
         raise ValueError("Observed requests are missing from the replay corpus")
-    return target
 
 
 def normalize_native(native, observations, category, boundary="complete_finite_cohort"):
@@ -420,6 +436,18 @@ def compiled_deployment(directory):
     return read(path)["backend_deployment"] if path.exists() else None
 
 
+def warmup_block(observations, pairs, lanes, completed):
+    """Rule W1 beside the official request metrics, which never apply it.
+
+    None when the run did not complete, or when the silicon rows cannot support W1 (no issue times, or more
+    exclusions than validity check V1 allows).
+    """
+    if not completed:
+        return None
+    references = [row for row in observations if row["phase"] == "profile"]
+    return warmup_metrics(pairs, warmup_requests(references, pairs, lanes))
+
+
 def cpu_overhead(deployment):
     """Replay's effective pre-first-token CPU terms: the queued tokenizer and the unqueued fixed delay."""
     if deployment is None:
@@ -557,6 +585,7 @@ def run_one(
                 else dict.fromkeys(("tpot_ms", "ttft_ms"))
             ),
             "step": step,
+            "warmup": warmup_block(observations, scores["pairs"], run["lanes"], outcome["outcome"] == "completed"),
         },
         "cpu_overhead": cpu_overhead(deployment),
     }

@@ -1,0 +1,260 @@
+{
+ "acceptance": {
+  "golden_curve": {
+   "at_commit": "f766977c94b096bd0daa501dbc48d9cb4d15bae4",
+   "blob_sha": "b1d887be568fd93ab0a96623b65e7c8d98a29363",
+   "file": "inferencex-e2e/infx/golden_al_distribution/qwen3.8-flash-next-fp8__mtp__native__default-default.yaml",
+   "measured_on": "qwen3.8-flash-next-fp8, B300, vLLM native MTP, SPEED-Bench coding, output_len 4096",
+   "source_run": "https://github.com/SemiAnalysisAI/InferenceX/actions/runs/33034290269",
+   "thinking_mode": "thinking_on",
+   "values": {
+    "1": 1.65,
+    "2": 2.06,
+    "3": 2.32,
+    "4": 2.47,
+    "5": 2.59,
+    "6": 2.66
+   }
+  },
+  "length_includes_bonus_token": true,
+  "logged": {
+   "intervals": 4878,
+   "max": 2.6,
+   "mean_accept_len": 2.3209122591225877,
+   "min": 2.1,
+   "source": "worker log 'accept len' values"
+  },
+  "mechanism": "SGLang simulated acceptance (SGLANG_SIMULATE_ACC_*), injected by the InferenceX srt-slurm synthetic_acceptance connector for AgentX throughput runs",
+  "method": "match-expected",
+  "pinned_length": 2.32,
+  "sampling": "one draw per verify step shared by the whole batch: floor or ceil of the pinned length, probabilities chosen so the mean equals it (SGLang v0.5.23 spec_utils.sample_simulated_acc_len)",
+  "speculative_num_steps": 3,
+  "token_mode": "real-draft-token"
+ },
+ "corpus": {
+  "filename": "traces.jsonl",
+  "loader": "semianalysis_cc_traces_weka_062126_256k",
+  "repository": "semianalysisai/cc-traces-weka-062126-256k",
+  "revision": "8fecd2fc56694469f758f0afbbb6335ad3043740",
+  "sha256": "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef"
+ },
+ "corpus_cursor": 1,
+ "harness": {
+  "command": "agentx profile --url http://HOST:8000 --model Qwen/Qwen3.8-Flash-Next-FP8 --tokenizer Qwen/Qwen3.8-Flash-Next-FP8 --concurrency 1 --benchmark-duration 3600 --tokenizer-trust-remote-code --server-metrics http://HOST:8000/metrics --output-artifact-dir DIR --public-dataset semianalysis_cc_traces_weka_062126_256k",
+  "package": "agentx-harness",
+  "random_seed": 42,
+  "seed_basis": "input_config.datasets[0].random_seed; also reproduces every logged lane sample_time percentage",
+  "start_ratio_range_logged": [
+   0.25,
+   0.75
+  ],
+  "version": "1.0.14",
+  "wheel_sha256": "43707f5377ef8095d9afec60aab1ecc8782aa878d022e528332a0b793d56ceaf"
+ },
+ "kv": {
+  "pool_tokens_all_ranks": 5790464,
+  "pool_tokens_per_rank": 2895232,
+  "rest_equals_per_rank_times_tp": true,
+  "source": "REST trace-server-metrics.kvCachePoolTokens"
+ },
+ "lane_count_log": 1,
+ "lanes": [
+  {
+   "corpus_index": 0,
+   "expected_primer_src_outer": 44,
+   "first_request_at_or_after_t_star_flat_index": 45,
+   "lane": 0,
+   "namespace": "weka:fffc8b0f1578cbcf",
+   "primer_check": "match",
+   "root_next_logged": 45,
+   "root_turns_logged": 61,
+   "sample_pct_derived": 53,
+   "sample_pct_logged": 53,
+   "source_end_s": 93846.206,
+   "source_start_s": 0.0,
+   "t_star_ms": 49938007.299016066,
+   "t_star_s": 49938.00729901606,
+   "timeline_first_warmup_src_outer": 44,
+   "trace_id": "002001296e8a8c38ad9d7cc436d691afc602",
+   "validated_pct": true
+  }
+ ],
+ "lanes_all_validated": true,
+ "lanes_in_corpus_order": true,
+ "measured": {
+  "isl_mean": 88995.2598130841,
+  "osl_mean": 937.7663551401869,
+  "profile_cancelled": 0,
+  "profile_completed_with_ttft": 535,
+  "profile_duration_s": 3628.853947648,
+  "profile_requests": 535,
+  "requests_with_tpot": 535,
+  "timeline_requests": 546,
+  "tpot_ms_mean": 4.78359638231362,
+  "tpot_ms_p50": 4.616243482739317,
+  "tpot_ms_p90": 5.276730017232058,
+  "ttft_ms_mean": 604.7589463046722,
+  "ttft_ms_p50": 305.599899,
+  "ttft_ms_p90": 916.1658038000004,
+  "warmup_requests": 11
+ },
+ "plays": {
+  "002001296e8a8c38ad9d7cc436d691afc602": {
+   "corpus_index": 0,
+   "namespace": "weka:fffc8b0f1578cbcf"
+  },
+  "006c98de37d819e95b0840e25426bb7ca99d": {
+   "corpus_index": 1,
+   "namespace": "weka:a16362af2eafb047"
+  },
+  "00ca01c4aaeccee751ae6285beb54dea262f": {
+   "corpus_index": 2,
+   "namespace": "weka:96cec9713732968f"
+  },
+  "0196085d85d2075a50b74cd8795ffbdcea9a": {
+   "corpus_index": 3,
+   "namespace": "weka:fab1ae0945c9682e"
+  },
+  "02bc0afb13f7a2d9efa86c28511261d85c0e": {
+   "corpus_index": 4,
+   "namespace": "weka:18ea2a149dc6c048"
+  },
+  "03e110ac6921c2fe9ac7772a9654314a2beb": {
+   "corpus_index": 5,
+   "namespace": "weka:eb37b4acec2a4807"
+  }
+ },
+ "point": {
+  "conc": 1,
+  "date": "2026-11-09",
+  "decode_ep": 2,
+  "decode_tp": 2,
+  "framework": "sglang",
+  "hardware": "h200",
+  "id": "447793",
+  "image": "lmsysorg/sglang:v0.5.23-cu130@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f",
+  "offload_mode": "off",
+  "precision": "fp8",
+  "recipe_fingerprint": "a5d89a8bb982789b6d81d180abfcbbdaa7f70108c91f17cf19164962c0656551",
+  "spec_method": "mtp"
+ },
+ "producer": {
+  "head_sha": "f766977c94b096bd0daa501dbc48d9cb4d15bae4",
+  "run_attempt": 1,
+  "run_started_at": "2026-11-07T13:18:09Z",
+  "run_url": "https://github.com/SemiAnalysisAI/InferenceX/actions/runs/42376325676/attempts/1"
+ },
+ "profile": {
+  "concurrency": 1,
+  "duration_seconds": 3600.0,
+  "grace_period_seconds": 30.0,
+  "input_config_source": "agentic.zip:aiperf_artifacts/profile_export_aiperf.json#/input_config",
+  "random_seed": 42,
+  "system_idle_gap_cap_seconds": 10.0,
+  "trace_idle_gap_cap_seconds": 300.0,
+  "trajectory_start_max_ratio": 0.75,
+  "trajectory_start_min_ratio": 0.25,
+  "warmup_requests_per_lane": 10
+ },
+ "runtime_caveat": null,
+ "schema": "aisim.inferencex-agentx-workload/v1",
+ "server": {
+  "accept_log": {
+   "intervals": 4878,
+   "max": 2.6,
+   "mean": 2.3209122591225877,
+   "min": 2.1
+  },
+  "args": {
+   "chunked-prefill-size": 8192,
+   "cuda-graph-max-bs-decode": 2,
+   "data-parallel-size": 1,
+   "enable-metrics": true,
+   "expert-parallel-size": 2,
+   "linear-attn-decode-backend": "flashinfer",
+   "linear-attn-prefill-backend": "flashinfer",
+   "mamba-ssm-dtype": "float32",
+   "max-running-requests": 2,
+   "mem-fraction-static": 0.85,
+   "reasoning-parser": "auto",
+   "scheduler-recv-interval": 10,
+   "served-model-name": "Qwen/Qwen3.8-Flash-Next-FP8",
+   "speculative-algorithm": "NEXTN",
+   "speculative-eagle-topk": 1,
+   "speculative-num-draft-tokens": 4,
+   "speculative-num-steps": 3,
+   "stream-interval": 50,
+   "tensor-parallel-size": 2,
+   "tokenizer-worker-num": 6,
+   "trust-remote-code": true
+  },
+  "container": "lmsysorg/sglang:v0.5.23-cu130@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f",
+  "driver": "580.173.02",
+  "effective": {
+   "kv_cache": {
+    "allocated_dtype": "bfloat16"
+   },
+   "server_args": {
+    "attention_backend": "flashinfer",
+    "chunked_prefill_size": 8192,
+    "context_length": null,
+    "disable_radix_cache": false,
+    "dp_size": 1,
+    "enable_dp_attention": false,
+    "enable_hierarchical_cache": false,
+    "enable_linear_replayssm_spec": false,
+    "ep_size": 2,
+    "hicache_io_backend": "kernel",
+    "hicache_mem_layout": "page_first",
+    "hicache_ratio": 2.0,
+    "hicache_size": 0,
+    "hicache_storage_backend": null,
+    "hicache_write_policy": "write_through",
+    "kv_cache_dtype": "auto",
+    "mamba_radix_cache_strategy": "extra_buffer",
+    "mamba_ssm_dtype": "float32",
+    "max_mamba_cache_size": null,
+    "max_prefill_tokens": 16384,
+    "max_running_requests": 2,
+    "mem_fraction_static": 0.85,
+    "model_path": "Qwen/Qwen3.8-Flash-Next-FP8",
+    "page_size": 64,
+    "pp_size": 1,
+    "quantization": null,
+    "speculative_algorithm": "EAGLE",
+    "speculative_eagle_topk": 1,
+    "speculative_num_draft_tokens": 4,
+    "speculative_num_steps": 3,
+    "tp_size": 2
+   },
+   "source": "server_logs.zip:srt-single-node-logs.tar.gz:./logs/HOST_agg_w0.out",
+   "startup": {
+    "chunked_prefill_size": 8192,
+    "context_len": 262144,
+    "max_prefill_tokens": 16384,
+    "max_running_requests": 2,
+    "max_total_num_tokens_per_rank": 2895232
+   }
+  },
+  "env_sglang": {
+   "SGLANG_SIMULATE_ACC_LEN": "2.32",
+   "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
+   "SGLANG_SIMULATE_ACC_TOKEN_MODE": "real-draft-token"
+  },
+  "fingerprint_sha256": "1b447381f35abcbce2aec7a5d21fa22f4097f6a1a77cdc8e6fce7a7f3516c43e",
+  "gpu": [
+   "NVIDIA H200",
+   "NVIDIA H200"
+  ],
+  "gpus": 2,
+  "model_repo": null,
+  "model_revision": null,
+  "recipe_lock_sha256": "514e7aea10bed3c3c98f292dbdbea147da31792e32eef73debd70b00eb89de30",
+  "sglang_runtime_version": "0.5.23",
+  "simulated_acceptance_length": 2.32,
+  "workers": 1
+ },
+ "silicon": {
+  "request_timeline": "points/447793/request-timeline.json"
+ }
+}

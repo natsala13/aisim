@@ -492,6 +492,10 @@ def validate_public(value):
         "extra_cpu_overhead",
         "base_ms",
         "per_input_token_ms",
+        "warmup",
+        "rule",
+        "window_s",
+        "excluded_matched",
     }
 
     def walk(item, key=None):
@@ -827,6 +831,51 @@ def _number(value, *, optional=False):
     return (optional and value is None) or finite(value)
 
 
+def validate_warmup(run, value):
+    """Rule W1 beside the official metrics: it reconciles with the published pairs and passes validity check V1.
+
+    The selection itself reads silicon issue times that the publication does not carry; V2 (exclusions from the start
+    of the run only) holds by construction of the selection.
+    """
+    if value is None:
+        return  # W1 was unavailable for this point: no issue times, or more exclusions than V1 allows.
+    if run["outcome"] != "completed":
+        raise ValueError("Unavailable runs cannot publish accuracy")
+    expected_keys = {"rule", "window_s", "requests", "excluded", "excluded_matched", *REQUEST_METRICS}
+    if not isinstance(value, dict) or set(value) != expected_keys or value["rule"] != "W1":
+        raise ValueError("Invalid warm-up exclusion")
+    requests = value["requests"]
+    # The counters are exact integers: a float (2.0) or a boolean (True for one) must not pass an equality check.
+    if (
+        not isinstance(requests, list)
+        or not requests
+        or any(type(n) is not int or not 1 <= n <= len(run["pairs"]) for n in requests)
+        or requests != sorted(set(requests))
+        or type(value["excluded"]) is not int
+        or type(value["excluded_matched"]) is not int
+        or value["excluded"] != len(requests)
+        or not finite(value["window_s"])
+        or value["window_s"] < 0
+    ):
+        raise ValueError("Invalid warm-up exclusion")
+    excluded = set(requests)
+    matched = sum(p["status"] == "matched" for p in run["pairs"])
+    excluded_matched = sum(run["pairs"][n - 1]["status"] == "matched" for n in requests)
+    if value["excluded_matched"] != excluded_matched or excluded_matched > max(run["lanes"], 0.01 * matched):
+        raise ValueError("Warm-up exclusion fails validity check V1")
+    kept = [p for p in run["pairs"] if p["request"] not in excluded]
+    for metric in REQUEST_METRICS:
+        item = value[metric]
+        if not isinstance(item, dict) or set(item) != {"n", "excluded", "e2e", "e2e_se", "quantile", "quantile_se"}:
+            raise ValueError("Invalid warm-up request metric")
+        if any(type(item[k]) is not int for k in ("n", "excluded")):
+            raise ValueError("Invalid warm-up request metric counter")
+        if any(not _number(item[k], optional=True) for k in ("e2e", "quantile", "e2e_se", "quantile_se")):
+            raise ValueError("Invalid warm-up request metric standard error")
+        if {k: item[k] for k in ("n", "excluded", "e2e", "quantile")} != point_metrics(kept, metric):
+            raise ValueError("Warm-up metrics do not reconcile with the published pairs")
+
+
 def validate_performance_model(run):
     """Performance-model identity and agreed metrics; point estimates reconcile with the published pairs."""
     fields = {"performance_model", "accuracy_metrics", "cpu_overhead"} & set(run)
@@ -840,7 +889,8 @@ def validate_performance_model(run):
     if estimation != [run["performance_model"]]:
         raise ValueError("Estimation label differs from the performance model")
     metrics = run["accuracy_metrics"]
-    if not isinstance(metrics, dict) or set(metrics) != {*REQUEST_METRICS, "step"}:
+    required = {*REQUEST_METRICS, "step"}
+    if not isinstance(metrics, dict) or not required <= set(metrics) <= {*required, "warmup"}:
         raise ValueError("Invalid AgentX accuracy metrics")
     for metric in REQUEST_METRICS:
         value = metrics[metric]
@@ -854,6 +904,8 @@ def validate_performance_model(run):
             raise ValueError("Invalid request metric standard error")
         if {k: value[k] for k in ("n", "excluded", "e2e", "quantile")} != point_metrics(run["pairs"], metric):
             raise ValueError("Request metrics do not reconcile with the published pairs")
+    if "warmup" in metrics:
+        validate_warmup(run, metrics["warmup"])
     step = metrics["step"]
     if step is not None:
         if not isinstance(step, dict) or set(step) != {"seed", "dropped_shifted", *STEP_KINDS}:

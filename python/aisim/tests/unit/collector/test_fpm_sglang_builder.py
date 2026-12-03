@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ast
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -550,6 +551,52 @@ def test_manifest_loses_only_the_working_dir(tmp_path, monkeypatch):
     assert labels["aiconfigurator.nvidia.com/cell"] == cell.cell_id
 
 
+def test_sglang_cell_keeps_private_environment_out_of_archived_scripts(tmp_path, monkeypatch):
+    secret = "synthetic-private-setting"
+    overrides = _with_environment(("SGLANG_PRIVATE_SETTING", secret))
+    plan = _plan(tmp_path, monkeypatch, generator_overrides=overrides)
+    cell = _cell(plan, "prefill")
+    retained = tmp_path / "retained"
+    worker = tmp_path / "worker"
+    for directory, resolve in ((retained, False), (worker, True)):
+        directory.mkdir()
+        environment = {}
+        _render_cell(plan, cell, directory, overrides, resolve_environment=resolve, worker_environment=environment)
+        assert environment.get("SGLANG_PRIVATE_SETTING") == (secret if resolve else None)
+        for path in directory.rglob("*"):
+            if path.is_file():
+                assert secret.encode() not in path.read_bytes(), path.name
+        assert "export SGLANG_PRIVATE_SETTING=" not in (directory / "collector-runtime-env.sh").read_text()
+
+
+@pytest.mark.parametrize("pod_content", [None, "random"])
+def test_historical_sglang_content_reaches_the_rendered_launcher(tmp_path, monkeypatch, pod_content):
+    content = "sharegpt_chain"
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    historical = _with_worker_environment((name, pod_content)) if pod_content else _with_environment()
+    historical["K8sConfig"]["extra_env"].append(
+        {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(content.encode()).hexdigest()}
+    )
+    monkeypatch.setenv(name, content)
+    plan = _plan(tmp_path, monkeypatch)
+    cell_dir = tmp_path / "worker"
+    cell_dir.mkdir()
+    environment = {}
+    _render_cell(plan, _cell(plan, "prefill"), cell_dir, historical, worker_environment=environment)
+    # Stop at the generated engine command; check the value after all startup exports.
+    startup = (cell_dir / "run.sh").read_text().split("engine_command=(", 1)[0]
+    test_script = cell_dir / "check-startup.sh"
+    test_script.write_text(startup + f'printf %s "${{{name}}}"')
+    observed = subprocess.run(
+        ["bash", str(test_script)],
+        env={**_bare_environ(), **environment},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert observed.stdout == content
+
+
 def test_runtime_environment_gets_the_gate_switch(tmp_path, monkeypatch):
     plan = _plan(tmp_path, monkeypatch)
     cell = _cell(plan, "decode")
@@ -562,10 +609,12 @@ def test_runtime_environment_gets_the_gate_switch(tmp_path, monkeypatch):
     assert sglang_text == vllm_text + "export AISIMULATE_SGLBENCH_GATE=1\n"
     # The gate still asks for the readiness budget before it looks at the switch.
     assert sglang_text.splitlines() == [
-        "# Generated Collector startup environment; engine settings remain in run.sh.",
-        "export FPM_READINESS_TIMEOUT_SECONDS=900",
+        "# Generated Collector deployment environment.",
         "export DYN_BENCH_KV_WARMUP=on",
         "export DYN_BENCH_PREFILL_REAL_SEED=on",
+        "export DYN_FPM_BENCHMARK_OUTPUT_PATH=/results/benchmark.json",
+        f"export FPM_RUN_ID={cell.cell_id}",
+        "export FPM_READINESS_TIMEOUT_SECONDS=900",
         "export AISIMULATE_SGLBENCH_GATE=1",
     ]
     # The switch travels in the collector's file only: fpm_env.sh exports the contract's names and no other.

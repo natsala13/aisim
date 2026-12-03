@@ -83,6 +83,7 @@ CORE_SDK_LEAF_MODULES = [
     "fpm_learned",
     "fpm_model_metadata",
     "glm53flash",
+    "hf_model_files",
     "inference_summary",
     "memory.deepseek_v4",
     "memory.kimi_k3",

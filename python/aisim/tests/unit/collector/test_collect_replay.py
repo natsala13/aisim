@@ -109,3 +109,36 @@ def test_replay_refuses_an_output_root_that_holds_results(tmp_path: Path):
     (tmp_path / "gemm_perf.parquet").write_bytes(b"")
     with pytest.raises(SystemExit):
         collect._require_replay_output_root_without_results(spec, tmp_path, {})
+
+
+def test_start_replay_marks_the_output_root_before_any_case_runs(tmp_path: Path):
+    import logging
+
+    spec = _spec({"[1, 2]", "[3, 4]"})
+    collect._start_replay(spec, tmp_path)
+    marker_path = tmp_path / collect.ReplaySpec.MARKER
+    assert json.loads(marker_path.read_text()) == {"source": "errors.json", "requested": 2, "complete": False}
+
+    collect._finish_replay(spec, tmp_path, logging.getLogger("replay-test"))
+    assert json.loads(marker_path.read_text())["complete"] is True
+
+    other = tmp_path / "normal"
+    other.mkdir()
+    assert collect._start_replay(None, other) is None
+    assert not (other / collect.ReplaySpec.MARKER).exists()
+
+
+def test_normal_run_refuses_replay_marker_together_with_staging(tmp_path: Path):
+    staged = {tmp_path / "gemm_perf.txt": 1, tmp_path / "moe_perf.txt": 1}
+    guard = collect._require_output_root_without_replay_staging
+
+    guard(None, tmp_path, staged)  # no marker: an ordinary directory
+    (tmp_path / collect.ReplaySpec.MARKER).write_text("{}")
+    guard(None, tmp_path, {})  # marker alone: nothing a run could mix into
+    guard(_spec({"[1, 2]"}), tmp_path, staged)  # a replay has its own empty-directory guard
+
+    with pytest.raises(SystemExit) as refusal:
+        guard(None, tmp_path, staged)
+    message = str(refusal.value)
+    assert collect.ReplaySpec.MARKER in message and "gemm_perf.txt, moe_perf.txt" in message
+    assert "nothing was deleted" in message.lower()

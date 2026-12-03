@@ -295,6 +295,41 @@ even on a powered table.
 A static or disaggregated FPM run over a schema-6 or 7 table now reports
 `power_w: None` instead of `0.0`. Its latency is unchanged.
 
+### Try the published H200 profile
+
+One schema-8 table with measured power is published: Qwen/Qwen3-32B-FP8 on
+H200 SXM, TP2, vLLM 0.34.0. It is development data. Its watts have not been
+compared with measured GPU power end to end, so `fetch` needs
+`--allow-unqualified`.
+
+Fetch the profile. The command prints the local folder and the
+`systems_paths` line for it:
+
+```bash
+aisim perf-model fetch qwen3_32b_fpm h200_sxm-vllm-fp8-tp2 --allow-unqualified
+```
+
+Run the prediction from the repository root, with the printed folder in place
+of `FOLDER`:
+
+```bash
+aisim predict --stack engine -c examples/cli/fpm-power-predict.yaml \
+  --set 'engine.ais_perf_model.systems_paths=["FOLDER"]' \
+  --detail energy --output-dir ./fpm-power-prediction
+```
+
+**Expected:** the summary reports `power_w` 546.13 W per GPU and
+`power_coverage` 100%, and `--detail energy` adds the prefill and decode
+breakdown. The workload is 256 synthetic requests of 2,048 input and 256
+output tokens at concurrency 8. Adding `--set traffic.load.concurrency=1`
+gives 461.74 W, and `--set traffic.load.concurrency=32` gives 658.56 W.
+
+The example file names the table's exact identity under
+`workers.aggregated`: MoE TP 2, a `bfloat16` KV cache and attention backend
+`default`. With another value the run stops with `No FPM cell matches`. See
+[`perf-model fetch`](../reference/cli.md#perf-model-fetch) for the cache and
+offline options.
+
 ### Withheld or unsupported
 
 These report no numeric FPM watts in V1. Latency is unaffected.

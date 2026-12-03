@@ -9,6 +9,7 @@ not measurements or evidence of GPU/runtime compatibility.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import json
 import subprocess
@@ -261,6 +262,41 @@ def test_runtime_binding_preserves_source_resolves_identity_and_reuses_verified_
         assert metadata_only.dynamo_version == "another-dynamo-description"
 
 
+@pytest.mark.parametrize("empty", [False, True])
+def test_historical_environment_identity_reuses_binding_without_changing_delivery(tmp_path, monkeypatch, empty):
+    from aisim.support import versioning
+
+    source, resources = _files(tmp_path)
+    draft = tmp_path / "draft.yaml"
+    assert cli.main(_args(draft, source, resources)) == 0
+    request = SupportRequest.from_yaml(draft)
+    root = tmp_path / "campaign"
+    create_plan(request, root)
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    recorded = (
+        None
+        if empty
+        else [{"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(b"sharegpt").hexdigest()}]
+    )
+    deployment = FPMDeployment(image="fixture:image", extra_env=recorded)
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda _: {"backend_version": "0.28.0"})
+    resolved, child = versioning.resolve_runtime_request(request, deployment, root)
+    binding = root / versioning._BINDING
+    original = binding.read_bytes()
+    assert json.loads(original)["deployment"].get("extra_env") == recorded
+    supplied = deployment.model_copy(update={"extra_env": [] if empty else [{"name": name, "value": "sharegpt"}]})
+    assert versioning.bound_runtime_request(request, supplied, root) == (resolved, child)
+    for addressed_root in (root, child):
+        assert versioning.runtime_deployment(supplied, addressed_root).extra_env == supplied.extra_env
+        assert versioning.runtime_deployment(None, addressed_root).extra_env == recorded
+    changed = deployment.model_copy(update={"extra_env": [{"name": name, "value": "random"}]})
+    with pytest.raises(ValueError, match="deployment differs"):
+        versioning.bound_runtime_request(request, changed, root)
+    with pytest.raises(ValueError, match="deployment differs"):
+        versioning.runtime_deployment(changed, root)
+    assert binding.read_bytes() == original
+
+
 def test_failed_target_version_probe_leaves_unresolved_plan_retryable(tmp_path, monkeypatch):
     from aisim.support import versioning
 
@@ -342,26 +378,49 @@ def test_supplied_profile_version_is_preserved_or_requires_explicit_selection(
 
 
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
-def test_metadata_probe_targets_selected_container_without_gpu_requests(tmp_path, monkeypatch, executor):
+@pytest.mark.parametrize(
+    "environment",
+    [
+        None,
+        [],
+        [{"name": "OVERLAY", "value": "/runtime"}, {"name": "PYTHONPATH", "value": "$(OVERLAY)/wheel"}],
+        [
+            {"name": "PYTHONPATH", "value": "/runtime/deps"},
+            {"name": "LITERAL", "value": "a b;$HOME`echo no`\nnext"},
+        ],
+    ],
+)
+def test_metadata_probe_targets_selected_container_without_gpu_requests(tmp_path, monkeypatch, executor, environment):
     from aisim.support import versioning
 
     deployment = FPMDeployment(
         executor=executor,
         image="registry.example.invalid/benchmark:fixture",
+        extra_env=environment,
         **(
-            {"namespace": "synthetic-probe", "image_pull_secret": "synthetic-secret"}
+            {
+                "namespace": "synthetic-probe",
+                "image_pull_secret": "synthetic-secret",
+                "model_cache": "runtime:/runtime:checkpoint",
+            }
             if executor == "kubernetes"
             else {}
         ),
     )
     monkeypatch.setenv("SLURM_JOB_ID", "synthetic-allocation")
+    monkeypatch.setenv("SRUN_INPUT", "none")
     calls = []
     result = {"backend_version": "0.28.0+runtime", "dynamo_version": "custom-dynamo"}
 
-    def run(command, *, payload=None):
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        assert sensitive_values == tuple(item["value"] for item in environment or ())
         calls.append((command, payload))
-        if command[0] == "srun" or "logs" in command:
+        if command[0] == "srun" or "logs" in command or "exec" in command:
             return "AISIMULATE_RUNTIME_VERSION=" + json.dumps(result) + "\n"
+        if "pvc" in command:
+            return json.dumps(
+                {"status": {"phase": "Bound"}, "spec": {"volumeName": "synthetic-pv", "accessModes": ["ReadWriteMany"]}}
+            )
         if "get" in command:
             return json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
         return ""
@@ -372,12 +431,31 @@ def test_metadata_probe_targets_selected_container_without_gpu_requests(tmp_path
         assert len(calls) == 1
         assert f"--container-image={deployment.image}" in calls[0][0]
         assert "--gpus=0" in calls[0][0]
+        if environment:
+            step_options = calls[0][0][1 : calls[0][0].index("bash")]
+            assert [option for option in step_options if option.startswith("--input=")] == ["--input=all"]
+            assert all(item["value"] not in " ".join(calls[0][0]) for item in environment)
+        import shlex
+
+        assert calls[0][1] == "".join(
+            f"export {item['name']}={shlex.quote(item['value'])}\n" for item in environment or ()
+        )
+        assert "source /dev/stdin" in calls[0][0][-1]
     else:
         manifest = json.loads(next(payload for _, payload in calls if payload is not None))
         assert manifest["metadata"]["namespace"] == deployment.namespace
         assert manifest["spec"]["imagePullSecrets"] == [{"name": deployment.image_pull_secret}]
         container = manifest["spec"]["containers"][0]
         assert container["image"] == deployment.image
+        assert "env" not in container
+        if environment:
+            command, payload = next((cmd, data) for cmd, data in calls if "exec" in cmd)
+            assert "-i" in command
+            assert json.loads(payload) == {item["name"]: item["value"] for item in environment}
+        assert manifest["spec"]["volumes"] == [
+            {"name": "model-cache", "persistentVolumeClaim": {"claimName": "runtime"}}
+        ]
+        assert container["volumeMounts"] == [{"name": "model-cache", "mountPath": "/runtime"}]
         assert "nvidia.com/gpu" not in container["resources"].get("requests", {})
         assert any("delete" in command for command, _ in calls)
 
@@ -531,7 +609,7 @@ def test_probe_subprocess_missing_package_exits_with_runtime_error(monkeypatch, 
     def run(command, **kwargs):
         observed_commands.append(command)
         assert command[0] == "srun"
-        return original_run([sys.executable, "-c", synthetic_runtime + command[-1]], **kwargs)
+        return original_run([sys.executable, "-c", synthetic_runtime + versioning._PROBE], **kwargs)
 
     monkeypatch.setattr(versioning.subprocess, "run", run)
     with pytest.raises(ValueError, match="runtime version detection failed.*", check=lambda exc: "vllm" in str(exc)):
@@ -622,6 +700,64 @@ def test_runtime_probe_does_not_launch_a_configuration_whose_metadata_probe_fail
         )
         == 1
     )
+
+
+def test_text_mode_probe_failure_redacts_normalized_multiline_value_from_report_and_history(
+    tmp_path, monkeypatch, capsys
+):
+    from aisim.support import versioning
+    from aisim.support.checkpoint import _load
+
+    from .test_onboard_runtime import _campaign
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    output = tmp_path / "probe"
+    private = "synthetic-first-line\r\nsynthetic-second-line"
+    original_run = subprocess.run
+
+    def local_probe(command, **kwargs):
+        assert command[0] == "srun"
+        assert private in kwargs["input"]
+        # A real child writes the delivered lines verbatim. subprocess text mode
+        # translates the CRLF in the error before version detection receives it.
+        return original_run(
+            [sys.executable, "-c", "import sys; sys.stderr.buffer.write(sys.stdin.buffer.read()); sys.exit(7)"],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(versioning.subprocess, "run", local_probe)
+    monkeypatch.setenv("SLURM_JOB_ID", "fixture-allocation")
+    assert (
+        cli.main(
+            [
+                "onboard",
+                "probe-runtime",
+                "--checkpoint",
+                str(checkpoint),
+                "--configuration",
+                "tp2",
+                "--instrumentation",
+                str(index.parent / "manifest.yaml"),
+                "--output-dir",
+                str(output),
+                "--execute",
+                "--executor",
+                "slurm",
+                "--image",
+                "fixture:image",
+                "--extra-env",
+                json.dumps([{"name": "TEST_INPUT", "value": private}]),
+            ]
+        )
+        == 1
+    )
+    history = _load(checkpoint).configurations["tp2"].history[-1]["result"]
+    report = json.loads(next(output.glob("onboarding-probe-*.json")).read_text())["configurations"]["tp2"]
+    assert history == report
+    captured = capsys.readouterr()
+    for text in (history["diagnostics"][0], captured.out + captured.err):
+        assert "synthetic-first-line" not in text and "synthetic-second-line" not in text
+    assert "<redacted>" in history["diagnostics"][0]
 
 
 @pytest.mark.parametrize("runtime_pin", [None, "0.28.0", "0.27.0"])
@@ -867,7 +1003,7 @@ def test_metadata_probe_reports_pod_startup_failure_before_cleanup(monkeypatch, 
 
     calls = []
 
-    def run(command, *, payload=None):
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
         calls.append(command)
         if "wait" in command:
             raise ValueError("synthetic wait timeout")
@@ -885,3 +1021,137 @@ def test_metadata_probe_reports_pod_startup_failure_before_cleanup(monkeypatch, 
     assert diagnostic in str(failure.value)
     assert any("get" in command for command in calls)
     assert "delete" in calls[-1]
+
+
+@pytest.mark.parametrize(
+    "model_cache,mount", [(None, None), ("cache", "/workspace/model_cache"), ("cache::model", "/workspace/model_cache")]
+)
+def test_runtime_version_probe_mounts_whole_model_pvc(monkeypatch, model_cache, mount):
+    from aisim.support import versioning
+
+    manifests = []
+
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        if "create" in command:
+            manifests.append(json.loads(payload))
+        if "exec" in command:
+            assert json.loads(payload) == {"PYTHONPATH": "/workspace/model_cache/deps"}
+            return 'AISIMULATE_RUNTIME_VERSION={"backend_version": "0.28.0+overlay"}\n'
+        if "pvc" in command:
+            return json.dumps(
+                {"status": {"phase": "Bound"}, "spec": {"volumeName": "synthetic-pv", "accessModes": ["ReadWriteMany"]}}
+            )
+        if "get" in command:
+            return json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", run)
+    result = versioning.detect_runtime_versions(
+        FPMDeployment(
+            image="synthetic:image",
+            model_cache=model_cache,
+            extra_env=[{"name": "PYTHONPATH", "value": "/workspace/model_cache/deps"}],
+        )
+    )
+    assert result["backend_version"] == "0.28.0+overlay"
+    spec = manifests[0]["spec"]
+    if mount:
+        assert spec["volumes"][0]["persistentVolumeClaim"]["claimName"] == "cache"
+        assert spec["containers"][0]["volumeMounts"] == [{"name": "model-cache", "mountPath": mount}]
+    else:
+        assert "volumes" not in spec and "volumeMounts" not in spec["containers"][0]
+
+
+@pytest.mark.parametrize("status", ["Pending", "Lost", "Bound"])
+def test_version_probe_refuses_to_be_first_consumer_of_model_pvc(monkeypatch, status):
+    from aisim.support import versioning
+
+    calls = []
+
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        calls.append(command)
+        assert "pvc" in command
+        # Bound without volumeName is also insufficient.
+        return json.dumps({"status": {"phase": status}, "spec": {}})
+
+    monkeypatch.setattr(versioning, "_run", run)
+    with pytest.raises(ValueError, match="already bound for the collection GPU topology"):
+        versioning.detect_runtime_versions(FPMDeployment(image="fixture:image", model_cache="cache"))
+    assert len(calls) == 1
+    assert "create" not in calls[0]
+
+
+@pytest.mark.parametrize(
+    "modes,consumer_nodes,valid",
+    [
+        (["ReadWriteMany"], ["node-a"], True),
+        (["ReadWriteOnce"], ["node-a"], True),
+        (["ReadWriteOnce"], ["node-a", "node-a"], True),
+        (["ReadWriteOnce"], [], True),
+        (["ReadWriteOnce"], [None], False),
+        (["ReadWriteOnce"], ["node-a", "node-b"], False),
+        (["ReadWriteOncePod"], ["node-a"], False),
+        (["ReadOnlyMany"], [], False),
+        ([], [], False),
+    ],
+)
+def test_version_probe_honors_model_cache_access_mode(monkeypatch, modes, consumer_nodes, valid):
+    from aisim.support import versioning
+
+    manifests = []
+    dedicated = {"key": "pool", "operator": "Equal", "value": "inference", "effect": "NoSchedule"}
+
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        if "pvc" in command:
+            return json.dumps({"status": {"phase": "Bound"}, "spec": {"volumeName": "pv", "accessModes": modes}})
+        if "pods" in command:
+            pods = [
+                {
+                    "spec": {
+                        "nodeName": node,
+                        "volumes": [{"persistentVolumeClaim": {"claimName": "cache"}}],
+                        "tolerations": [dedicated],
+                    },
+                    "status": {"phase": "Running" if node else "Pending"},
+                }
+                for node in consumer_nodes
+            ]
+            # Finished consumers and unrelated live claims cannot constrain placement.
+            pods.extend(
+                [
+                    {"spec": {"nodeName": "other", "volumes": [{"persistentVolumeClaim": {"claimName": "other"}}]}},
+                    {
+                        "spec": {"nodeName": "old", "volumes": [{"persistentVolumeClaim": {"claimName": "cache"}}]},
+                        "status": {"phase": "Succeeded"},
+                    },
+                ]
+            )
+            return json.dumps({"items": pods})
+        if payload:
+            manifests.append(json.loads(payload))
+        if "logs" in command:
+            return 'AISIMULATE_RUNTIME_VERSION={"backend_version":"fixture-version"}\n'
+        if "get" in command:
+            return json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", run)
+    deployment = FPMDeployment(image="fixture:image", model_cache="cache")
+    if not valid:
+        with pytest.raises(ValueError, match="ReadWrite"):
+            versioning.detect_runtime_versions(deployment)
+        assert manifests == []
+        return
+    assert versioning.detect_runtime_versions(deployment) == {"backend_version": "fixture-version"}
+    spec = manifests[0]["spec"]
+    if modes == ["ReadWriteOnce"] and consumer_nodes:
+        terms = spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        assert terms == [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-a"]}]}]
+        assert spec["tolerations"] == [dedicated]
+        assert "nodeName" not in spec
+    else:
+        assert "affinity" not in spec
+        if modes == ["ReadWriteOnce"]:
+            assert spec["tolerations"] == [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}]
+        else:
+            assert "tolerations" not in spec

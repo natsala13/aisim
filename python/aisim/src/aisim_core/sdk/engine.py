@@ -56,7 +56,9 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError as InvalidEngi
 from aisim_core.sdk.fpm_profile import (
     FpmDeploymentProfile,
     FpmModelProfile,
+    _fpm_kda_state_dtype,
     _load_fpm_timing_profile,
+    _op_attention_backend,
 )
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import (
@@ -165,8 +167,10 @@ from aisim_core.sdk.rust_engine_step import (
 #   independent F-node width.
 # - 31 (Kimi K3.1 DSA): DsaModuleOp records the sparse attention backend and
 #   cache layout. Legacy JSON defaults apply; v30 binary specs require recompilation.
+# - 32 (KDA FPM state precision): observed recurrent dtype appended to KdaOp.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
+# Schema 30 adds P2P fabric selectors and independent AFD F-node width.
 ENGINE_SPEC_SCHEMA_VERSION = aisim_core.engine_spec_schema_version()
 ENGINE_CONFIG_SCHEMA_VERSION = 1
 
@@ -180,6 +184,36 @@ class OpConversionError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # Op -> wire. Ops are Rust objects; conversion is delegated to the engine.
 # --------------------------------------------------------------------------- #
+
+
+def _bind_fpm_kda_state_dtype(spec: dict, deployment: FpmDeploymentProfile) -> None:
+    """Carry the selected deployment's recorded state precision into SOL ops.
+
+    The runtime observation importer retains the complete resolved cache
+    configuration in runtime_memory.provenance. Missing evidence remains
+    unknown; the Rust SOL boundary decides which precisions it can price.
+    """
+    kda_ops = []
+
+    def collect(value, phase):
+        if isinstance(value, list):
+            for child in value:
+                collect(child, phase)
+        elif isinstance(value, dict):
+            if "Kda" in value:
+                kda_ops.append((phase, value["Kda"]))
+            else:
+                for child in value.values():
+                    collect(child, phase)
+
+    collect(spec["context_ops"], "prefill")
+    collect(spec["generation_ops"], "decode")
+    if not kda_ops:
+        return
+
+    dtype = _fpm_kda_state_dtype(deployment)
+    for phase, op in kda_ops:
+        op["recurrent_state_dtype"] = dtype if deployment.worker_type in (None, "aggregated", phase) else None
 
 
 def _fpm_spec_dict(op: FPMForwardOp) -> dict:
@@ -465,6 +499,18 @@ def _transfer_policy_tokens(database: Any, override: str | list[str] | None = No
 # --------------------------------------------------------------------------- #
 
 
+def _compile_engine_with_checkpoint(model_path: str, *args, checkpoint_source: str, **kwargs) -> bytes:
+    """Build the graph and its sidecars from the checkpoint verified during selection."""
+    from aisim_core.sdk.utils import _compiling_checkpoint
+
+    profile = json.loads(kwargs["fpm_profile"])
+    token = _compiling_checkpoint.set((model_path, checkpoint_source, profile["model_revision"]))
+    try:
+        return compile_engine(model_path, *args, **kwargs)
+    finally:
+        _compiling_checkpoint.reset(token)
+
+
 def compile_engine(
     model_path: str,
     system: str,
@@ -665,8 +711,7 @@ def compile_engine(
     # does not take a model_path (quant inference is done inside `get_model`).
     from aisim_core.sdk.speculation import SpeculationConfig
 
-    if backend == "vllm" and attention_backend == "FLASHINFER_MLA":
-        attention_backend = "flashinfer"
+    attention_backend = _op_attention_backend(backend, attention_backend)
     resolved_moe_tp = moe_tp_size if moe_tp_size is not None else 1
     resolved_moe_ep = moe_ep_size if moe_ep_size is not None else 1
     try:
@@ -756,7 +801,14 @@ def compile_engine(
         strict_provenance,
     )
     if afd_pool_role is None:
-        model = get_model(model_path, model_config, backend, literal_version, database=database)
+        model = get_model(
+            model_path,
+            model_config,
+            backend,
+            literal_version,
+            database=database,
+            **({"model_revision": profile.model_revision} if profile is not None else {}),
+        )
     else:
         from aisim_core.sdk.models.afd import build_afd_model
 
@@ -799,6 +851,8 @@ def compile_engine(
         )
         if deployment.worker_type is not None:
             spec["engine"]["extra"]["worker_type"] = worker_type
+        if forward_model == "fpm":
+            _bind_fpm_kda_state_dtype(spec, deployment)
         spec_json = json.dumps(spec)
 
     return bytes(aisim_core.engine_spec_bincode_from_json(spec_json))
@@ -822,7 +876,9 @@ def _direct_fpm_spec_json(
 ) -> str:
     """Build whole-forward timing operations from metadata, without a graph."""
     if _database_mode_name(None, database_mode) != "SILICON":
-        raise ValueError("direct FPM interpolation requires database_mode='SILICON'; it has no analytical SOL model")
+        raise InvalidEngineConfigurationError(
+            "direct FPM interpolation requires database_mode='SILICON'; it has no analytical SOL model"
+        )
     identity = deployment.match_identity()
     execution = deployment.execution_profile
     if execution is not None:

@@ -32,7 +32,13 @@ from aisim_core.data.e2e import (
     SnapshotMember,
 )
 from aisim_core.data.eval import EvalRecord
-from aisim_core.data.fpm_library import FpmLibraryMetadata, FpmLibraryRow, FpmMeasurementManifest
+from aisim_core.data.fpm_library import (
+    FpmLibraryMetadata,
+    FpmLibraryMetadataV7,
+    FpmLibraryRow,
+    FpmLibraryRowV7,
+    FpmMeasurementManifest,
+)
 from aisim_core.data.gpu_time import GpuTime
 from aisim_core.data.host_cost import HostCostRow, UnqueuedRunRow
 from aisim_core.data.op_schema import (
@@ -67,6 +73,8 @@ SCHEMA_MODELS: dict[str, type[BaseModel]] = {
     # v6 table notes and sidecar (with the optional ``resources`` block), and the measurement manifest v5.
     "aic_fpm_forward_perf/v6": FpmLibraryRow,
     "aic_fpm_forward_perf.metadata/v6": FpmLibraryMetadata,
+    "aic_fpm_forward_perf/v7": FpmLibraryRowV7,
+    "aic_fpm_forward_perf.metadata/v7": FpmLibraryMetadataV7,
     "measurement-manifest/v5": FpmMeasurementManifest,
     "aisim-host-cost/v1": HostCostRow,
     "aisim-host-cost-unqueued/v1": UnqueuedRunRow,

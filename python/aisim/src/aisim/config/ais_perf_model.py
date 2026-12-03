@@ -89,6 +89,7 @@ PERF_MODEL_FIELD_NAMES = (
     "worker_type",
     "backend_version",
     "fpm_profile",
+    "fpm_checkpoint_source",
     "tp",
     "pp",
     "attention_dp",

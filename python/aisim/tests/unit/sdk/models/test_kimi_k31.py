@@ -520,11 +520,21 @@ def test_k31_rejects_unmodeled_indexer_geometry(k31_config, name, value):
         _parse_hf_config_json(k31_config)
 
 
-@pytest.mark.parametrize("name,value", [("hidden_size", 4096), ("mla_use_nope", False), ("mla_use_output_gate", False)])
+@pytest.mark.parametrize(
+    "name,value",
+    [("hidden_size", 4096), ("num_attention_heads", 95), ("mla_use_nope", False), ("mla_use_output_gate", False)],
+)
 def test_k31_rejects_unmodeled_attention_geometry(k31_config, name, value):
     k31_config["text_config"][name] = value
     with pytest.raises(ValueError, match=name):
         _parse_hf_config_json(k31_config)
+
+
+def test_k31_rejects_tp_that_truncates_dsa_query_heads(tmp_path, k31_config):
+    k31_config["text_config"]["linear_attn_config"]["num_heads"] = 100
+    model_config = config.ModelConfig(tp_size=5, moe_tp_size=5, kvcache_quant_mode=common.KVCacheQuantMode.bfloat16)
+    with pytest.raises(ValueError, match="DSA query heads .*TP5"):
+        get_model(_write_checkpoint(tmp_path, k31_config), model_config, "sglang")
 
 
 def test_k3_cannot_silently_discard_a_sparse_definition(k31_config):

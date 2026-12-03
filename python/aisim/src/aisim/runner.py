@@ -943,9 +943,13 @@ def _materialize_engine_execution_spec(
     if max_sim_time_ms is not None:
         max_sim_time_ms = _nonnegative_time(max_sim_time_ms, "max_sim_time_ms")
 
-    placement_config: dict[str, JSONValue] | None = None
-    if deployment_mode == "disagg" and raw_decode.get("load_balance_method") is not None:
-        placement_config = {"load_balance_method": raw_decode["load_balance_method"]}
+    # Replay-only scheduler fields of the pool that picks attention-DP ranks.
+    raw_placement = raw_decode if deployment_mode == "disagg" else raw_engine_args
+    placement_config: dict[str, JSONValue] | None = {
+        name: raw_placement[name]
+        for name in ("load_balance_method", "session_affinity")
+        if raw_placement.get(name) is not None
+    } or None
     execution_spec: dict[str, JSONValue] = {
         "version": 1,
         "topology": topology,
@@ -1556,8 +1560,15 @@ def _materialize_engine_role(
     nested = role_config.get("rank")
     if isinstance(nested, Mapping) and "load_balance_method" in nested:
         raise ValueError(f"{role} load_balance_method is a flat engine argument, not a rank field")
-    if load_balance_method not in (None, "round_robin") and role != "decode":
-        raise ValueError(f"{role} load_balance_method={load_balance_method!r} applies only to the decode role")
+    if load_balance_method not in (None, "round_robin") and role not in ("aggregated", "decode"):
+        raise ValueError(
+            f"{role} load_balance_method={load_balance_method!r} applies only to the aggregated and decode roles"
+        )
+    session_affinity = role_config.pop("session_affinity", False)
+    if not isinstance(session_affinity, bool):
+        raise ValueError(f"{role} session_affinity must be a boolean, got {session_affinity!r}")
+    if session_affinity and role != "aggregated":
+        raise ValueError(f"{role} session_affinity applies only to the aggregated role")
     model = role_config.pop("aic_model_path", None)
     system = role_config.pop("aic_system", None)
     # Capacity-only input. It has already been consumed by the Python AIC

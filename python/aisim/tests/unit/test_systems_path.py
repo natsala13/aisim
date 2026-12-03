@@ -554,3 +554,34 @@ def test_recommendation_resolves_local_capacity_and_exports_replayable_profiles(
     assert slow.metrics["mean_ttft_ms"] > 5 * fast.metrics["mean_ttft_ms"]
     assert slow.config["kv_load_capacity_tokens"] > fast.config["kv_load_capacity_tokens"]
     assert perf_database.get_systems_paths() == default_roots
+
+
+@pytest.mark.parametrize("fixed_prefill", [False, True])
+def test_disaggregated_preflight_selects_data_only_for_aic_roles_with_their_shared_layer_choice(
+    local_profiles, monkeypatch, fixed_prefill
+):
+    from aisim.sweeper import forward_pass_estimator
+
+    calls = []
+    original = forward_pass_estimator.resolve_systems_paths
+
+    def record(configured, **kwargs):
+        calls.append(kwargs.get("dataset_config"))
+        return original(configured, **kwargs)
+
+    monkeypatch.setattr(forward_pass_estimator, "resolve_systems_paths", record)
+    raw = _local_request(local_profiles[0], "disaggregated")
+    if fixed_prefill:
+        raw["engine"]["workers"]["prefill"]["timing"] = {"type": "fixed", "prefill_ms": 1, "decode_ms": 2}
+    else:
+        # An estimator policy, so every role must use AIC timing.
+        raw["engine"]["enable_shared_layer"] = False
+
+    prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+
+    prefill, decode = calls[:2]
+    if fixed_prefill:
+        assert prefill is None  # fixed timing reads no operation tables
+        assert "enable_shared_layer" not in decode
+    else:
+        assert prefill["enable_shared_layer"] is False and decode["enable_shared_layer"] is False

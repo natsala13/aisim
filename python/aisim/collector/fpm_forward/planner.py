@@ -46,6 +46,7 @@ from .glm53flash_points import (
     validate_glm_limits,
 )
 from .memory_admission import TopologyMemoryDecision, filter_memory_infeasible_topologies
+from .model_capability import kimi_k31_native_attention_backend, validate_kimi_k31_checkpoint_compute
 from .runtime import sglbench_grid
 from .runtime.fpm_memory_observer import MEMORY_SUPPORTED_VERSIONS, audited_release
 from .runtime.sglbench_compat import TESTED_VERSIONS as SGLANG_TESTED_VERSIONS
@@ -422,6 +423,7 @@ def _backend_policies(
     collector_config: dict[str, Any],
     *,
     backend: str,
+    architecture: str | None = None,
 ) -> tuple[BackendPolicy, ...]:
     declarations = collector_config.get("backend_variants", {})
     if not isinstance(declarations, dict):
@@ -450,7 +452,7 @@ def _backend_policies(
     # verify: a row claiming a backend the engine never ran is worse than no
     # row. vLLM plumbing exists for moe_backend (--kernel-config) and eplb
     # (--enable-eplb); wide-EP is an SGLang concept; pinning the attention
-    # backend has no verified vLLM plumbing yet.
+    # backend is admitted only for the source-checked K3.1 DSA paths below.
     if specified and backend != "vllm":
         raise ValueError(
             f"explicit FPM backend identity is only plumbed for the vllm backend; got {backend} with "
@@ -458,7 +460,8 @@ def _backend_policies(
         )
     if wideep == "true":
         raise ValueError("enable_wideep=true is not collectable on vllm (wide-EP is SGLang-only)")
-    if attention != "auto":
+    native_attention = kimi_k31_native_attention_backend(architecture, attention)
+    if attention != "auto" and native_attention is None:
         raise ValueError(
             "attention_backend pinning has no verified vllm plumbing yet; collect with auto or add the "
             "engine flag and its resolved-config marker first"
@@ -466,6 +469,11 @@ def _backend_policies(
 
     extra_cli_args: list[str] = []
     expected_markers: dict[str, str] = {}
+    if native_attention is not None:
+        extra_cli_args += ["--attention-config", json.dumps({"backend": native_attention, "indexer_kv_dtype": "fp8"})]
+        # Dynamo's config_dump encoder serializes native enums with str().
+        expected_markers["config.engine_args.attention_config.backend"] = f"AttentionBackendEnum.{native_attention}"
+        expected_markers["config.engine_args.attention_config.indexer_kv_dtype"] = "fp8"
     if options.enforce_eager:
         expected_markers["config.engine_args.enforce_eager"] = "True"
     if moe != "auto":
@@ -555,26 +563,10 @@ class FPMCell:
         }
 
 
-@dataclass(frozen=True, slots=True)
-class FPMCollectionPlan:
-    backend: str
-    model_path: str
-    system: str
-    aic_revision: str
-    generator_config_sha256: str
-    options: FPMCollectionOptions
-    capability: ModelCapabilityProfile
-    dtype_profile: ResolvedDTypeProfile
-    topologies: tuple[ParallelTopology, ...]
-    topology_memory_admission: tuple[TopologyMemoryDecision, ...]
-    backend_policies: tuple[BackendPolicy, ...]
-    cells: tuple[FPMCell, ...]
-    sha256: str
-    _fpm_profile_json: str | None = field(default=None, repr=False)
-    _runtime_observation_json: str | None = field(default=None, repr=False)
-    runtime_backend_version: str | None = None
-    backend_version: str | None = None
-    _legacy_runtime_memory_policy_json: str | None = field(default=None, repr=False)
+class CollectionEvidence:
+    """Read the frozen profile and instrumentation shared by live and saved plans."""
+
+    __slots__ = ()
 
     @property
     def runtime_instrumentation(self):
@@ -618,6 +610,28 @@ class FPMCollectionPlan:
             cp_size=cell.topology.cp,
             worker_type=self.options.worker_type or "aggregated",
         )
+
+
+@dataclass(frozen=True, slots=True)
+class FPMCollectionPlan(CollectionEvidence):
+    backend: str
+    model_path: str
+    system: str
+    aic_revision: str
+    generator_config_sha256: str
+    options: FPMCollectionOptions
+    capability: ModelCapabilityProfile
+    dtype_profile: ResolvedDTypeProfile
+    topologies: tuple[ParallelTopology, ...]
+    topology_memory_admission: tuple[TopologyMemoryDecision, ...]
+    backend_policies: tuple[BackendPolicy, ...]
+    cells: tuple[FPMCell, ...]
+    sha256: str
+    _fpm_profile_json: str | None = field(default=None, repr=False)
+    _runtime_observation_json: str | None = field(default=None, repr=False)
+    runtime_backend_version: str | None = None
+    backend_version: str | None = None
+    _legacy_runtime_memory_policy_json: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         prefill_sampling = self.options.prefill_sampling.to_dict()
@@ -762,6 +776,356 @@ def _require_real_prefix_seeding(
                 f"{name}={value} is not allowed for this cache layout ({reasons}). "
                 "Its cached prefill needs real prefix seeding. Remove the override."
             )
+
+
+def _verify_k31_inline_source(proof, launch):
+    from .runtime_observations import validate_observations
+
+    index = proof.get("observations_index")
+    if not isinstance(index, dict) or not isinstance(index.get("path"), str):
+        raise ValueError("K3.1 inline provenance requires its source index; re-import observations")
+    path = Path(index["path"])
+    if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != index.get("sha256"):
+        raise ValueError("K3.1 inline provenance source index changed or is unavailable; re-import observations")
+    result = validate_observations(path, {proof["configuration"]: launch})[proof["configuration"]]
+    if result["status"] != "complete" or _canonical_hash(result["provenance"]) != _canonical_hash(proof):
+        raise ValueError("K3.1 inline provenance differs from verified source evidence; re-import observations")
+
+
+def _k31_runtime_proof(proof: Any, launch: dict[str, Any], profile: FpmModelProfile, *, reviewed_capacity: int) -> Any:
+    """Resolve the canonical onboarding wrapper back to immutable native evidence.
+
+    The onboarding importer replaces inline memory provenance with this source
+    manifest. Verify its files and rerun the collector's native validators; a
+    wrapper or its saved status alone never establishes observed precision.
+    """
+    if not isinstance(proof, dict) or proof.get("schema_version") != "aisimulate-onboarding-runtime-probe/v1":
+        return proof
+    from .runtime_instrumentation import validate_sha256
+    from .runtime_observations import validate_observations
+
+    name, location, refs = (proof.get(key) for key in ("configuration", "observations_index", "source_artifacts"))
+    if not isinstance(name, str) or not name or not isinstance(location, str) or not location:
+        raise ValueError("K3.1 onboarding provenance requires configuration and observation index")
+    if (
+        not isinstance(refs, list)
+        or not isinstance(proof.get("checkpoint"), str)
+        or not proof["checkpoint"]
+        or any(
+            not isinstance(proof.get(key), dict) for key in ("observed_resources", "model_metadata", "user_overrides")
+        )
+    ):
+        raise ValueError("K3.1 onboarding provenance requires immutable source artifacts and profile metadata")
+    if proof["model_metadata"] != {
+        key: getattr(profile, key) for key in ("architecture", "context_length", "num_experts")
+    }:
+        raise ValueError("K3.1 onboarding model metadata differs from the imported profile")
+    covered = {}
+    for ref in refs:
+        if not isinstance(ref, dict) or not isinstance(ref.get("path"), str):
+            raise ValueError("K3.1 onboarding provenance has an invalid source artifact")
+        path = Path(ref["path"])
+        digest = validate_sha256(ref.get("sha256"), "K3.1 onboarding source artifact")
+        if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"K3.1 onboarding source artifact changed: {path}")
+        key = str(path.resolve())
+        if key in covered:
+            raise ValueError("K3.1 onboarding source artifacts are duplicated")
+        covered[key] = digest
+    index = Path(location)
+    if {
+        str(path.resolve()) for path in (index, index.parent / "launch.json", index.parent / "model-config.json")
+    } - covered.keys():
+        raise ValueError("K3.1 onboarding provenance is missing immutable source artifacts")
+    result = validate_observations(index, {name: launch})[name]
+    if result["status"] != "complete":
+        raise ValueError("K3.1 onboarding native evidence is incomplete: " + "; ".join(result["diagnostics"]))
+    native = result["provenance"]
+    if native["observations_index"]["sha256"] != covered[str(index.resolve())]:
+        raise ValueError("K3.1 onboarding observations index differs from the verified source artifact")
+    # The index binds these files, but the onboarding wrapper must also retain
+    # every source consumed by revalidation, including each worker rank.
+    consumed = [*native["artifacts"], *native["launch_artifacts"], *native["runtime_artifacts"]]
+    instrumentation = native["instrumentation"]
+    manifest = index.parent / instrumentation["manifest"]
+    consumed.append({"path": str(manifest), "sha256": result["instrumentation_manifest_sha256"]})
+    consumed.extend(
+        {"path": str(manifest.parent / name), "sha256": digest} for name, digest in instrumentation["files"].items()
+    )
+    model = launch["model_config"]
+    consumed.append({"path": "model-config.json", "sha256": model["sha256"]})
+    consumed.extend({"path": name, "sha256": digest} for name, digest in model.get("source_files", {}).items())
+    for artifact in consumed:
+        path = (index.parent / artifact["path"]).resolve()
+        if covered.get(str(path)) != artifact["sha256"]:
+            raise ValueError(f"K3.1 onboarding provenance is missing immutable source artifact: {path}")
+    resources = json.loads(json.dumps(result["resources"]))
+    resources.pop("provenance", None)
+    resources.get("runtime_memory", {}).pop("provenance", None)
+    if proof.get("observed_resources") != resources:
+        raise ValueError("K3.1 onboarding observed resources differ from immutable native evidence")
+    observed_capacity = resources["runtime_memory"]["kv_cache_bytes"]
+    overrides = (
+        {}
+        if reviewed_capacity == observed_capacity
+        else {
+            "runtime_memory.kv_cache_bytes": {
+                "observed": observed_capacity,
+                "value": reviewed_capacity,
+                "source": "user override; assumption, not a runtime measurement",
+            }
+        }
+    )
+    if proof["user_overrides"] != overrides:
+        raise ValueError("K3.1 onboarding capacity edits require a registered user override")
+    return result["provenance"]
+
+
+def _observed_k31_capability(
+    capability: ModelCapabilityProfile,
+    profile: FpmModelProfile,
+    topologies: tuple[ParallelTopology, ...],
+    *,
+    model_path: str,
+    system: str,
+    backend: str,
+    options: FPMCollectionOptions,
+    runtime_instrumentation,
+    runtime_launch: dict[str, Any] | None,
+) -> ModelCapabilityProfile:
+    """Bind native expert activation precision to complete imported observations.
+
+    Config.json describes MXFP4 weights, not the initialized MoE activation
+    arithmetic. Recheck the imported proof's semantics and its hash-bound source artifacts.
+    Inline JSON alone does not establish the original worker observations.
+    The final formal launch check and fresh worker observations remain required.
+    """
+    from . import runtime_observations as observations
+    from .runtime_instrumentation import (
+        OBSERVATION_SCHEMA,
+        load_instrumentation,
+        relative_path,
+        runtime_binding,
+        validate_sha256,
+    )
+    from .runtime_k31 import is_audited_runtime, moe_precision
+    from .runtime_probe import build_runtime_probe_plan, normalize_probe_launch
+
+    deployments = tuple(
+        profile.select(
+            model=model_path,
+            system=system,
+            backend=backend,
+            backend_version=capability.aic_database_version,
+            tp_size=topology.tp,
+            pp_size=topology.pp,
+            attention_dp_size=topology.dp,
+            moe_tp_size=topology.moe_tp,
+            moe_ep_size=topology.moe_ep,
+            cp_size=topology.cp,
+            worker_type=options.worker_type or "aggregated",
+        )
+        for topology in topologies
+    )
+    if runtime_instrumentation is None or runtime_launch is None:
+        raise ValueError("K3.1 observed MoE precision requires formal runtime instrumentation and launch facts")
+    bundle = (
+        load_instrumentation(runtime_instrumentation)
+        if isinstance(runtime_instrumentation, (str, Path))
+        else runtime_instrumentation
+    )
+    if not is_audited_runtime(bundle.manifest["runtime"]):
+        raise ValueError("K3.1 observed MoE precision requires the exact audited runtime source map")
+    launch = normalize_probe_launch(runtime_launch)
+    probe = build_runtime_probe_plan("collection", launch, bundle)
+    if probe.capability.model_config.sha256 != capability.model_config.sha256:
+        raise ValueError("K3.1 observed MoE model configuration differs from the current checkpoint")
+    checkpoint_config = observations._checkpoint_config(launch)
+    identity = launch["identity"]
+    if (
+        (
+            identity["model"],
+            identity["model_revision"],
+            identity["gpu"],
+            identity["framework"],
+            identity["framework_version"],
+        )
+        != (model_path, profile.model_revision, system, backend, capability.aic_database_version)
+        or any(topology.to_dict() != launch["topology"] for topology in topologies)
+        or options.worker_type != launch.get("worker_type")
+    ):
+        raise ValueError("K3.1 observed MoE launch identity or topology differs from formal collection")
+    modes = set()
+    for deployment in deployments:
+        resources = deployment.resources
+        memory = resources.runtime_memory
+        if memory is None:
+            raise ValueError("K3.1 observed MoE precision requires imported runtime memory provenance")
+        collection = launch["collection"]
+        if (
+            resources.max_num_tokens != collection["max_num_batched_tokens"]
+            or resources.max_batch_size != collection["max_num_seqs"]
+            or memory.max_model_len != collection["max_model_len"]
+            or memory.gpu_memory_utilization != collection["gpu_memory_utilization"]
+        ):
+            raise ValueError("K3.1 observed MoE resource envelope differs from the imported launch")
+        try:
+            proof = json.loads(memory.provenance)
+        except (TypeError, ValueError) as error:
+            raise ValueError("K3.1 observed MoE precision requires JSON runtime provenance") from error
+        saved_proof = proof
+        proof = _k31_runtime_proof(proof, launch, profile, reviewed_capacity=memory.kv_cache_bytes)
+        observed_capacity = (
+            saved_proof["observed_resources"]["runtime_memory"]["kv_cache_bytes"]
+            if saved_proof is not proof
+            else memory.kv_cache_bytes
+        )
+        if (
+            not isinstance(proof, dict)
+            or proof.get("source") != "runtime_observations"
+            or proof.get("observation_schema") != OBSERVATION_SCHEMA
+            or not is_audited_runtime(proof.get("runtime"))
+            or proof.get("bundle_sha256") != bundle.sha256
+            or proof.get("launch") != launch
+            or not isinstance(proof.get("instrumentation"), dict)
+            or proof.get("instrumentation", {}).get("files") != bundle.files
+            or proof.get("instrumentation", {}).get("import_binding") != "verified"
+        ):
+            raise ValueError("K3.1 observed MoE provenance is not bound to the accepted runtime bundle and launch")
+        for name in ("attempt_id", "configuration"):
+            if not isinstance(proof.get(name), str) or not proof[name].strip():
+                raise ValueError("K3.1 observed MoE provenance is missing its attempt/configuration binding")
+        artifacts = proof.get("artifacts")
+        capacities = proof.get("rank_capacities")
+        if not isinstance(artifacts, list) or not artifacts or not isinstance(capacities, list):
+            raise ValueError("K3.1 observed MoE provenance requires worker artifacts and rank capacities")
+        workers, schedulers, paths = {}, {}, set()
+        canonical_settings, canonical_hardware = None, None
+        for artifact in artifacts:
+            if not isinstance(artifact, dict) or not isinstance(artifact.get("evidence"), dict):
+                raise ValueError("K3.1 observed MoE artifact requires inline native evidence")
+            path = relative_path(artifact.get("path"))
+            validate_sha256(artifact.get("sha256"), "imported runtime artifact")
+            if path in paths:
+                raise ValueError("K3.1 observed MoE artifact paths are duplicated")
+            paths.add(path)
+            record = artifact["evidence"]
+            phase = record.get("phase")
+            if phase not in options.workload_kinds:
+                raise ValueError("K3.1 observed MoE evidence has an unexpected phase")
+            binding = {key: proof[key] for key in ("attempt_id", "configuration", "bundle_sha256")}
+            binding["phase"] = phase
+            config = observations._validate_record(
+                record,
+                launch=launch,
+                bundle=bundle,
+                binding=binding,
+                cell=observations._launch_cell(launch, phase),
+                checkpoint_config=checkpoint_config,
+                checkpoint_fmha=capability.dtype.fmha_by_kv_dtype[deployment.kv_cache_dtype],
+                formal_collection=True,
+            )
+            observations._validate_import_binding(record, runtime_binding(), bundle)
+            dp, tp, pp = (record.get(key) for key in ("dp_rank", "tp_rank", "pp_rank"))
+            if type(dp) is not int or not 0 <= dp < deployment.dp:
+                raise ValueError("K3.1 observed MoE evidence has an invalid DP rank")
+            if record["kind"] == "worker":
+                if type(tp) is not int or not 0 <= tp < deployment.tp or type(pp) is not int or pp != 0:
+                    raise ValueError("K3.1 observed MoE evidence has an invalid TP/PP rank")
+                key = (phase, dp, tp)
+                if key in workers:
+                    raise ValueError("K3.1 observed MoE worker evidence is duplicated")
+                workers[key] = record
+                hardware = {key: record["hardware"][key] for key in ("gpu", "device_name", "sm")}
+                if canonical_hardware is None:
+                    canonical_hardware = hardware
+                else:
+                    observations._same(hardware, canonical_hardware, "hardware across phases/ranks")
+                settings = observations._runtime_settings(config)
+                if canonical_settings is None:
+                    canonical_settings = settings
+                else:
+                    observations._same(
+                        settings,
+                        canonical_settings,
+                        "effective runtime/graph settings across phases/ranks",
+                    )
+                modes.add(moe_precision(record.get("initialized_moe")))
+            else:
+                if tp is not None or pp is not None or (phase, dp) in schedulers:
+                    raise ValueError("K3.1 observed MoE scheduler evidence is duplicated or invalid")
+                schedulers[(phase, dp)] = record
+        expected = {
+            (phase, dp, tp)
+            for phase in options.workload_kinds
+            for dp in range(deployment.dp)
+            for tp in range(deployment.tp)
+        }
+        if set(workers) != expected or set(schedulers) != {(phase, dp) for phase, dp, _ in expected}:
+            raise ValueError("K3.1 observed MoE phase/DP/TP worker and scheduler evidence is incomplete")
+        capacity_by_rank = {}
+        for capacity in capacities:
+            if not isinstance(capacity, dict):
+                raise ValueError("K3.1 observed MoE rank capacity must be an object")
+            key = tuple(capacity.get(name) for name in ("phase", "dp_rank", "tp_rank"))
+            if (
+                type(key[0]) is not str
+                or key[0] not in options.workload_kinds
+                or type(key[1]) is not int
+                or type(key[2]) is not int
+                or key in capacity_by_rank
+            ):
+                raise ValueError("K3.1 observed MoE rank capacity is duplicated or invalid")
+            capacity_by_rank[key] = capacity
+        if set(capacity_by_rank) != expected:
+            raise ValueError("K3.1 observed MoE rank capacity coverage is incomplete")
+        canonical_groups, canonical_geometry = None, None
+        for key, worker in workers.items():
+            from .runtime_k31 import metadata_builder_count
+
+            scheduler = schedulers[key[:2]]
+            observations.runtime_memory._validate_scheduler_config(worker, scheduler)
+            groups, accounting = observations._physical_views(
+                worker["cache"],
+                scheduler["cache"],
+                deployment.kv_cache_dtype,
+                bundle.manifest["runtime"]["version"],
+                context=launch["collection"]["max_model_len"],
+                sequences=launch["collection"]["max_num_seqs"],
+                metadata_builders=metadata_builder_count(worker["resolved_config"])
+                if worker["cache"].get("kernel_block_views")
+                else 1,
+            )
+            geometry = [
+                {name: value for name, value in group.items() if name != "pool_id"}
+                for group in worker["cache"]["groups"]
+            ]
+            if canonical_geometry is None:
+                canonical_geometry, canonical_groups = geometry, groups
+            else:
+                observations._same(geometry, canonical_geometry, "cache geometry across phases/ranks")
+                observations._same(groups, canonical_groups, "physical page cost across phases/ranks")
+            expected_capacity = {
+                "phase": key[0],
+                "dp_rank": key[1],
+                "tp_rank": key[2],
+                **accounting,
+                "kv_cache_bytes": accounting["initial_free_blocks"] * accounting["page_size_bytes"],
+            }
+            if capacity_by_rank[key] != expected_capacity:
+                raise ValueError("K3.1 observed MoE rank capacity differs from native allocation evidence")
+        if (
+            resources.cache_layout != "grouped"
+            or [group.model_dump(mode="json") for group in resources.cache_groups] != canonical_groups
+        ):
+            raise ValueError("K3.1 observed MoE profile cache groups differ from native allocation evidence")
+        if observed_capacity != min(capacity["kv_cache_bytes"] for capacity in capacities):
+            raise ValueError("K3.1 observed MoE profile capacity differs from the imported rank minimum")
+        if saved_proof is proof:
+            _verify_k31_inline_source(proof, launch)
+    if len(modes) != 1 or any(deployment.moe_quant_mode not in modes for deployment in deployments):
+        raise ValueError("K3.1 observed MoE precision differs across workers or from the selected profile")
+    return replace(capability, dtype=replace(capability.dtype, moe_quant_mode=modes.pop()))
 
 
 def _require_sglang_launcher_inputs(
@@ -1070,8 +1434,59 @@ def build_collection_plan(
     )
     if backend == "sglang":
         _require_sglang_launcher_cells(is_moe=capability.is_moe, execution=execution, topologies=candidate_topologies)
-    policies = _backend_policies(options, collector_config, backend=backend)
+    policy_architecture = (
+        "KimiK31ForConditionalGeneration"
+        if (capability.model_config.payload.get("architectures") or [])[:1] == ["KimiK31ForConditionalGeneration"]
+        else capability.architecture
+    )
+    k31_policy = policy_architecture == "KimiK31ForConditionalGeneration" or any(
+        "KimiK31ForConditionalGeneration" in (config.get("architectures") or [])
+        for config in (capability.model_config.payload, capability.model_config.effective_payload)
+    )
+    if k31_policy and any(
+        len(config.get("architectures") or []) > 1
+        for config in (capability.model_config.payload, capability.model_config.effective_payload)
+    ):
+        # The pinned native adapter requires an exact single-entry identity.
+        # Do not plan a collection that its probe and worker cannot attest.
+        raise ValueError("Kimi K3.1 FPM collection requires single-entry architecture lists for wrapper and decoder")
+    if k31_policy and (capability.model_config.payload.get("architectures") or []) != [
+        "KimiK31ForConditionalGeneration"
+    ]:
+        raise ValueError("Kimi K3.1 requires the K3.1 top-level architecture identity")
+    if k31_policy and backend == "vllm":
+        validate_kimi_k31_checkpoint_compute(options.attention_backend, capability.model_config.effective_payload)
+    if k31_policy and options.measure_power:
+        raise ValueError(
+            "the pinned Kimi K3.1 runtime does not support power measurement; "
+            "set --no-fpm-measure-power or collection.measure_power: false"
+        )
+    if (
+        policy_architecture == "KimiK31ForConditionalGeneration"
+        and "fp8" in capability.dtype.kv_cache_dtypes
+        and options.attention_backend == "auto"
+    ):
+        raise ValueError("Kimi K3.1 FP8 FPM requires --fpm-attention-backend=flashmla or trtllm_mla")
+    policies = _backend_policies(options, collector_config, backend=backend, architecture=policy_architecture)
+    if isinstance(runtime_instrumentation, (str, Path)):
+        from .runtime_instrumentation import load_instrumentation
+
+        runtime_instrumentation = load_instrumentation(
+            runtime_instrumentation, expected_version=runtime_backend_version
+        )
     if profile is not None:
+        if policy_architecture == "KimiK31ForConditionalGeneration":
+            capability = _observed_k31_capability(
+                capability,
+                profile,
+                candidate_topologies,
+                model_path=model_path,
+                system=system,
+                backend=backend,
+                options=options,
+                runtime_instrumentation=runtime_instrumentation,
+                runtime_launch=runtime_launch,
+            )
         deployments = _validate_profile_identities(
             profile,
             capability,

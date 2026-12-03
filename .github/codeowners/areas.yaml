@@ -87,6 +87,7 @@ areas:
       - tests/test_aiperf_metrics.py
       - tests/fixtures/aiperf_0.13.0_request_metrics.json
       - tests/test_sglang_pd_replay.py
+      - tests/test_grouped_replay_benchmark_evidence.py
       - tests/test_traffic.py
       - tests/e2e/
   - label: mocker
@@ -129,6 +130,8 @@ areas:
       - tests/test_agentx_accuracy.py
       - tests/test_agentx_metrics.py
       - tests/test_agentx_inputs.py
+      - tests/test_agentx_cache_points.py
+      - tests/fixtures/agentx_cache/
       - tests/test_simulation_features.py
       - tests/test_agentx_curves.py
       - tests/test_benchmark_features.py
@@ -250,6 +253,10 @@ shared:
   - glob: tests/test_agentx_metrics.py
     owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_agentx_inputs.py
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: tests/test_agentx_cache_points.py
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: tests/fixtures/agentx_cache/
     owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_simulation_features.py
     owners: [forward-pass-engine, replay, infra, maintainers]
@@ -384,6 +391,8 @@ shared:
   - glob: tests/fixtures/aiperf_0.13.0_request_metrics.json
     owners: [replay, sweeper, maintainers]
   - glob: tests/test_sglang_pd_replay.py
+    owners: [replay, maintainers]
+  - glob: tests/test_grouped_replay_benchmark_evidence.py
     owners: [replay, maintainers]
   - glob: tests/test_traffic.py
     owners: [replay, maintainers]

@@ -296,6 +296,9 @@ pub(crate) fn relocate_snapshot_inputs(
     {
         config.fpm_profile = identity.fpm_profile;
     }
+    if config.fpm_checkpoint_source.is_none() {
+        config.fpm_checkpoint_source = identity.fpm_checkpoint_source;
+    }
     let saved = identity.estimator_config;
     match manifest.kind {
         StateSnapshotKind::Native => {
@@ -369,6 +372,11 @@ fn check_identity(
     let packed = manifest.native.as_ref().is_some_and(|native| native.packed);
     let expected = match rebased_identity(manifest, root)? {
         Some(mut identity) => {
+            // Old manifests recorded only the model label and revision. Their first restore
+            // uses ordinary source selection; a newly saved snapshot pins that choice.
+            if identity.fpm_checkpoint_source.is_none() {
+                identity.fpm_checkpoint_source = base.fpm_checkpoint_source.clone();
+            }
             if !packed {
                 identity.systems_paths = base.systems_paths.clone();
             }
@@ -1016,15 +1024,17 @@ fn causal_selector_base(
     })
 }
 
-type Select<'a> =
-    &'a dyn Fn(ForwardPassPerfModelConfig, Option<bool>) -> Result<ForwardPassPerfModel, AicError>;
+type Select<'a> = &'a dyn Fn(
+    ForwardPassPerfModelConfig,
+    Option<ProfileRegistration>,
+) -> Result<ForwardPassPerfModel, AicError>;
 
 /// Restore the model pinned by `config.estimator_config.state_snapshot`.
 /// `select` builds the estimator for a resolved configuration without the
 /// snapshot (`ForwardPassPerfModel::select` outside tests).
 pub(super) fn restore(
     config: ForwardPassPerfModelConfig,
-    registered: Option<bool>,
+    registered: Option<ProfileRegistration>,
     select: Select<'_>,
 ) -> Result<ForwardPassPerfModel, AicError> {
     restore_verified(config, registered, select).map_err(snapshot::as_snapshot_io)
@@ -1032,7 +1042,7 @@ pub(super) fn restore(
 
 fn restore_verified(
     config: ForwardPassPerfModelConfig,
-    registered: Option<bool>,
+    registered: Option<ProfileRegistration>,
     select: Select<'_>,
 ) -> Result<ForwardPassPerfModel, AicError> {
     let source = config

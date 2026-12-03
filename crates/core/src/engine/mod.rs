@@ -59,6 +59,9 @@ pub use handoff::{
     HandoffId, HandoffTransferTiming, TransferTimingMode, prefill_handoff_delay_ms,
     transfer_delay_ms,
 };
+pub(crate) use kv_manager::GroupedPrefixRules;
+#[cfg(feature = "python")]
+pub(crate) use kv_manager::VllmRuleVersion;
 pub use kvcr::{KvcrG3Stats, KvcrLocalG2Stats, KvcrPullCounts, KvcrStats};
 pub use protocol::{
     Admission, CacheTierAttribution, Command, CommandEffects, CommandResult, DecodeAcceptance,

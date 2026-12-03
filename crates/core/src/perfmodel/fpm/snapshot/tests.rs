@@ -702,7 +702,10 @@ fn native_config(root: &Path, mode: CorrectionMode) -> ForwardPassPerfModelConfi
 /// configured root; the fixture engine itself reads the packaged data.
 fn native_select(
     engine: Arc<Engine>,
-) -> impl Fn(ForwardPassPerfModelConfig, Option<bool>) -> Result<ForwardPassPerfModel, AicError> {
+) -> impl Fn(
+    ForwardPassPerfModelConfig,
+    Option<ProfileRegistration>,
+) -> Result<ForwardPassPerfModel, AicError> {
     move |config, _| {
         let mut model = ForwardPassPerfModel::from_engine(
             Arc::clone(&engine),
@@ -1101,7 +1104,7 @@ fn packed_snapshot_over_a_powered_fpm_pair_restores_energy() {
         Some(measured.join(FPM_FORWARD_BASENAME));
     // Native selection over the configured pair, so a restore reads the
     // pinned (packed) parquet rather than a shared engine.
-    let select = |config: ForwardPassPerfModelConfig, registered: Option<bool>| {
+    let select = |config: ForwardPassPerfModelConfig, registered: Option<ProfileRegistration>| {
         let parquet = config
             .estimator_config
             .fpm_interpolation

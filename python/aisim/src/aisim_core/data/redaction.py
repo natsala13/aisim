@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -60,7 +61,7 @@ from aisim_core.data.hygiene import (
     json_sidecar_value,
     yaml_sidecar_value,
 )
-from aisim_core.data.parquet import read_parquet
+from aisim_core.data.parquet import SCHEMA_METADATA_KEY, ParquetSchemaError, read_parquet
 
 Label = Literal["public", "internal", "restricted"]
 LEDGER_PATH = "mirror/visibility.json"
@@ -321,6 +322,22 @@ def _request_rows_allowed(body: E2eManifestBody | None, policy: RedactionPolicy)
     )
 
 
+def _is_native_phase_copy(source: pa.Table, library: pa.Table) -> bool:
+    """Historical producer Parquets retain a whole measured phase of the published library."""
+    if not source.num_rows or not source.schema.equals(library.schema) or "workload_kind" not in source.column_names:
+        return False
+    phase = source["workload_kind"][0].as_py()
+    if phase not in ("prefill", "decode"):
+        return False
+    offset = 0
+    for batch in library.to_batches(max_chunksize=4096):
+        selected = batch.filter(pc.equal(batch.column("workload_kind"), phase))
+        if selected.num_rows and not pa.Table.from_batches([selected]).equals(source.slice(offset, selected.num_rows)):
+            return False
+        offset += selected.num_rows
+    return offset == source.num_rows
+
+
 def _check_manifest(
     root: Path, rel: str, manifest: Manifest, policy: RedactionPolicy, infx_ids: set[str]
 ) -> list[Finding]:
@@ -343,6 +360,19 @@ def _check_manifest(
                 )
             elif not info.redacted:
                 out.append(Finding("unredacted-provenance", f"{info.artifact_id} is not redacted", rel))
+    from aisim_core.data.fpm_library import LIBRARY_SCHEMA_IDS, ROLE_LIBRARY, ROLE_METADATA
+
+    primary = None
+    primary_table = None
+    if manifest.category == "fpm" and any(a.role in {ROLE_LIBRARY, ROLE_METADATA} for a in manifest.artifacts):
+        from aisim_core.data.fpm_checks import check_fpm_entry
+
+        issues = check_fpm_entry(root, rel)
+        out.extend(Finding(f.code, f.message, f.path) for f in issues)
+        if not issues and any(
+            a.role == "measurement-provenance" and a.artifact_schema in LIBRARY_SCHEMA_IDS for a in manifest.artifacts
+        ):
+            primary = next(a for a in manifest.artifacts if a.role == ROLE_LIBRARY)
     for artifact in manifest.artifacts:
         suffixes = {"parquet": ".parquet", "json": ".json", "yaml": ".yaml", "gzip": ".gz"}
         if artifact.format not in suffixes or Path(artifact.path).suffix.lower() != suffixes[artifact.format]:
@@ -354,29 +384,66 @@ def _check_manifest(
             continue
         if artifact.format == "gzip" and not policy.allow_provenance_artifacts:
             out.append(Finding("provenance-withheld", "logs and raw output are withheld", artifact.path))
+        # Legacy keys can locate files in the unified FPM layout. Scan the exact bytes we verified.
+        if manifest.category == "fpm":
+            try:
+                path = _verify(root, artifact)
+            except (OSError, ValueError, pa.ArrowException) as exc:
+                message = f"{artifact.role}: {exc}"
+                if not any(f.code == "hash-mismatch" and f.message == message for f in out):
+                    out.append(Finding("hash-mismatch", message, artifact.path))
+                continue
+        else:
+            path = checked_path(root, artifact.path)
         if artifact.artifact_schema == REQUESTS_SCHEMA and not _request_rows_allowed(body, policy):
             out.append(Finding("request-rows", "per-request rows are not published", artifact.path))
         if artifact.artifact_schema == OBSERVATIONS_SCHEMA:
-            out.extend(_check_observations(root / artifact.path, artifact.path, policy))
+            out.extend(_check_observations(path, artifact.path, policy))
         elif artifact.artifact_schema == REQUESTS_SCHEMA and _request_rows_allowed(body, policy):
-            out.extend(_check_requests(root / artifact.path, artifact.path, policy))
+            out.extend(_check_requests(path, artifact.path, policy))
         elif artifact.format == "parquet":
             # Metrics, series, op tables, snapshot members/acquisition and eval
             # truth all have free-text columns. Scan every column, including
             # extension schemas, rather than exempting unmatched schema IDs.
-            out.extend(
-                _check_table_text(
-                    read_parquet(root / artifact.path, artifact.artifact_schema),
-                    artifact.path,
-                    policy,
-                    "column",
-                    path=root / artifact.path,
-                )
+            # Native FPM pairs predate the shared aisim.schema stamp. Their manifest pins the bytes and row
+            # count; the sidecar identifies the native schema. Inspect every physical field without rewriting
+            # the measured table just to add a stamp. Other table contracts still require their schema stamp.
+            native_fpm = (
+                manifest.category == "fpm"
+                and artifact.role == ROLE_LIBRARY
+                and artifact.artifact_schema in LIBRARY_SCHEMA_IDS
             )
+            historical_source = (
+                primary is not None
+                and artifact.role == "measurement-provenance"
+                and artifact.artifact_schema == primary.artifact_schema
+                and SCHEMA_METADATA_KEY not in (pq.ParquetFile(path).metadata.metadata or {})
+            )
+            if primary is not None and (artifact == primary or historical_source) and primary_table is None:
+                primary_table = read_parquet(path if artifact == primary else _verify(root, primary), None)
+            try:
+                table = (
+                    primary_table
+                    if primary is not None and artifact == primary
+                    else read_parquet(path, None if native_fpm or historical_source else artifact.artifact_schema)
+                )
+            except ParquetSchemaError as exc:
+                out.append(Finding("artifact-schema", str(exc), artifact.path))
+                continue
+            if historical_source and not _is_native_phase_copy(table, primary_table):
+                out.append(
+                    Finding(
+                        "artifact-schema",
+                        "unstamped provenance must reproduce a complete native FPM phase",
+                        artifact.path,
+                    )
+                )
+                continue
+            out.extend(_check_table_text(table, artifact.path, policy, "column", path=path))
         elif artifact.format == "json":
-            out.extend(scan_json_file(checked_path(root, artifact.path), policy, artifact.path, "JSON sidecar"))
+            out.extend(scan_json_file(path, policy, artifact.path, "JSON sidecar"))
         elif artifact.format == "yaml":
-            data = checked_path(root, artifact.path).read_bytes()
+            data = path.read_bytes()
             out.extend(scan_yaml(data, policy, artifact.path, "YAML sidecar"))
     out.extend(scan_value(manifest.model_dump(mode="json", by_alias=True), policy, rel, "manifest"))
     return out

@@ -1,0 +1,110 @@
+diff --git a/crates/core/src/engine/kv_manager/grouped_prefix.rs b/crates/core/src/engine/kv_manager/grouped_prefix.rs
+index 087efcf9d7cc10ea415015271225b59449c9d6c6..f814cb90d9c7435ebbfe9659d3616b3184a63270 100644
+--- a/crates/core/src/engine/kv_manager/grouped_prefix.rs
++++ b/crates/core/src/engine/kv_manager/grouped_prefix.rs
+@@ -1122,7 +1122,11 @@ impl GroupedPrefixCoordinator {
+             let mut hit = self.empty_hit();
+             for other in others {
+                 let own = self.own_hit(pool, lease, other, max);
+-                if own < tokens && tokens >= loaded_tokens && self.full_attention_is_cacheable() {
++                if own < tokens
++                    && tokens >= loaded_tokens
++                    && self.full_attention_is_cacheable()
++                    && !crate::engine::validate_previous_grouped_behavior(4)
++                {
+                     reconcile_no_read = true;
+                 }
+                 if own > tokens || reconcile_no_read {
+diff --git a/crates/core/src/engine/mod.rs b/crates/core/src/engine/mod.rs
+index 0197b118cca50859801d1e01582f7b6f9b481a76..c987894564f6d1196d7d87c47fcd585b25aa23d0 100644
+--- a/crates/core/src/engine/mod.rs
++++ b/crates/core/src/engine/mod.rs
+@@ -7,6 +7,18 @@
+
+ //! Runtime-neutral mock inference schedulers and attention-DP composition.
+
++/// Historical validation build only. A set bit restores one prior behavior.
++pub(crate) fn validate_previous_grouped_behavior(bit: u8) -> bool {
++    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    let mask = MASK.get_or_init(|| {
++        std::env::var("AISIM_DIAGNOSTIC_REVERT")
++            .expect("supply the historical control mask")
++            .parse::<u8>()
++            .expect("invalid historical control mask")
++    });
++    mask & bit != 0
++}
++
+ pub(crate) mod belady;
+ mod cache;
+ mod common;
+diff --git a/crates/core/src/engine/scheduler/vllm/core.rs b/crates/core/src/engine/scheduler/vllm/core.rs
+index 3bfbac64905b5fe70e19d20c8a15bf1241c89fe8..bcf4efd982a841fad5b1be019eafa5f7f3b3f92e 100644
+--- a/crates/core/src/engine/scheduler/vllm/core.rs
++++ b/crates/core/src/engine/scheduler/vllm/core.rs
+@@ -990,7 +990,11 @@ impl ReservedVllmDecode {
+             prompt_len
+         };
+         // A longer suffix is real prefill work. Only a final prompt token is a decode query.
+-        request.recompute_tokens = usize::from(prompt_len - request.num_computed_tokens == 1);
++        request.recompute_tokens = if crate::engine::validate_previous_grouped_behavior(8) {
++            prompt_len - request.num_computed_tokens
++        } else {
++            usize::from(prompt_len - request.num_computed_tokens == 1)
++        };
+         request.status = RequestStatus::Waiting;
+         request.is_decode_handoff = true;
+         request
+@@ -1749,7 +1753,7 @@ impl VllmCore {
+             {
+                 self.free_finished_if_idle(now_ms);
+             }
+-            if allow_destination_admission {
++            if allow_destination_admission || crate::engine::validate_previous_grouped_behavior(2) {
+                 effects
+                     .lifecycle_events
+                     .extend(self.retry_pending_destinations());
+@@ -1807,7 +1811,9 @@ impl VllmCore {
+         let mut events = Vec::new();
+         while let Some(reservation) = self.retry_front_destination(local_prefill_need) {
+             events.push(reservation);
+-            if self.kv_manager.grouped_transfer().is_none() {
++            if self.kv_manager.grouped_transfer().is_none()
++                || crate::engine::validate_previous_grouped_behavior(1)
++            {
+                 break;
+             }
+         }
+diff --git a/crates/core/src/replay/handoff.rs b/crates/core/src/replay/handoff.rs
+index 000454b6bcc13c8a7dad6fac12efb1fde86b3468..30a9cf800e27b36187b27d91f78eba32de7e4be6 100644
+--- a/crates/core/src/replay/handoff.rs
++++ b/crates/core/src/replay/handoff.rs
+@@ -471,14 +471,21 @@ impl HandoffCoordinatorCore {
+                 .destination
+                 .transferable_prompt_tokens
+                 .expect("reserved destination must report its transferable footprint");
+-            return Ok(vec![
+-                self.issue(HandoffAction::StartTransfer {
+-                    handoff_id: self.handoff_id,
+-                    delay_ms: transfer_timing
++            return Ok(vec![self.issue(HandoffAction::StartTransfer {
++                handoff_id: self.handoff_id,
++                delay_ms: if crate::engine::validate_previous_grouped_behavior(16)
++                    && transfer_timing.mode == crate::engine::TransferTimingMode::DestinationMissing
++                    && transfer_timing.kv_bytes_per_token == Some(1)
++                    && transfer_timing.state_bytes == 0
++                    && transferable_prompt_tokens == 0
++                {
++                    0.0
++                } else {
++                    transfer_timing
+                         .delay_ms(transferable_prompt_tokens)
+-                        .unwrap_or(self.fallback_transfer_delay_ms),
+-                }),
+-            ]);
++                        .unwrap_or(self.fallback_transfer_delay_ms)
++                },
++            })]);
+         }
+         if self.transfer.completed && !self.destination.activation_issued {
+             self.destination.activation_issued = true;

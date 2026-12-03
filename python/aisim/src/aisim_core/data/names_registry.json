@@ -300,6 +300,10 @@
           "aliases": [
             "w4a16"
           ]
+        },
+        "w4a8_mxfp4_mxfp8_trtllm": {
+          "aliases": [],
+          "note": "Native TRTLLM MXFP4-weight/MXFP8-activation MoE format; preserves the public MoEQuantMode identity."
         }
       }
     },

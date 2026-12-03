@@ -593,7 +593,7 @@ Onboarding takes no GPU-pool or node-allocation inputs. The selected topology es
 | DEP8 | `--tensor-parallel 1 --attention-data-parallel 8 --moe-tensor-parallel 1 --moe-expert-parallel 8` | `(1, 1, 8, 1, 8, 1)` |
 | TEP8 | `--tensor-parallel 8 --attention-data-parallel 1 --moe-tensor-parallel 1 --moe-expert-parallel 8` | `(8, 1, 1, 1, 8, 1)` |
 
-The profile route supports vLLM text decoders, including the text portion of multimodal checkpoints, and linear or grouped cache storage. Its current parallelism constraints are listed below. Groups describe full attention, sliding-window attention, supported short-convolution state and fixed per-request state. Grouped execution currently requires aggregated workers, HBM-only cache and no speculative decoding. A vLLM 0.33.0 probe can also record the connector transfer bytes for the [measured cache layout](../memory.md#fpm-profile-cache-groups-and-byte-budgets). Grouped prefix caching is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0. The runtime probe import takes prefix-caching evidence only from a vLLM 0.33.0 record, and it records that version in the profile as `runtime_memory.runtime_framework_version`. So the onboarding plan of such a profile with the label `0.33.0` replays with `prefix_caching: true` when the profile meets the [grouped caches](../../replay/engine/kv-cache.md#other-cache-modes) conditions, also when the profile is reused. Under another label the plan replays with `prefix_caching: false`, and a configuration that turns prefix caching on for it is refused. A profile of `backend_version` 0.31.0, 0.32.0 or 0.33.0 with prefix-caching evidence of that version can replay with prefix caching; [grouped caches](../../replay/engine/kv-cache.md#other-cache-modes) gives the conditions, the case of a dataset label that differs from the probed vLLM version and the case of a profile imported before the version was recorded. Host/G3 offload, disaggregation and scalar cache-capacity overrides are rejected for grouped profiles. AFD, encoder pools, wide EP and EPLB remain outside this route. Config intake does not derive cache geometry for linear-attention or recurrent state. It leaves that [cache geometry pending the runtime probe](#cache-geometry-pending-the-runtime-probe). The runtime probe on vLLM 0.33.0 with the Dynamo scheduler file of the `release/1.7.0` branch that the bundle pins ([source notes](../../../python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-0.33.0.md)) maps their recurrent-state and one-block-per-request cache specs to `state` groups. A model with such a cache needs the probe route: `onboard init` stops with the probe guidance, and the memory observer that collection uses without a probe bundle leaves the memory of its cache groups unresolved. The measured Kimi K3 profile route in the table below is not affected.
+The profile route supports vLLM text decoders, including the text portion of multimodal checkpoints, and linear or grouped cache storage. Its current parallelism constraints are listed below. Groups describe full attention, sliding-window attention, supported short-convolution state and fixed per-request state. Grouped execution currently requires HBM-only cache and no speculative decoding. A vLLM 0.33.0 probe can also record the connector transfer bytes for the [measured cache layout](../memory.md#fpm-profile-cache-groups-and-byte-budgets). Grouped prefix caching is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0. The runtime probe import takes prefix-caching evidence only from a vLLM 0.33.0 record, and it records that version in the profile as `runtime_memory.runtime_framework_version`. So the onboarding plan of such a profile with the label `0.33.0` replays with `prefix_caching: true` when the profile meets the [grouped caches](../../replay/engine/kv-cache.md#other-cache-modes) conditions, also when the profile is reused. Under another label the plan replays with `prefix_caching: false`, and a configuration that turns prefix caching on for it is refused. A profile of `backend_version` 0.31.0, 0.32.0 or 0.33.0 with prefix-caching evidence of that version can replay with prefix caching; [grouped caches](../../replay/engine/kv-cache.md#other-cache-modes) gives the conditions, the case of a dataset label that differs from the probed vLLM version and the case of a profile imported before the version was recorded. Grouped P/D supports vLLM 0.31.0, 0.32.0 and 0.33.0. The prefill and decode deployments must have equal tensor parallelism and identical groups, with `prefix_cacheable` and connector `transfer_bytes_per_block` for each group. Every state group requires `blocks_per_request: 1` for [grouped P/D transfer](../../replay/engine/kv-transfer.md), including when prefix caching is off. Host/G3 offload and scalar cache-capacity overrides are rejected for grouped profiles. AFD, encoder pools, wide EP and EPLB remain outside this route. Config intake does not derive cache geometry for linear-attention or recurrent state. It leaves that [cache geometry pending the runtime probe](#cache-geometry-pending-the-runtime-probe). The runtime probe on vLLM 0.33.0 with the Dynamo scheduler file of the `release/1.7.0` branch that the bundle pins ([source notes](../../../python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-0.33.0.md)) maps their recurrent-state and one-block-per-request cache specs to `state` groups. A model with such a cache needs the probe route: `onboard init` stops with the probe guidance, and the memory observer that collection uses without a probe bundle leaves the memory of its cache groups unresolved. The measured Kimi K3 profile route in the table below is not affected.
 
 ### Parallelism support and guided CLI coverage
 
@@ -889,9 +889,9 @@ Intake and import refuse three pairs: `cache_groups` with
 
 The vLLM probe always reports a grouped cache. Without a matching
 `cache_layout: linear` or `kv_bytes_per_token` claim, the imported profile is
-grouped, and the [limits of grouped profiles](#create-the-request) apply to it:
-replay supports aggregated workers with HBM. Prefix reuse requires the
-[grouped cache conditions](../../replay/engine/kv-cache.md#other-cache-modes).
+grouped and uses HBM under the [grouped profile limits](#create-the-request).
+Prefix reuse follows the [grouped cache conditions](../../replay/engine/kv-cache.md#other-cache-modes).
+Grouped P/D requires matching prefill and decode deployments and evidence for each group’s `transfer_bytes_per_block`. A per-group connector measurement or the connector’s region table can establish the value. The GLM measurement uses the registered regions and connector code to split the measured totals. With qualified NIXL evidence for DS convolution storage, the importer can recover these values.
 When a linear layout describes the measured groups exactly and no layout claim
 was supplied, the result of a complete import reports `linear_layout_hint` and
 the measured `kv_bytes_per_token`. A matching `cache_layout: linear` or
@@ -1027,7 +1027,7 @@ After selecting precision and topology, investigate the pinned cache/backend imp
 
 These sizes are illustrative; use the target runtime's tokens per block after page unification. Supported convolution groups use the pinned kernel width as their default block size, which can also be overridden by group name. Partial answers retain the supplied entries and ask for unresolved attention groups. These declarations describe the cache being modeled; verify that they match the actual serving allocation. Keep config-derived packed minima labeled as estimates until runtime evidence establishes the allocation, including padding; revise the profile and its provenance if bring-up reveals different values.
 
-Review the resulting `cache_groups` and their geometry/provenance. Each `FpmCacheGroup` records `name`, `kind` (`attention`, `convolution` or `state`), `num_layers`, `block_size_tokens`, `page_size_bytes`, optional `sliding_window` and optional `blocks_per_request`. Four more optional fields serve prefix caching and P/D transfer: `prefix_cacheable`, `transfer_bytes_per_block`, `prefill_checkpoint_blocks` and `prefill_checkpoint_alignment`. The import of a vLLM 0.33.0 probe record writes `prefix_cacheable` for each cache group except a group with a `SlidingWindowMLASpec` layer, and `prefill_checkpoint_blocks` for each Mamba state group, with `prefill_checkpoint_alignment` when that count is 1. It writes `transfer_bytes_per_block` for each cache group only from a probe phase with prefix caching and only for the measured cache shape with pinned NIXL sources and an observed DS Mamba convolution split. [Memory accounting](../memory.md#fpm-profile-cache-groups-and-byte-budgets) describes these fields, and [cache geometry pending the runtime probe](#cache-geometry-pending-the-runtime-probe) describes how a `cache_groups` claim compares them. For a session that was imported before these fields existed, see the [migration guide](../../aic-backward-compatibility/migration.md#rust-resource-and-memory-literals). **In an attention or convolution group, `page_size_bytes` is the rank-local aggregate cost of one logical block across all its layers, including applicable runtime padding.** Do not multiply it by `num_layers` again or divide it by attention DP. An omitted or null window retains full history; a positive window limits retained history, and convolution groups require one. A `state` group cannot have a window. It requires a positive `blocks_per_request`, the number of pool blocks that each running request holds between block boundaries. That count does not change with the request length, and `page_size_bytes` is one pool block.
+Review the resulting `cache_groups` and their geometry/provenance. Each `FpmCacheGroup` records `name`, `kind` (`attention`, `convolution` or `state`), `num_layers`, `block_size_tokens`, `page_size_bytes`, optional `sliding_window` and optional `blocks_per_request`. Four more optional fields serve prefix caching, P/D transfer and the peak bound of the cache budget: `prefix_cacheable`, `transfer_bytes_per_block`, `prefill_checkpoint_blocks` and `prefill_checkpoint_alignment`. The import of a vLLM 0.33.0 probe record writes `prefix_cacheable` for each cache group except a group with a `SlidingWindowMLASpec` layer, and `prefill_checkpoint_blocks` for each Mamba state group, with `prefill_checkpoint_alignment` when that count is 1. It writes `transfer_bytes_per_block` for each cache group only from a probe phase with prefix caching and only for the measured cache shape with pinned NIXL sources and an observed DS Mamba convolution split. [Memory accounting](../memory.md#fpm-profile-cache-groups-and-byte-budgets) describes these fields, and [cache geometry pending the runtime probe](#cache-geometry-pending-the-runtime-probe) describes how a `cache_groups` claim compares them. For a session that was imported before these fields existed, see the [migration guide](../../aic-backward-compatibility/migration.md#rust-resource-and-memory-literals). **In an attention or convolution group, `page_size_bytes` is the rank-local aggregate cost of one logical block across all its layers, including applicable runtime padding.** Do not multiply it by `num_layers` again or divide it by attention DP. An omitted or null window retains full history; a positive window limits retained history, and convolution groups require one. A `state` group cannot have a window. It requires a positive `blocks_per_request`, the number of pool blocks that each running request holds between block boundaries. That count does not change with the request length, and `page_size_bytes` is one pool block.
 
 This aggregate is distinct from the runtime's padded physical page size for an individual layer or shared allocation slot. Even when the runtime unifies physical page sizes, semantic groups with different layer counts can have different aggregate bytes. Do not require equal `page_size_bytes` across all profile groups. Runtime observation import checks actual tensor/storage strides, sharing, padded pages and pool slots before deriving the profile's group costs and usable capacity.
 
@@ -1054,7 +1054,7 @@ provenance: Illustrative cache shape only; replace with the runtime layout, padd
 
 Include the remaining precision and cache geometry requested by intake; non-KV memory stays pending. Explicit group overrides must preserve the config's known attention/convolution layer counts and retention windows. Do not supply `kv_bytes_per_token` with grouped resources or use a linear override to discard declared windowed/convolution state. Saved profiles preserve the full groups and their provenance through planning, prediction, recommendation and replay.
 
-The native allocator shares one rank-local byte budget across groups and admits their allocations atomically. Full-attention groups retain history; windowed groups retain blocks covering the last `window - 1` computed tokens plus all tokens scheduled for the next forward. Expired completed pages are evicted before subsequent forwards. Temporary prefill pages remain charged through completion, so a long prefill chunk can need more memory than the retained window alone. A `state` group holds its `blocks_per_request` blocks from the request's first scheduled forward until the request finishes, is cancelled or is preempted. A resumed request reserves them again once. Logical request progress and FPM query context remain unchanged: a long-context request still needs timing coverage for that logical context even when its retained cache has stopped growing.
+The native allocator shares one rank-local byte budget across groups and admits their allocations atomically. Full-attention groups retain history; windowed groups retain blocks covering the last `window - 1` processed tokens plus all tokens up to the end of the scheduled forward. The processed tokens are the computed tokens less the tokens of the request's forward in flight. They equal the computed tokens with `async_scheduling: false`. With async scheduling a prefill or decode worker uses the processed tokens in every layout. An aggregated worker uses them too, except, with prefix caching on, in the layouts that the known differences of [Replay KV cache](../../replay/engine/kv-cache.md#other-cache-modes) name: there it uses the computed tokens with async scheduling. Expired completed pages are evicted before subsequent forwards. Temporary prefill pages remain charged through completion, so a long prefill chunk can need more memory than the retained window alone. A `state` group holds its `blocks_per_request` blocks from the request's first scheduled forward until the request finishes, is cancelled or is preempted. A resumed request reserves them again once. A cold P/D decode worker reserves transferred state before its first forward and holds it while the transfer is in flight. Logical request progress and FPM query context remain unchanged: a long-context request still needs timing coverage for that logical context even when its retained cache has stopped growing.
 
 ### Preview and choose parallelism
 
@@ -1074,7 +1074,7 @@ The report includes hardware/config provenance, exact `cli_flags`, required GPUs
 
 Dense decoders consider TP; MoE decoders consider pure TP, DEP and TEP. The shortlist contains at most two choices per family and six distinct tuples overall, preferring the smallest estimated fit and the next one. Widths are powers of two within the packaged node domain. A declared NVLink/NVSwitch fabric can use a packaged fast rack domain when its inter-node bandwidth matches or exceeds its intra-node bandwidth; a declared `none` interconnect permits only one GPU automatically. This is hardware architecture, not an available GPU allocation. Explicit topology choices may exceed the shortlist.
 
-The memory precheck compares complete per-rank resource estimates against the selected `--gpu-memory-utilization` fraction of packaged GPU memory, initially 90%. Linear cache reserves one full runtime context plus one cached token per rank for planner headroom. Grouped cache uses the native conservative per-request peak at the selected context and scheduled-token bound, including block alignment and transient prefill pages. Grouped planning requires this checkout's compiled AISim extension. Neither path multiplies context by the maximum scheduler sequence count or assumes balanced attention-DP routing. Concurrent requests share the cache capacity left after non-cache resources. Missing precision, weights, cache, activations or reservations prevent a default; a known lower bound can reject an oversized candidate but cannot prove fit. Planning estimates for DEP/TEP communication storage, many quantized or custom decoder layouts, and large TP activation envelopes remain unresolved unless supplied. These optional byte estimates are not required to collect observed runtime memory. CUDA graph reservations and non-text components remain outside these estimates. Only known geometry constraints are checked; generated-plan admission and actual serving-runtime checks remain authoritative. The shortlist does not establish timing coverage, optimal performance or measured accuracy.
+The memory precheck compares complete per-rank resource estimates against the selected `--gpu-memory-utilization` fraction of packaged GPU memory, initially 90%. Linear cache reserves one full runtime context plus one cached token per rank for planner headroom. Grouped cache uses the native per-request peak bound of the [cache budget](../memory.md#fpm-profile-cache-groups-and-byte-budgets) (`request_peak_cache_bytes`) at the selected context and scheduled-token bound. Grouped planning requires this checkout's compiled AISim extension. Neither path multiplies context by the maximum scheduler sequence count or assumes balanced attention-DP routing. Concurrent requests share the cache capacity left after non-cache resources. Missing precision, weights, cache, activations or reservations prevent a default; a known lower bound can reject an oversized candidate but cannot prove fit. Planning estimates for DEP/TEP communication storage, many quantized or custom decoder layouts, and large TP activation envelopes remain unresolved unless supplied. These optional byte estimates are not required to collect observed runtime memory. CUDA graph reservations and non-text components remain outside these estimates. Only known geometry constraints are checked; generated-plan admission and actual serving-runtime checks remain authoritative. The shortlist does not establish timing coverage, optimal performance or measured accuracy.
 
 ### Onboard multiple parallel configurations
 
@@ -1145,7 +1145,7 @@ For a model without an analytical class, create a JSON or YAML FPM profile and p
 | Profile fields | Required meaning |
 | --- | --- |
 | `schema_version` | Integer `1`. |
-| `model`, `model_revision`, `architecture` | Exact timing model identity, pinned checkpoint revision, and architecture identifier matching the checkpoint configuration. An analytical model class is optional for direct interpolation. |
+| `model`, `model_revision`, `architecture` | Exact timing model identity, pinned checkpoint revision used for both validation and analytical graph metadata, and architecture identifier matching the checkpoint configuration. An analytical model class is optional for direct interpolation. |
 | `context_length`, `num_experts`, `provenance` | Declared context limit, routed expert count (`0` for dense), and how the metadata was obtained. |
 | `deployments` | One or more exact deployment records, with one precision/resource identity per hardware/runtime/full parallel tuple. |
 | Deployment `system`, `backend`, `backend_version` | GPU system, `vllm`, and the exact backend identity label selected by onboarding. Custom strings are allowed; this label is distinct from the observed runtime package version. `backend_version: null` is allowed while collection identity awaits the target-image probe; publication and simulation require the resolved label. |
@@ -1162,13 +1162,17 @@ for standalone FPM timing queries; cache sizing and replay reject it.
 Onboarding neither infers nor plans with either layout. See
 [memory accounting](../memory.md#observed-mamba-align-pools).
 
-All resource bytes are **per rank**, and must bound every rank. Scheduler envelope limits are also per attention-DP rank; they are not the summed batch and token totals used by the worker's FPM timing query. Do not copy TP resource values into DEP/TEP merely because GPU counts match. Include all non-KV storage, including quantization overheads. Overhead fields exclude the separate `kv_cache.capacity.cuda_graph_reserved_bytes` reservation. Profiles carry explicit quantization identity; `text_only` and `unrecorded_quant_modes` overrides are rejected on this route. Requests above the declared scheduler envelope fail explicitly. Collection validates both prefill and explicit decode batch limits against that envelope before launching workers.
+All resource bytes are **per rank**, and must bound every rank. Scheduler envelope limits are also per attention-DP rank; they are not the summed batch and token totals used by the worker's FPM timing query. Do not copy TP resource values into DEP/TEP merely because GPU counts match. Include all non-KV storage, including quantization overheads. Overhead fields exclude the separate `kv_cache.capacity.cuda_graph_reserved_bytes` reservation. Profiles carry explicit quantization identity; `unrecorded_quant_modes` overrides are rejected on the `fpm_profile` route. `text_only` is accepted to permit language timing for a multimodal architecture, while retaining encoder weights; it supplies no vision execution timing. Requests above the declared scheduler envelope fail explicitly. Collection validates both prefill and explicit decode batch limits against that envelope before launching workers.
 
 For complete legacy declarations, automatic KV admission subtracts these non-KV bounds and CUDA graph reservation from the configured fraction of GPU memory. Linear cache divides the remainder by its declared bytes per token; grouped cache passes the shared byte budget and group pages to the native allocator. `context_length: max` uses the profile limit. Keep `bytes_per_token: auto` for profile resources; grouped profiles reject explicit scalar rates and block-count capacities. These operations need a hardware specification and profile, but no FPM timing files or model graph. The [canonical cache-budget API](../memory.md#fpm-profile-cache-groups-and-byte-budgets) returns grouped `total_kv_size_bytes` and `request_peak_cache_bytes`; scalar `total_kv_size_tokens` and `kv_size_per_token_bytes` are null. `estimate_num_gpu_blocks` rejects grouped profiles.
 
 The declared checkpoint revision is preserved for review and replay. Existing FPM tables may not pin a checkpoint revision; supplying one in a profile does not prove that the historical measurements came from that exact revision. Record that limitation in `provenance` when validating existing data.
 
 Ordinary FPM model construction reads `config.json` from the local checkpoint or the declared remote `model_revision` and verifies the profile's architecture against the checkpoint's text-model architecture before selecting interpolation. Missing or malformed architecture metadata and mismatched names fail explicitly. This verification loads no weights and constructs no analytical model graph. A verified architecture without a registered analytical class remains valid for direct interpolation. Schema-only parsing and onboarding request creation do not require this runtime metadata check.
+
+When analytical compilation is selected, remote model configuration, optional
+quantization sidecars and processor metadata use that same `model_revision`.
+Bundled or default-ref metadata cannot override the pinned graph configuration.
 
 ## Plan, preview, and explicitly execute
 
@@ -1407,6 +1411,16 @@ The source references below describe Dynamo at
 Use the implementation and defaults in the pinned collection image when
 reproducing a campaign; benchmark adapters and sampling policies can change.
 
+The rest of this section describes the vLLM self-benchmark. An SGLang
+self-benchmark has no Dynamo worker: the collector stages its own launcher
+into a stock SGLang image, and the launcher builds SGLang's engine, plans the
+points from the limits and CUDA graph sizes that engine reports, and writes
+rank results of the same schema. Planning, staging, the in-pod gate,
+validation and publication are shared with vLLM. The guided `onboard`
+commands do not accept SGLang; see
+[SGLang cells](../../../python/aisim/collector/README.md#sglang-cells) and
+[Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector).
+
 #### Scheduler and request construction
 
 With benchmark mode enabled, vLLM's
@@ -1564,6 +1578,58 @@ Both probe preview/execution and `onboard import-observations` automatically upd
 
 An onboarding agent should investigate and author a campaign-local adapter when no compatible bundled adapter exists. Inspect the exact pinned source and relevant vendor patches, document the field mappings, and test them through the runtime's extension classes. Use the existing authorized campaign scope to preview and execute; ask only for missing access, unresolved user choices, or a resource/runtime constraint requiring a decision. An upstream adapter merge is not required to use a local bundle. The probe does not restrict the vLLM version of a local bundle, but `onboard import-observations` accepts the records of a bundle only when its `runtime.version` is vLLM 0.27.0, 0.28.0, 0.32.0 or 0.33.0, or a final patch release of vLLM 0.32 or 0.33 such as 0.33.1. For a bundle of another version, import reports the configuration as incomplete, and its diagnostic holds `runtime observation import requires audited vLLM; the bundle names vLLM <version>`. `onboard probe-runtime` does not make this check. So a probe of such a version can spend its GPU time, and its records give no profile. Compare the vLLM version of the image with this list before you run the probe with `--execute`. A runtime with unsupported cache semantics still needs an explicit limitation or a separately supported representation.
 
+### Kimi K3.1 first-prefill and decode probes
+
+The source-pinned K3.1 adapter accepts independent `prefill` and `decode`
+configurations. The pinned image lacks the power-window hook. Set
+`collection.measure_power: false` or pass `--no-fpm-measure-power` before
+planning either role, including smoke runs. Both use Mamba cache mode `none`, FP32 recurrent state,
+disabled prefix caching, and no speculation. Each role requires its own
+initialized-rank observations and native measurement evidence. Aggregated
+collection remains unsupported by this adapter.
+
+Import checks native KDA state dtypes against the resolved cache settings:
+`mamba_cache_dtype: auto` follows the model dtype for convolution, and
+`mamba_ssm_cache_dtype: auto` requires FP32 recurrence. Explicit BF16 recurrence
+is accepted only for standalone observations with matching spec and tensor
+evidence. Formal collection and imports bound to a Collector attempt require
+effective FP32 recurrence. CUDA FP8 indexer
+kernel views require the pinned backend's 64-token kernel blocks, including
+when a larger manager block is subdivided.
+
+For prefill, the supported scope is **historical KV = 0**: new requests whose
+entire scheduled prompt is computed in the measured forward pass. At pinned
+[Dynamo `17628144dc33c9d5916b08789f9d317924217dad`](https://github.com/ai-dynamo/dynamo/blob/17628144dc33c9d5916b08789f9d317924217dad/components/src/dynamo/vllm/instrumented_scheduler.py#L3892),
+`_bench_prefill_kv_read_points` returns only `[0]` when prefix caching is
+disabled. `_bench_generate_prefill_grid` retains native new-token and batch
+axes and native feasibility checks. The zero-KV branch of
+[`_bench_step_prefill`](https://github.com/ai-dynamo/dynamo/blob/17628144dc33c9d5916b08789f9d317924217dad/components/src/dynamo/vllm/instrumented_scheduler.py#L5488)
+enqueues ordinary new requests through `_bench_inject_prefill`, without
+prefix staging or synthetic cached blocks. Native timing, warm-up, scheduling
+and point-admission checks are unchanged. The measured token count, batch and
+historical KV must still match the requested coordinate.
+
+Use `worker_type: prefill` in an independent onboarding configuration, or
+`--fpm-worker-type prefill` for formal collection with its accepted runtime
+profile and launch. The renderer supplies `--mamba-cache-mode none`,
+`--mamba-ssm-cache-dtype float32` and `--no-enable-prefix-caching`.
+The ordinary `--fpm-max-prefill-isl` and `--fpm-max-prefill-batch-size`
+controls bound the native token/batch axes. Probe sampling retains the native
+two-endpoint limits; `--prefill-max-kv-read-token-samples=1` is invalid and is
+not how the KV axis is restricted. `DYN_BENCH_PREFILL_REAL_SEED=on` remains
+enabled; the zero-KV path does not enter that branch.
+
+An optional `--fpm-benchmark-points-file` uses the existing explicit-point
+interface, and every prefill entry must have `total_kv_read_tokens: 0`.
+Any nonzero prefill entry is rejected, including one in a file also containing
+decode points. No point is removed or relabeled. Native zero-KV prefill
+evidence is `not_applicable` for seeding and publishes as `n/a`; it does not
+establish cached or continued prefill support. These source conclusions permit
+a bounded probe, not a claim that the selected hardware has passed it.
+The frozen bundle's original notes describe its first decode-only candidate;
+this section records the subsequently audited zero-KV prefill extension without
+changing that bundle's bytes or source identity.
+
 ### Save the launch inputs in the existing checkpoint
 
 `--configuration` selects checkpoint keys; the name never implies topology. The command reads each configuration's `draft_request.identity/search/collection` and fills absent facts from shared or per-configuration `inputs`. Conflicting facts are rejected. An incomplete draft is allowed. For inputs without a profile, supply these fields:
@@ -1576,9 +1642,94 @@ An onboarding agent should investigate and author a campaign-local adapter when 
 | `precision` | `gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `kv_cache_dtype`, and `comm_quant_mode`; optional selected backends and `enable_wideep`/`enable_eplb`. A complete existing profile can supply this exact precision identity. For an `fp8` KV cache, `fmha_quant_mode` is the checkpoint-native mode that the collector resolves, and the probe preview and the import refuse another label. For example, the packaged GLM-5.3-Flash FP8 and NVFP4 configurations resolve to `fp8`, and the NVFP4 configuration with `kv_cache_quant_algo: none` resolves to `bfloat16`. For a `bfloat16` KV cache, `fmha_quant_mode` is `bfloat16`, and the probe preview and the import refuse another label. The import also requires the label to equal the observed model dtype, so it accepts no label for a `bfloat16` KV cache of a float16 model. The probe preview refuses a `bfloat16` KV cache for an unquantized float16 checkpoint, whose `gemm_quant_mode` is `half`, under every `fmha_quant_mode`. Its text is `precision.kvcache_quant_mode='<label>' cannot be imported for an unquantized float16 checkpoint: the observation import accepts no FMHA label for it (a bfloat16 KV cache takes the label bfloat16, and the label must equal the compute dtype half)`. The preview makes this refusal for no other `gemm_quant_mode`. For a `half` KV cache, `fmha_quant_mode` is the compute dtype, `bfloat16` or `half`. The import checks it against the observed model dtype, and the probe preview does not check it. |
 | Collection fields | `max_num_tokens`, `max_batch_size`, `gpu_memory_utilization`, `prefill_cudagraph_policy`, an explicit capture size only with `explicit` policy, and `warmup_iterations`. Missing scheduler/fraction values use the documented 8,192/256/0.90 defaults. A missing `warmup_iterations` keeps the collector default of 5. Fresh inputs use runtime capture policy; saved legacy drafts retain their policy. |
 | `collection_deployment` | Existing executor/image/model-cache/mount/transport options. `container_mount` is a list. Explicit deployment flags override and save the selected configurations' deployment choices. |
+| `collection_deployment.extra_env` | The `--extra-env` option takes a JSON list of uniquely named entries. For credentials use `{name, value_from_env, value_sha256}`, set `value_from_env` to the same name, and supply the original value in the caller’s environment when launching. The digest is the SHA-256 of its exact UTF-8 bytes. Use literal `{name, value}` entries only for non-secret settings. Archives retain references and digests for private inputs. Validated public collection controls can remain literal. Version detection and collection receive the same deployment values. `PYTHONHOME` is rejected to preserve the image’s Python prefix. |
 | `resource_overrides` | Per-configuration metadata assumptions, if required for the model. Cache geometry can remain absent at probe entry. |
 
 Save source research and outstanding questions after each meaningful finding with `onboard checkpoint`, using its current revision. Register the local bundle files and source notes as input artifacts; do not put independent configurations' byte bounds into shared inputs. Probe and import also register their results, but they do not observe or save the agent's investigation automatically.
+
+For an audited runtime assembled from mounted dependencies, `collection_deployment.extra_env`
+accepts unique literal `{name, value}` entries through the existing Generator environment
+interface. These entries remain part of the frozen launch and formal collection settings,
+and apply to package-version detection in the selected Kubernetes container.
+The campaign's `generator-overrides.json` and retained `generator-request.json` store each private entry as
+`{name, value_from_env: name, value_sha256}` rather than retaining its value.
+Replay resolves these references from the caller's environment and rejects missing
+or changed values before launch. Recovery from retained measurements does not resolve
+credentials unless another worker must launch. The public KV warm-up switches and
+the two timeout settings remain literal. `FPM_READINESS_TIMEOUT_SECONDS` defaults
+to 900 seconds and bounds worker rendezvous. Both it and
+`FPM_FINALIZATION_TIMEOUT_SECONDS` accept integer strings from 1 through 3,600
+without leading zeros, signs or whitespace.
+Probe plans, collection launch contexts, observation records/indexes and resource
+provenance also retain references and digests; the public `VLLM_SSM_CONV_STATE_LAYOUT`
+setting must be literal `SD` or `DS` for offline KDA validation; omission retains
+the runtime default `SD`. Reviewing a reference-bound plan does
+not require replay credentials. Historical literal hashes still require the
+original values when they must be reconstructed for verification.
+Plan hashes cover the references and digests; historical literal archives remain
+readable. Generated Pod manifests and startup scripts contain public controls.
+At launch the collector supplies the verified private values to the worker over
+standard input. Probe previews and retained evidence identify private inputs by
+name and digest. Private worker staging holds diagnostics for recovery.
+Private Slurm worker staging requires `AISIMULATE_PRIVATE_DELIVERY_ROOT` to explicitly select
+caller-owned mode-0700 shared storage outside the campaign tree. The caller must
+choose a path readable at the same location on the compute nodes; a campaign's
+parent directory may be local to the submit host, so there is no default. A receipt
+binds abandoned staging to its cell. Resume
+reclaims it only after verified teardown of the owned Slurm steps; failed teardown
+retains the private files for recovery. Retained worker diagnostics and raw config
+dumps redact private environment values before evidence archival.
+All configured entries, including `PYTHONUSERBASE`, `PYTHONPATH`, `PATH` and Hub settings,
+reach version detection and the Collector's startup checks before the engine starts. Record mounted source
+and binary hashes alongside the image identity; environment declarations do not qualify them.
+Kubernetes and Slurm apply the same configured environment to all three steps. `PYTHONHOME` is rejected at
+the deployment and Collector rendering boundaries so benchmark startup cannot
+select an interpreter different from preparation and version detection.
+The GPU-free Kubernetes version probe requires a model-cache PVC already bound
+for the collection workload. It supports `ReadWriteMany` and `ReadWriteOnce`.
+For `ReadWriteOnce`, it lists live claim consumers and constrains the probe to
+their node; unplaced or conflicting consumers are rejected before Pod creation.
+An unused claim retains normal scheduler placement. Other access modes,
+including `ReadWriteOncePod`, are rejected. For a Pending `WaitForFirstConsumer` claim, launch a
+separate cache-initialization Pod or Job before `collect-fpm --execute`: collection
+performs version detection before launching its GPU workload, so it cannot bind
+the claim itself. For example, save this as `cache-init.yaml`, substitute your
+namespace, claim and accepted image, and copy the intended GPU workload's node
+selectors, affinity and tolerations into `spec` before applying it:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fpm-cache-init
+  namespace: YOUR_NAMESPACE
+spec:
+  restartPolicy: Never
+  containers:
+    - name: init
+      image: YOUR_ACCEPTED_IMAGE
+      command: ["sh", "-c", "mkdir -p /models/hf"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+      volumeMounts:
+        - name: model-cache
+          mountPath: /models
+  volumes:
+    - name: model-cache
+      persistentVolumeClaim:
+        claimName: YOUR_MODEL_PVC
+```
+
+```bash
+kubectl apply -f cache-init.yaml
+kubectl -n YOUR_NAMESPACE wait --for=jsonpath='{.status.phase}'=Bound pvc/YOUR_MODEL_PVC --timeout=300s
+kubectl -n YOUR_NAMESPACE wait --for=jsonpath='{.status.phase}'=Succeeded pod/fpm-cache-init --timeout=300s
+kubectl -n YOUR_NAMESPACE delete pod fpm-cache-init
+```
+
+Confirm the claim has a `spec.volumeName`, then run collection. The version probe
+refuses to become the claim's first consumer.
 
 ### Choose or author the instrumentation bundle
 
@@ -1600,7 +1751,7 @@ PY
 
 Run the export with Python from the installed AISim environment. In a source checkout, set `PYTHONPATH=python/aisim` when running it from the repository root. The example contains runnable worker/scheduler adapters, source notes and exact installed-source hashes. Its [source audit](../../../python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-0.28.0.md) identifies the inspected immutable image. Inspect your image's actual source before using it. A mismatch produces unresolved evidence with the observed hashes; investigate the patch and update its mapping/tests before creating a new bundle. Source inspection and CPU fakes establish implementation readiness. Only a successful live probe and independent import establish evidence for your selected campaign.
 
-The bundled vLLM 0.33.0 adapter reads the 0.33.0 allocation model. Each cache tensor lists its `layers` and has a `layer_stride`, and every layer view has the block axis first. Tensors of different groups can share bytes only for the same block ID, because a block ID belongs to one group at a time. The adapter maps `MambaSpec` and `CircularBufferSpec` to `state` groups with `blocks_per_request` from the spec. This is the steady count: the blocks that a running request holds between block boundaries. It is `1 + k` for a `MambaSpec` with `k` speculative blocks in both Mamba cache modes, and 1 for a `CircularBufferSpec`. In align mode, vLLM's startup sizing counts `2 + k + c` blocks per `MambaSpec` group, where `c` is the number of prefill checkpoint blocks. After a request crosses a block boundary in align mode, a `MambaSpec` group also holds the previous state block for one or two steps. The block stays for two steps with async scheduling, which vLLM 0.33.0 turns on by default, and for one step without it. The steady count leaves out the startup count and the previous block. The adapter records `c` and the prefill checkpoint alignment of every `MambaSpec` group, and import keeps them in the profile's [state group fields](../memory.md#fpm-profile-cache-groups-and-byte-budgets). For GLM-5.3-Flash, the default KDA prefill backend setting `auto` selects FlashKDA on CUDA SM 9.x, 10.x or 12.x with a bfloat16 model dtype, a head dimension of 128 and a bounded gate, and the Triton kernel otherwise ([`kda.py:137-160`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/models/glm5next/common/kda.py#L137-L160), [`kda.py:344-351`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/models/glm5next/common/kda.py#L344-L351)). The [state group fields](../memory.md#fpm-profile-cache-groups-and-byte-budgets) give the prefill checkpoint block that each backend gives a KDA state group. No record names the KDA prefill backend; it shows only in that block. In the live GLM-5.3-Flash probe at TP 4 on GB300, each of the 4 KDA groups holds 1 prefill checkpoint block with alignment 16, which only FlashKDA gives. The adapter reports a spec class that no cache kind models, such as `RSWASpec`, and HiSparse placement as unsupported. It records `enable_prefix_caching`, `mamba_cache_mode` and the hash block size per phase. Import stores these values for every phase in the provenance, because a decode phase can turn prefix caching off for its measurement. The runtime memory record holds the values of the first phase that the role collects: prefill for an aggregated or prefill role, decode for a decode role. Import refuses `mamba_cache_mode: all`, which no cache kind models, and the runner rejects a backend policy that passes `--mamba-cache-mode` while it observes memory. A probe of a `Glm5NextForConditionalGeneration` model adds `--language-model-only`, so it measures the cache capacity of the text decoder that collection loads.
+The bundled vLLM 0.33.0 adapter reads the 0.33.0 allocation model. Each cache tensor lists its `layers` and has a `layer_stride`, and every layer view has the block axis first. Tensors of different groups can share bytes only for the same block ID, because a block ID belongs to one group at a time. The adapter maps `MambaSpec` and `CircularBufferSpec` to `state` groups with `blocks_per_request` from the spec. This is the steady count: the blocks that a running request holds between block boundaries. It is `1 + k` for a `MambaSpec` with `k` speculative blocks in both Mamba cache modes, and 1 for a `CircularBufferSpec`. In align mode, vLLM's startup sizing counts `2 + k + c` blocks per `MambaSpec` group, where `c` is the number of prefill checkpoint blocks. After a request crosses a block boundary in align mode, a `MambaSpec` group also holds the previous state block for one or two steps. The block stays for two steps with async scheduling, which vLLM 0.33.0 turns on when the option is unset and the configuration allows it (see [vLLM async scheduling](../../replay/engine/workers.md#vllm-async-scheduling)), and for one step without it. The steady count leaves out the startup count and the previous block. The peak bound of the cache budget (`request_peak_cache_bytes`) uses the startup count for a prefix-cacheable `MambaSpec` group of a profile that records align mode; see [memory accounting](../memory.md#fpm-profile-cache-groups-and-byte-budgets). The adapter records `c` and the prefill checkpoint alignment of every `MambaSpec` group, and import keeps them in the profile's [state group fields](../memory.md#fpm-profile-cache-groups-and-byte-budgets). For GLM-5.3-Flash, the default KDA prefill backend setting `auto` selects FlashKDA on CUDA SM 9.x, 10.x or 12.x with a bfloat16 model dtype, a head dimension of 128 and a bounded gate, and the Triton kernel otherwise ([`kda.py:137-160`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/models/glm5next/common/kda.py#L137-L160), [`kda.py:344-351`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/models/glm5next/common/kda.py#L344-L351)). The [state group fields](../memory.md#fpm-profile-cache-groups-and-byte-budgets) give the prefill checkpoint block that each backend gives a KDA state group. No record names the KDA prefill backend; it shows only in that block. In the live GLM-5.3-Flash probe at TP 4 on GB300, each of the 4 KDA groups holds 1 prefill checkpoint block with alignment 16, which only FlashKDA gives. The adapter reports a spec class that no cache kind models, such as `RSWASpec`, and HiSparse placement as unsupported. It records `enable_prefix_caching`, `mamba_cache_mode` and the hash block size per phase. Import stores these values for every phase in the provenance, because a decode phase can turn prefix caching off for its measurement. The runtime memory record holds the values of the first phase that the role collects: prefill for an aggregated or prefill role, decode for a decode role. Import refuses `mamba_cache_mode: all`, which no cache kind models, and the runner rejects a backend policy that passes `--mamba-cache-mode` while it observes memory. A probe of a `Glm5NextForConditionalGeneration` model adds `--language-model-only`, so it measures the cache capacity of the text decoder that collection loads.
 
 The observer also records `state.startup_blocks_per_request` for every Mamba group by calling the loaded spec's `max_memory_usage_bytes` with the actual runtime configuration and rounding up in units of its page size. This is separate from the steady `blocks_per_request` used by the profile: an align-mode KDA group with one checkpoint block records startup count 3 and steady count 1. Import checks the observed startup count against the spec and mode of each phase, including layouts with sliding-window groups; prefill and decode may have different counts. Older frozen bundles without this additive field retain the existing spec-derived startup check. A malformed or contradictory count is refused, and the startup field does not change the profile's steady block charge.
 
@@ -1666,11 +1817,15 @@ A worker's physical view has this shape (illustrative values, not model geometry
 }
 ```
 
-Retain real shapes and byte strides, including KV-plane-first layouts. On vLLM 0.27.0 and 0.28.0, obtain the block axis from the initialized backend. On vLLM 0.33.0 every view has the block axis first and records its `kernel_block_stride`. A view with stride 0 is the manager view, and its block axis must hold `num_blocks * (block_size // kernel_block)` kernel blocks. A view with a positive stride is in kernel blocks of an attention group, and its block axis must hold `(num_blocks - 1) * kernel_block_stride + block_size // kernel_block` kernel blocks. Do not guess an axis because its length happens to equal the pool block count. Take the kernel block size from the initialized model runner. On vLLM 0.33.0, a Mamba view takes the group block size instead, and another view takes the `kernel_block_size` of its attention group when that group sets one. Each `attention_groups` entry records the `kernel_block_size` and `kernel_block_stride` of its attention group. Record backing storages once. Record every allocation's full storage size, declared `shared_by` (0.27.0 and 0.28.0) or `layers` and `layer_stride` (0.33.0), byte offset and packed block stride. Read the runtime spec's padded page size rather than reconstructing an older formula. Keep full/sliding/convolution retention distinct, keep state groups distinct, report unknown specs, and require vLLM 0.28's `extra_retained_tokens` to be explicitly zero for this representation. Hash the actual loaded config file, not the host-side planning copy; config identity does not attest checkpoint weight contents.
+Retain real shapes and byte strides, including KV-plane-first layouts. Record each typed view’s `storage_offset_bytes` as its `storage_offset()` in elements multiplied by `element_size_bytes`. On vLLM 0.27.0 and 0.28.0, obtain the block axis from the initialized backend. On vLLM 0.33.0 every view has the block axis first and records its `kernel_block_stride`. A view with stride 0 is the manager view, and its block axis must hold `num_blocks * (block_size // kernel_block)` kernel blocks. A view with a positive stride is in kernel blocks of an attention group, and its block axis must hold `(num_blocks - 1) * kernel_block_stride + block_size // kernel_block` kernel blocks. Do not guess an axis because its length happens to equal the pool block count. Take the kernel block size from the initialized model runner. On vLLM 0.33.0, a Mamba view takes the group block size instead, and another view takes the `kernel_block_size` of its attention group when that group sets one. Each `attention_groups` entry records the `kernel_block_size` and `kernel_block_stride` of its attention group. Record backing storages once. Record every allocation's full storage size, declared `shared_by` (0.27.0 and 0.28.0) or `layers` and `layer_stride` (0.33.0), byte offset and packed block stride. Read the runtime spec's padded page size rather than reconstructing an older formula. Keep full/sliding/convolution retention distinct, keep state groups distinct, report unknown specs, and require vLLM 0.28's `extra_retained_tokens` to be explicitly zero for this representation. Hash the actual loaded config file, not the host-side planning copy; config identity does not attest checkpoint weight contents.
+
+On vLLM 0.33.0, indexed import requires the Mamba state views to be consecutive in cache-spec order. A four-byte gap between disjoint states fails indexed import and onboarding finalization. Detached replay and compaction check the same offsets for the stock recorder and memory observer. A custom recorder can describe its own disjoint, in-bounds state views in a detached observation. See [KV transfer](../../replay/engine/kv-transfer.md).
 
 For vLLM 0.27.0 and 0.28.0, the runtime-probe importer accepts `shared_by` allocations with an explicit nonzero `block_stride`, including projected layer-outer layouts whose stride differs from `storage_size_bytes // num_blocks`. Each backing storage's `size_bytes` must be divisible by `num_blocks`, for both zero and nonzero strides. Each allocation's page width is the largest declared spec page size among its `shared_by` layers, including padding. It must fit the stride, and `offset + (num_blocks - 1) * block_stride + page_width` must fit the backing storage. All allocations on that storage must use the same stride, and their repeating page intervals must be disjoint, including across different pool blocks. Aliases are allowed only within one allocation's `shared_by`, with matching byte-to-pool-block ownership. A zero stride retains the unpacked rules: zero offset, one allocation per storage and page width at most `storage_size_bytes // num_blocks`. Shared backing storage is counted once, retaining its padding cost.
 
-vLLM 0.32.0 changes this allocation plan. One backing buffer holds every layer: each `KVCacheTensor` lists one group's `layers` with a `layer_stride`, `block_stride` and `offset`. Layer `l` of block `b` then starts at `offset + l * layer_stride + b * block_stride`. Record these fields as declared, together with `host_resident`, and do not translate them into `shared_by`. Each layer view is the 4D `[B, H, N, C]` tensor from `create_kv_cache_views`, so its block axis is 0. The importer accepts this plan from a bundle whose audited runtime version is 0.32.0; vLLM 0.33.0 uses its separate audited mapping. It proves that pages do not overlap and stay inside the buffer under every `KVCacheLayout`. Groups that alias from the same offset must assign each byte to the same pool block. It rejects host-resident tensors, aliasing within one group and overlapping tensors at different offsets.
+vLLM 0.32.0 changes this allocation plan. One backing buffer holds every layer: each `KVCacheTensor` lists one group's `layers` with a `layer_stride`, `block_stride` and `offset`. Layer `l` of block `b` then starts at `offset + l * layer_stride + b * block_stride`. Record these fields as declared, together with `host_resident`, and do not translate them into `shared_by`. Each layer view is the 4D `[B, H, N, C]` tensor from `create_kv_cache_views`, so its block axis is 0. The importer accepts this plan from an audited vLLM 0.32.0 bundle with supported full or sliding attention. Hybrid cache observations require the audited vLLM 0.33.0 mapping. It proves that pages do not overlap and stay inside the buffer under every `KVCacheLayout`. Groups that alias from the same offset must assign each byte to the same pool block. It rejects host-resident tensors, aliasing within one group and overlapping tensors at different offsets. When raw records retain group placement, each group must be device-resident, enabled for KV transfer, non-draft and in the default role.
+
+For a stock vLLM 0.32.0 GPU runner, include its class, per-group kernel block sizes and the source digests for the selected runner, `vllm/v1/worker/utils.py` and `vllm/v1/kv_cache_interface.py`. Model Runner V2 also uses `vllm/v1/worker/gpu/attn_utils.py`. A null `attention_config.hisparse_config` selects regular GPU allocation. A non-null value selects HiSparse. When its `vllm/v1/hisparse/binding.py` digest matches the release, HiSparse requires a host allocation outside the supported GPU-only plan. If the setting was omitted, the stock binding digest still identifies the shared GPU allocator. The importer checks stock layouts against the runner’s kernel sizes. A smaller kernel block requires a dense, unpadded page. Campaign-specific allocators retain the buffer and page ownership checks. When raw allocation rows are available, their recorded layer names, sizes, offsets and strides must match distinct bound allocations.
 
 ### Preview, execute, import and review
 

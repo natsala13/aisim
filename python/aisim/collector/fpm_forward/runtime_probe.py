@@ -15,8 +15,9 @@ import re
 import shutil
 import uuid
 import zipfile
+from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +25,28 @@ from aisim.fpm_advisory import prefill_graph_advisory
 
 from . import runner
 from .capabilities import bfloat16_kv_cache, checkpoint_fmha_quant_mode, has_checkpoint_fmha
-from .config import FPM_WARMUP_ITERATIONS, FPMCollectionOptions, collection_phases, semantic_generator_overrides
+from .config import (
+    FPM_WARMUP_ITERATIONS,
+    FPMCollectionOptions,
+    archive_generator_overrides,
+    collection_phases,
+    resolve_archived_generator_overrides,
+    semantic_generator_overrides,
+)
 from .entry import _load_generator_overrides
-from .model_capability import ResolvedModelConfig, load_model_config
+from .model_capability import ResolvedModelConfig, load_model_config, validate_kimi_k31_checkpoint_compute
 from .planner import FPMCell, _backend_policies, _canonical_hash
+from .private_inputs import (
+    RECEIPT,
+    private_delivery_path,
+    private_temporary_directory,
+    private_values,
+    reclaim_delivery,
+    redact,
+    redact_diagnostics,
+)
+from .private_inputs import probe_delivery_directory as new_delivery_directory
+from .private_inputs import publish_private_diagnostics as _publish_probe_diagnostics
 from .runtime_instrumentation import contained_file, read_json, validate_sha256
 from .topology import enumerate_fpm_topologies, topology_strategy
 from .types import ParallelTopology
@@ -60,6 +79,7 @@ class RuntimeProbePlan:
     cells: tuple[FPMCell, ...]
     runtime_instrumentation: Any
     sha256: str
+    _environment: list[dict[str, str]] | None = field(default=None, repr=False, compare=False)
 
     @property
     def launch(self) -> dict[str, Any]:
@@ -202,6 +222,16 @@ def normalize_probe_launch(value: dict[str, Any], *, allow_pending_version: bool
             raise ValueError("CPU deployment options require the Slurm executor")
         if type(cpus) is not int or cpus < 1 or binding not in {"cores", "none"}:
             raise ValueError("Slurm CPU policy requires positive cpus_per_task and cpu_bind cores or none")
+    if deployment.get("extra_env") is not None:
+        # Keep the public KDA layout input readable by offline validation.
+        original = deployment["extra_env"]
+        archived = archive_generator_overrides({"K8sConfig": {"extra_env": original}})["K8sConfig"]["extra_env"]
+        by_name = {item["name"]: item for item in original}
+        deployment["extra_env"] = [
+            by_name.get(item["name"], item) if item["name"] == "VLLM_SSM_CONV_STATE_LAYOUT" else item
+            for item in archived
+            if item["name"] in by_name
+        ]
     return launch
 
 
@@ -228,14 +258,16 @@ def _model_config_bytes(config: dict[str, Any]) -> dict[str, bytes]:
     return contents
 
 
-def probe_generator_overrides(launch: dict[str, Any]) -> dict[str, Any]:
+def probe_generator_overrides(launch: dict[str, Any], *, resolve_environment: bool = False) -> dict[str, Any]:
     """Translate the existing deployment options through their shared parser."""
 
     deployment = launch["deployment"]
     image = deployment["image"]
     args = argparse.Namespace(
         generator_config=None,
-        generator_set=[f"K8sConfig.k8s_image={json.dumps(image)}"],
+        generator_set=[
+            f"K8sConfig.k8s_image={json.dumps(image)}",
+        ],
         generator_dynamo_version=deployment.get("dynamo_version"),
         generated_config_version=None,
         namespace=deployment.get("namespace"),
@@ -243,7 +275,9 @@ def probe_generator_overrides(launch: dict[str, Any]) -> dict[str, Any]:
         image_pull_secret=deployment.get("image_pull_secret"),
         model_cache=deployment.get("model_cache"),
     )
-    return _load_generator_overrides(args)
+    overrides = _load_generator_overrides(args)
+    overrides.setdefault("K8sConfig", {})["extra_env"] = copy.deepcopy(deployment.get("extra_env") or [])
+    return resolve_archived_generator_overrides(overrides) if resolve_environment else overrides
 
 
 def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: Any) -> RuntimeProbePlan:
@@ -263,19 +297,58 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
     _model_config_bytes(launch["model_config"])
     config = model.effective_payload
     architecture = (config.get("architectures") or [None])[0]
+    if (model.payload.get("architectures") or [])[:1] == ["KimiK31ForConditionalGeneration"]:
+        architecture = "KimiK31ForConditionalGeneration"
+    k31_listed = any(
+        "KimiK31ForConditionalGeneration" in (candidate.get("architectures") or [])
+        for candidate in (model.payload, config)
+    )
+    if k31_listed and any(len(candidate.get("architectures") or []) > 1 for candidate in (model.payload, config)):
+        raise ValueError("Kimi K3.1 runtime probing requires single-entry architecture lists for wrapper and decoder")
+    if k31_listed and (model.payload.get("architectures") or []) != ["KimiK31ForConditionalGeneration"]:
+        raise ValueError("Kimi K3.1 requires the K3.1 top-level architecture identity")
     if not isinstance(architecture, str) or not architecture:
         raise ValueError("runtime probe model config requires an architecture")
     from aisim.sdk.models.helpers import _infer_quant_modes_from_raw_config
     from aisim.sdk.utils import _attach_inferred_quant_fields
 
     inferred = _infer_quant_modes_from_raw_config(_attach_inferred_quant_fields(config), architecture)
+    # K3.1's MXFP4 checkpoint describes expert weights only. The audited
+    # Mxfp4MoEMethod selects activation quantization after loading, so the
+    # source-bound probe may request its precise TRTLLM MXFP8 candidate.
+    # Every initialized layer is independently checked by the observer/importer;
+    # this exception is permission to probe, never evidence of execution.
+    from .runtime_k31 import is_audited_runtime
+
+    k31_native = architecture == "KimiK31ForConditionalGeneration" and is_audited_runtime(bundle.manifest["runtime"])
+    if architecture == "KimiK31ForConditionalGeneration" and not k31_native:
+        raise ValueError("K3.1 runtime probing requires an audited instrumentation bundle")
+    if k31_native:
+        if launch.get("worker_type") not in {"prefill", "decode"}:
+            raise ValueError("K3.1 native state probing requires an independent prefill or decode worker")
+        compute_dtype = {"bfloat16": "bfloat16", "float16": "half", "half": "half"}.get(
+            config.get("dtype") or config.get("torch_dtype")
+        )
+        if compute_dtype is None or precision["fmha_quant_mode"] != compute_dtype:
+            raise ValueError(
+                "K3.1 native probe requires FMHA precision matching the supported checkpoint compute dtype"
+            )
+        if precision["moe_quant_mode"] != "w4a8_mxfp4_mxfp8_trtllm":
+            raise ValueError("K3.1 native probe requires the initialized TRTLLM MXFP4/MXFP8 candidate")
+        if precision["kvcache_quant_mode"] != "fp8" or precision["attention_backend"] not in {
+            "trtllm_mla",
+            "flashmla",
+        }:
+            raise ValueError("K3.1 native probe requires explicit sparse MLA and FP8 cache")
+        validate_kimi_k31_checkpoint_compute(precision["attention_backend"], config)
     for name in ("gemm_quant_mode", "moe_quant_mode"):
         actual = getattr(inferred.get(name), "name", inferred.get(name))
         if actual is None:
             actual = {"bfloat16": "bfloat16", "float16": "half", "half": "half"}.get(
                 config.get("dtype") or config.get("torch_dtype")
             )
-        if actual != precision[name]:
+        native_activation_candidate = k31_native and name == "moe_quant_mode" and actual == "w4a16_mxfp4"
+        if actual != precision[name] and not native_activation_candidate:
             raise ValueError(f"precision.{name}={precision[name]!r} does not match checkpoint-native {actual!r}")
     # Collection labels FMHA with the checkpoint-native mode of an AIC KV-cache mode other than bfloat16, and the import
     # accepts only that label, so another label is refused here, before any GPU work. Collection labels the FMHA of a
@@ -343,7 +416,7 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
     admitted = enumerate_fpm_topologies(backend="vllm", is_moe=is_moe, options=options, allow_pure_tp=True)
     if topology not in admitted:
         raise ValueError(f"collector does not admit exact topology {topology.to_dict()}")
-    policy = _backend_policies(options, {}, backend="vllm")[0]
+    policy = _backend_policies(options, {}, backend="vllm", architecture=architecture)[0]
     sha256 = _canonical_hash({"launch": launch, "bundle_sha256": bundle.sha256})
     cells = tuple(
         FPMCell(
@@ -370,6 +443,7 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
         cells,
         bundle,
         sha256,
+        copy.deepcopy(facts.get("deployment", {}).get("extra_env")),
     )
 
 
@@ -537,23 +611,37 @@ def record_collection_observations(
             raise ValueError("formal collection saved runtime context does not match its attempt")
 
     history = attempt["phase_attempts"].setdefault(cell.workload_kind, [])
+    context = cell_dir / CONTEXT_FILENAME
+    if context.is_file():
+        verify_context(context)
+    elif status in {"passed", "validating"}:
+        raise ValueError("formal collection passed attempt requires its saved runtime context")
+    if status not in {"passed", "validating"}:
+        for previous in history:
+            if previous["collector_attempt_id"] == cell_attempt_id:
+                previous["status"] = status
     for previous in reversed(history):
-        if previous["collector_attempt_id"] != cell_attempt_id or previous["status"] != status or status != "passed":
+        if (
+            previous["collector_attempt_id"] != cell_attempt_id
+            or status not in {"passed", "validating"}
+            or previous["status"] not in {"passed", "validating"}
+            or previous.get("launch_manifest") is None
+        ):
             continue
-        if previous.get("launch_manifest") is not None:
-            verify_context(_verified_artifact(root, previous["launch_manifest"]))
-        elif status == "passed":
-            raise ValueError("formal collection passed attempt requires its saved runtime context")
+        saved_context = _verified_artifact(root, previous["launch_manifest"])
+        verify_context(saved_context)
+        if saved_context.read_bytes() != context.read_bytes():
+            continue
+        saved_artifacts = []
         for artifact in previous["artifacts"]:
-            _verified_artifact(root, artifact)
+            path = _verified_artifact(root, artifact)
+            saved_artifacts.append({**artifact, "path": str(path.relative_to(saved_context.parent))})
+        if saved_artifacts != observation_artifacts(cell_dir, cell_dir):
+            continue
         phase = previous
+        phase["status"] = status
         break
     else:
-        context = cell_dir / CONTEXT_FILENAME
-        if context.is_file():
-            verify_context(context)
-        elif status == "passed":
-            raise ValueError("formal collection passed attempt requires its saved runtime context")
         snapshot = root / "runtime-observations" / parent_attempt_id / cell.workload_kind / cell_attempt_id
         # A host can die after copying files and before committing the index.
         # Preserve that unindexed directory and publish a new complete snapshot.
@@ -675,6 +763,17 @@ export PYTHONPATH="/tmp/fpm-bench/runtime-instrumentation:/tmp/fpm-bench${{PYTHO
     return [archive, context_path, Path(__file__).parent / "runtime" / INSTRUMENTATION_LOADER]
 
 
+def _native_observation(path):
+    if path.suffix == ".json":
+        try:
+            record = json.loads(path.read_text())
+        except (ValueError, UnicodeError):
+            return None
+        if isinstance(record, dict) and record.get("schema_version") == "aisimulate-runtime-observation/v1":
+            return record
+    return None
+
+
 def observation_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any]]:
     artifacts = []
     for directory in (phase_dir, phase_dir / "raw", phase_dir / "logs"):
@@ -682,18 +781,11 @@ def observation_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any]]:
         for path in sorted(paths) if directory.exists() else ():
             if not path.is_file():
                 continue
-            if path.name == CONTEXT_FILENAME and path.parent == phase_dir:
+            if path.name in {CONTEXT_FILENAME, RECEIPT} and path.parent == phase_dir:
                 continue
             if path.is_symlink() or not path.resolve().is_relative_to(root):
                 raise ValueError("runtime artifacts must be regular files within the probe output")
-            kind = "runtime-artifact"
-            if path.suffix == ".json":
-                try:
-                    payload = json.loads(path.read_text())
-                except (ValueError, UnicodeError):
-                    payload = None
-                if isinstance(payload, dict) and payload.get("schema_version") == "aisimulate-runtime-observation/v1":
-                    kind = "observation"
+            kind = "observation" if _native_observation(path) is not None else "runtime-artifact"
             artifacts.append({"path": str(path.relative_to(root)), "kind": kind, **runner._file_metadata(path)})
     return artifacts
 
@@ -716,22 +808,134 @@ def _snapshot_probe_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any
     return artifacts
 
 
-def _recorded_attempt_valid(root: Path, attempt: dict[str, Any], bundle, phases: tuple[str, ...] = PHASES) -> bool:
+class _MismatchedProbeContext(ValueError):
+    """Saved evidence belongs to a different launch or attempt."""
+
+
+def _read_probe_artifact(root, reference):
+    return read_json(
+        contained_file(root, reference["path"]),
+        expected_sha256=validate_sha256(reference.get("sha256"), "saved artifact"),
+    )
+
+
+def _require_observation_owner(record, context):
+    if context is None:
+        raise _MismatchedProbeContext(
+            "saved runtime observation has no launch manifest to verify its original private delivery"
+        )
+    if record.get("schema_version") != "aisimulate-runtime-observation/v1" or any(
+        record.get(key) != context[key] for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
+    ):
+        raise _MismatchedProbeContext(
+            "collected phase requires a verified retained observation from its original private delivery and attempt"
+        )
+
+
+def _verify_recovery_observation_owners(root, phase, phase_dir, source, runtime_dir):
+    """Check available envelopes before teardown, even when rank collection was incomplete."""
+    reference = phase.get("launch_manifest")
+    context = _read_probe_artifact(root, reference) if reference is not None else None
+    for key in ("artifacts", "recovery_artifacts"):
+        for reference in phase.get(key, []):
+            if reference["kind"] == "observation":
+                _require_observation_owner(_read_probe_artifact(root, reference), context)
+
+    # The Slurm runtime mount also contains staged inputs. Check the same
+    # worker-produced files that diagnostic publication would preserve.
+    for directory in (phase_dir, source, runtime_dir):
+        if directory is None:
+            continue
+        patterns = ("**/*.json",) if directory == runtime_dir else ("*.json", "raw/**/*.json", "logs/**/*.json")
+        for pattern in patterns:
+            for path in directory.glob(pattern):
+                if directory == runtime_dir and (directory.parent / path.relative_to(directory)).exists():
+                    continue
+                if path.is_symlink() or not path.resolve().is_relative_to(directory):
+                    raise ValueError("runtime observations must be regular files in their original delivery")
+                if path.is_file() and (record := _native_observation(path)) is not None:
+                    _require_observation_owner(record, context)
+
+
+def _phase_capture_error(root: Path, phase, artifacts, *, expected_context=None) -> str | None:
+    """Return definitive capture errors; I/O, digest and ownership failures must propagate."""
+    from .runtime_observations import expected_ranks, observation_rank
+
+    context = _read_probe_artifact(root, phase["launch_manifest"])
+    if context.get("schema_version") != LAUNCH_SCHEMA or (
+        expected_context is not None and any(context.get(key) != value for key, value in expected_context.items())
+    ):
+        raise _MismatchedProbeContext("saved runtime launch context does not match its enclosing attempt")
+    topology = context["launch"]["topology"]
+    ranks = expected_ranks(topology)
+    if context.get("expected_ranks") != ranks:
+        raise _MismatchedProbeContext("saved runtime rank coverage does not match its launch topology")
+    remaining = {("worker", rank["dp_rank"], rank["tp_rank"], rank["pp_rank"]) for rank in ranks["workers"]}
+    remaining.update(("scheduler", rank["dp_rank"], None, None) for rank in ranks["schedulers"])
+    rejections = []
+    for reference in artifacts:
+        if reference.get("kind") != "observation":
+            continue
+        record = _read_probe_artifact(root, reference)
+        _require_observation_owner(record, context)
+        try:
+            rank = observation_rank(record, topology)
+        except ValueError as error:
+            rejections.append(str(error))
+            continue
+        if record.get("unresolved_fields") != [] or record.get("error"):
+            rejections.append(f"unresolved runtime observation for {rank[0]} rank {rank[1:]}")
+        if rank not in remaining:
+            rejections.append(f"duplicate observed {rank[0]} rank {rank[1:]}")
+        else:
+            remaining.remove(rank)
+    if remaining:
+        rejections.append(
+            "worker/scheduler rank evidence is incomplete in the verified retained observations "
+            f"from the original private delivery; missing {sorted(remaining)}"
+        )
+    return "; ".join(rejections) or None
+
+
+def _recorded_attempt_valid(
+    root: Path, attempt: dict[str, Any], plan, bundle, phases: tuple[str, ...] = PHASES, *, partial: bool = False
+) -> bool:
     from .runtime_instrumentation import load_instrumentation
 
-    if attempt.get("status") != "completed" or attempt.get("bundle", {}).get("sha256") != bundle.sha256:
+    if (not partial and attempt.get("status") != "completed") or attempt.get("bundle", {}).get(
+        "sha256"
+    ) != bundle.sha256:
         return False
-    frozen = load_instrumentation(root / attempt["bundle"]["manifest"])
+    frozen = load_instrumentation(contained_file(root, attempt["bundle"]["manifest"]))
     if frozen.sha256 != bundle.sha256 or set(attempt.get("phases", {})) != set(phases):
         raise ValueError("saved probe attempt does not match its frozen instrumentation")
-    for phase in attempt["phases"].values():
-        for artifact in [phase["launch_manifest"], *phase["artifacts"]]:
-            path = root / artifact["path"]
-            if (
-                not path.resolve().is_relative_to(root)
-                or hashlib.sha256(path.read_bytes()).hexdigest() != artifact["sha256"]
-            ):
-                raise ValueError(f"saved probe artifact changed: {artifact['path']}")
+    rejected = []
+    for name, phase in attempt["phases"].items():
+        if phase.get("status") != "completed":
+            return False
+        for artifact in phase["artifacts"]:
+            _verified_artifact(root, artifact)
+        issue = _phase_capture_error(
+            root,
+            phase,
+            phase["artifacts"],
+            expected_context={
+                "attempt_id": attempt["attempt_id"],
+                "phase": name,
+                "configuration": plan.configuration,
+                "launch": plan.launch,
+                "bundle_sha256": bundle.sha256,
+            },
+        )
+        if issue:
+            rejected.append((phase, issue))
+    if rejected:
+        # A historical completed index may have accepted an incomplete cohort.
+        # Retain its original references and mark only proven capture failures.
+        for phase, message in rejected:
+            phase.update(status="failed", observation_error=message)
+        attempt["status"] = "failed"
+        return False
     return True
 
 
@@ -814,9 +1018,10 @@ def _resource_manifest_reference(root: Path, plan, cell, directory: Path) -> dic
     }
 
 
-def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None:
+def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, persist=None) -> bool:
     """Verify saved launch ownership before any recovery command is allowed."""
 
+    from .private_inputs import sanitize_recovered_diagnostics
     from .runtime_instrumentation import load_instrumentation
 
     attempt_id = attempt["attempt_id"]
@@ -830,36 +1035,138 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None
     if bundle.sha256 != attempt["bundle"]["sha256"]:
         raise ValueError("saved runtime instrumentation SHA-256 mismatch")
     previous_plan = build_runtime_probe_plan(plan.configuration, plan.launch, bundle)
+
+    phases = attempt.get("phases", {})
+    if not set(phases) <= set(previous_plan.options.workload_kinds):
+        raise ValueError("saved runtime probe contains a phase outside its launch")
     verified = []
     for cell in previous_plan.cells:
-        phase = attempt.get("phases", {}).get(cell.workload_kind, {})
-        if phase.get("status") not in {"running", "interrupted", "cleanup_failed"}:
+        phase = phases.get(cell.workload_kind)
+        if phase is None:
             continue
-        reference = phase.get("launch_manifest")
-        if reference is None:
-            raise ValueError("interrupted runtime probe has no saved launch manifest")
-        context_path = _verified_artifact(root, reference)
+        pending = phase.get("status") in {"running", "interrupted", "cleanup_failed", "publication_pending"}
         phase_dir = directory / cell.workload_kind
-        if context_path != phase_dir / CONTEXT_FILENAME:
-            raise ValueError("saved runtime launch path does not belong to this attempt/phase")
-        saved = read_json(context_path)
-        expected = launch_context(
-            previous_plan, cell, configuration=plan.configuration, attempt_id=attempt_id, saved_context=saved
-        )
-        if saved != expected:
-            raise ValueError("saved runtime launch context does not match its attempt identity")
+        reference = phase.get("launch_manifest")
+        if reference is not None:
+            context_path = contained_file(root, reference["path"])
+            if context_path != phase_dir / CONTEXT_FILENAME:
+                raise ValueError("saved runtime launch path does not belong to this attempt/phase")
+            saved = _read_probe_artifact(root, reference)
+            expected = launch_context(
+                previous_plan, cell, configuration=plan.configuration, attempt_id=attempt_id, saved_context=saved
+            )
+            if saved != expected:
+                raise ValueError("saved runtime launch context does not match its attempt identity")
+        elif phase.get("status") != "failed":
+            # Rendering can fail before a worker has a launch context.
+            raise ValueError("saved runtime probe phase has no launch manifest")
+        delivery = private_delivery_path(phase_dir)
+        source = delivery / "diagnostics" if delivery is not None else None
+        runtime_dir = delivery / "slurm-runtime" if delivery is not None and plan.options.executor == "slurm" else None
+        _verify_recovery_observation_owners(root, phase, phase_dir, source, runtime_dir)
+        if not pending:
+            continue
         resource_reference = phase.get("resource_manifest")
         if not isinstance(resource_reference, dict):
             raise ValueError("interrupted runtime probe has no saved resource manifest")
         manifest = _verified_artifact(root, resource_reference)
         if resource_reference != _resource_manifest_reference(root, previous_plan, cell, phase_dir):
             raise ValueError("saved runtime resource manifest identity mismatch")
-        verified.append((cell, phase, phase_dir, manifest))
-    for cell, phase, phase_dir, manifest in verified:
-        resource = runner._cell_runner(previous_plan, cell, manifest, phase_dir)
-        runner._salvage_artifacts(resource, cell.cell_id)
-        resource.cleanup()
-        phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+        # Reclamation can be interrupted after removing the directory but
+        # before deleting its receipt. Do not recreate that private delivery.
+        rejected = phase.get("observation_error")
+        if rejected and not _phase_capture_error(root, phase, phase["artifacts"]):
+            raise ValueError("saved runtime observation rejection does not match its retained evidence")
+        if delivery is not None and not delivery.exists():
+            if phase.get("collection_succeeded") and not rejected:
+                # The public directory could be a partial copy. It cannot
+                # authorize replacement without a receipt for the rejected snapshot.
+                incomplete = _phase_capture_error(root, phase, observation_artifacts(root, phase_dir))
+                if incomplete:
+                    raise ValueError(incomplete)
+            delivery = runtime_dir = None
+        verified.append((cell, phase, manifest, delivery, runtime_dir))
+
+    if not verified:
+        return False
+
+    recovered_publication = False
+    with private_temporary_directory(root, prefix="aisimulate-probe-recovery-") as temporary:
+        resources = []
+        # A later phase can expose foreign observations only during salvage.
+        # Retrieve and verify each pending phase before publishing or releasing any of them.
+        for cell, phase, manifest, delivery, runtime_dir in verified:
+            resource = runner._cell_runner(previous_plan, cell, manifest, manifest.parent)
+            resource.output_dir = (
+                delivery / "diagnostics" if delivery is not None else Path(temporary) / cell.workload_kind
+            )
+            resource.output_dir.mkdir(parents=True, exist_ok=True)
+            resource._private_values = ()
+            if runtime_dir is not None:
+                resource.runtime_dir = runtime_dir
+            if not (
+                delivery is not None and plan.options.executor == "kubernetes" and phase.get("collection_succeeded")
+            ):
+                runner._salvage_artifacts(resource, cell.cell_id)
+            resources.append((cell, phase, resource, runtime_dir))
+        for _cell, phase, resource, runtime_dir in resources:
+            _verify_recovery_observation_owners(root, phase, resource.cell_dir, resource.output_dir, runtime_dir)
+
+        for cell, phase, resource, runtime_dir in resources:
+            phase_dir = resource.cell_dir
+            rejected = phase.get("observation_error")
+
+            def publish():
+                _publish_probe_diagnostics(
+                    resource.output_dir,
+                    phase_dir,
+                    lambda snapshot: sanitize_recovered_diagnostics(
+                        snapshot,
+                        probe_generator_overrides(plan.launch),
+                        cell=cell,
+                        phase_dir=phase_dir,
+                        environment={
+                            item["name"]: item["value"] for item in plan._environment or [] if "value" in item
+                        },
+                    ),
+                    campaign_root=root,
+                    runtime_dir=runtime_dir,
+                )
+
+            try:
+                if plan.options.executor == "kubernetes":
+                    # Once the pod is gone this is the only copy. Publish the
+                    # sanitized bytes before teardown, even on repeated resume.
+                    publish()
+                resource.cleanup()
+            finally:
+                if plan.options.executor == "slurm":
+                    publish()
+            phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+            completed = phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True
+            if completed and not rejected:
+                phase["artifacts"] = phase["recovery_artifacts"]
+                rejected = _phase_capture_error(root, phase, phase["artifacts"])
+                if rejected:
+                    phase["observation_error"] = rejected
+                    if persist is not None:
+                        persist()
+            reclaim_delivery(phase_dir)
+            if completed:
+                phase.pop("diagnostic_error", None)
+                phase.pop("capture_error", None)
+                if phase.get("observation_error"):
+                    phase["status"] = attempt["status"] = "failed"
+                else:
+                    phase["status"] = "completed"
+                    recovered_publication = True
+    if (
+        recovered_publication
+        and set(phases) == set(previous_plan.options.workload_kinds)
+        and all(phase.get("status") == "completed" for phase in phases.values())
+    ):
+        attempt["status"] = "completed"
+    return recovered_publication
 
 
 @contextmanager
@@ -882,7 +1189,10 @@ def probe_runtime(
     output_dir: str | Path,
     execute: bool = False,
     resume: bool = False,
+    private_environment: dict[str, Any] | None = None,
+    previous_reports: dict[str, str] | None = None,
     detected_versions: dict[str, str] | None = None,
+    before_worker_launch: Callable[[str, dict[str, Any]], str] | None = None,
 ) -> dict[str, Any]:
     """Preview or capture all selected exact tuples; preserve every attempt."""
 
@@ -938,8 +1248,15 @@ def probe_runtime(
             )
     bundle = load_instrumentation(instrumentation) if isinstance(instrumentation, (str, Path)) else instrumentation
     root = Path(output_dir).expanduser().resolve()
-    if root.exists() and any(root.iterdir()) and not (root / "probe-plan.json").exists():
-        raise ValueError("runtime probe output must be fresh or contain this probe's saved plan")
+    if root.exists() and not (root / "probe-plan.json").exists():
+        for path in root.iterdir():
+            if (
+                not re.fullmatch(r"onboarding-probe-[0-9a-f]{32}\.json", path.name)
+                or path.is_symlink()
+                or not path.is_file()
+                or (previous_reports or {}).get(str(path)) != hashlib.sha256(path.read_bytes()).hexdigest()
+            ):
+                raise ValueError("runtime probe output must be fresh or contain this probe's saved plan")
     root.mkdir(parents=True, exist_ok=True)
     results: dict[str, Any] = {}
     with _probe_lock(root), runner._sigterm_as_interrupt():
@@ -963,7 +1280,10 @@ def probe_runtime(
                     facts["deployment"] = resolve_probe_cpu_policy(
                         configuration, facts["deployment"], root, resume=resume
                     )
-                plan = build_runtime_probe_plan(configuration, facts, bundle)
+                delivery_facts = copy.deepcopy(facts)
+                if private_environment is not None and private_environment.get(configuration) is not None:
+                    delivery_facts["deployment"]["extra_env"] = private_environment[configuration]
+                plan = build_runtime_probe_plan(configuration, delivery_facts, bundle)
                 detected = (detected_versions or {}).get(configuration)
                 if detected is not None and bundle.manifest["runtime"]["version"] != detected:
                     # The command of each launch compares the installed vLLM
@@ -1011,9 +1331,21 @@ def probe_runtime(
                 result["diagnostics"].append(advisory)
             entry = index["configurations"].setdefault(configuration, {"launch": plan.launch, "attempts": []})
             previous = entry["attempts"][-1] if entry["attempts"] else None
+            continue_attempt = False
             if execute and resume and previous is not None:
+                ids = [item.get("attempt_id") if isinstance(item, dict) else None for item in entry["attempts"]]
+                active = entry.get("active_attempt_id")
+                if (
+                    not all(isinstance(item, str) and item for item in ids)
+                    or active not in ids
+                    or len(ids) != len(set(ids))
+                ):
+                    result["status"] = "failed"
+                    result["diagnostics"].append("saved runtime probe requires a unique active attempt identity")
+                    continue
+                previous = entry["attempts"][ids.index(active)]
                 try:
-                    if _recorded_attempt_valid(root, previous, bundle, plan.options.workload_kinds):
+                    if _recorded_attempt_valid(root, previous, plan, bundle, plan.options.workload_kinds):
                         result.update(
                             status="completed",
                             resumed=True,
@@ -1021,6 +1353,10 @@ def probe_runtime(
                             phases=copy.deepcopy(previous["phases"]),
                         )
                         continue
+                except _MismatchedProbeContext as error:
+                    result["status"] = "failed"
+                    result["diagnostics"].append(str(error))
+                    continue
                 except (OSError, TypeError, KeyError, ValueError) as error:
                     result["diagnostics"].append(f"previous attempt cannot be reused: {error}")
             if execute and plan.options.executor == "slurm" and plan.options.slurm_cpus_per_task is None:
@@ -1032,35 +1368,100 @@ def probe_runtime(
                 continue
             if execute and resume and previous is not None:
                 try:
-                    _cleanup_previous_attempt(root, plan, previous)
+                    recovered_publication = _cleanup_previous_attempt(
+                        root, plan, previous, persist=lambda: runner._atomic_json(index_path, index)
+                    )
+                    runner._atomic_json(index_path, index)
+                    if recovered_publication and _recorded_attempt_valid(
+                        root, previous, plan, bundle, plan.options.workload_kinds
+                    ):
+                        result.update(
+                            status="completed",
+                            resumed=True,
+                            attempt_id=previous["attempt_id"],
+                            phases=copy.deepcopy(previous["phases"]),
+                        )
+                        continue
+                    # A host can stop after one collected phase, before the next
+                    # worker is launched. Verify that phase and finish the same attempt.
+                    phases = previous.get("phases", {})
+                    continue_attempt = (
+                        bool(phases)
+                        and previous.get("status") != "completed"
+                        and set(phases) <= set(plan.options.workload_kinds)
+                        and all(
+                            p.get("status") == "completed" and p.get("collection_succeeded") for p in phases.values()
+                        )
+                        and _recorded_attempt_valid(root, previous, plan, bundle, tuple(phases), partial=True)
+                    )
+                    if previous.get("status") == "failed":
+                        runner._atomic_json(index_path, index)
+                    if continue_attempt and set(phases) == set(plan.options.workload_kinds):
+                        previous.update(status="completed", completed_at=runner._utc_now())
+                        runner._atomic_json(index_path, index)
+                        result.update(
+                            status="completed",
+                            resumed=True,
+                            attempt_id=previous["attempt_id"],
+                            phases=copy.deepcopy(phases),
+                        )
+                        continue
                 except Exception as error:
                     result["status"] = "failed"
                     result["diagnostics"].append(f"previous attempt cleanup failed: {error}")
                     continue
-            attempt_id = uuid.uuid4().hex
+            if execute and before_worker_launch is not None:
+                try:
+                    detected = before_worker_launch(configuration, plan.launch)
+                    if detected != bundle.manifest["runtime"]["version"]:
+                        raise ValueError("detected runtime differs from the frozen probe instrumentation")
+                except (ValueError, OSError) as error:
+                    result["status"] = "failed"
+                    result["diagnostics"].append(str(error))
+                    continue
+            attempt_id = previous["attempt_id"] if continue_attempt else uuid.uuid4().hex
             attempt_dir = root / ("attempts" if execute else "previews") / slug / attempt_id
-            attempt_dir.mkdir(parents=True)
-            frozen = freeze_instrumentation(bundle, attempt_dir / "instrumentation")
-            attempt = {
-                "attempt_id": attempt_id,
-                "status": "running",
-                "started_at": runner._utc_now(),
-                "bundle": {"manifest": str(frozen.manifest_path.relative_to(root)), "sha256": frozen.sha256},
-                "phases": {},
-            }
-            if execute:
-                entry["attempts"].append(attempt)
-                entry["active_attempt_id"] = attempt_id
-                runner._atomic_json(index_path, index)
+            if continue_attempt:
+                attempt = previous
+                frozen = load_instrumentation(attempt_dir / "instrumentation" / "manifest.json")
+                result.update(resumed=True, phases=copy.deepcopy(attempt["phases"]))
+            else:
+                attempt_dir.mkdir(parents=True)
+                frozen = freeze_instrumentation(bundle, attempt_dir / "instrumentation")
+                attempt = {
+                    "attempt_id": attempt_id,
+                    "status": "running",
+                    "started_at": runner._utc_now(),
+                    "bundle": {"manifest": str(frozen.manifest_path.relative_to(root)), "sha256": frozen.sha256},
+                    "phases": {},
+                }
+                if execute:
+                    entry["attempts"].append(attempt)
+                    entry["active_attempt_id"] = attempt_id
+                    runner._atomic_json(index_path, index)
             for cell in plan.cells:
+                if cell.workload_kind in attempt["phases"]:
+                    continue
                 phase_dir = attempt_dir / cell.workload_kind
+                if continue_attempt and phase_dir.exists():
+                    # An unindexed phase has not launched a worker yet. Preserve its
+                    # partial render separately from the verified attempt's inputs.
+                    phase_dir.rename(phase_dir.with_name(f".{cell.workload_kind}-unindexed-{uuid.uuid4().hex}"))
                 phase_dir.mkdir()
                 phase = attempt["phases"][cell.workload_kind] = {"status": "running", "artifacts": []}
                 resource = None
+                delivery_directory = None
+                sensitive_values = ()
                 try:
-                    runner._render_cell(plan, cell, phase_dir, probe_generator_overrides(plan.launch))
+                    delivery = plan.launch
+                    if plan._environment is not None:
+                        delivery["deployment"]["extra_env"] = plan._environment
+                    sensitive_values = private_values(probe_generator_overrides(delivery))
+                    runner._render_cell(
+                        plan, cell, phase_dir, probe_generator_overrides(delivery), resolve_environment=False
+                    )
                     context = launch_context(plan, cell, configuration=configuration, attempt_id=attempt_id)
-                    extras = stage_runtime_instrumentation(frozen, phase_dir, context)
+                    stage_runtime_instrumentation(frozen, phase_dir, context)
                     phase["launch_manifest"] = {
                         "path": str((phase_dir / CONTEXT_FILENAME).relative_to(root)),
                         **runner._file_metadata(phase_dir / CONTEXT_FILENAME),
@@ -1069,8 +1470,32 @@ def probe_runtime(
                     phase["generator_request"] = str(phase_dir / "generator-request.json")
                     if execute:
                         runner._atomic_json(index_path, index)
-                        manifest = phase_dir / runner.FPM_MANIFEST_FILENAME
+                        # Workers receive concrete credentials over stdin. Private
+                        # staging holds worker inputs and diagnostics until publication.
+                        # Pyxis bind mounts need the campaign's shared storage;
+                        # the login node's default temporary directory may be local.
+                        delivery_directory = new_delivery_directory(root, phase_dir, plan.options.executor)
+                        worker_dir = Path(delivery_directory.name)
+                        worker_environment = {}
+                        runner._render_cell(
+                            plan,
+                            cell,
+                            worker_dir,
+                            probe_generator_overrides(delivery),
+                            worker_environment=worker_environment,
+                        )
+                        worker_extras = stage_runtime_instrumentation(frozen, worker_dir, context)
+                        runner._atomic_json(index_path, index)
+                        manifest = worker_dir / runner.FPM_MANIFEST_FILENAME
                         resource = runner._cell_runner(plan, cell, manifest, phase_dir)
+                        resource.output_dir = worker_dir / "diagnostics"
+                        resource.output_dir.mkdir()
+                        resource._private_values = sensitive_values
+                        resource._worker_environment = worker_environment
+                        resource._diagnostic_cell = cell
+                        resource._campaign_root = root
+                        if plan.options.executor == "slurm":
+                            resource.runtime_dir = worker_dir / "slurm-runtime"
                         resource.cleanup()
                         resource.apply()
                         pods = resource.wait_ready(runner._expected_nodes(manifest))
@@ -1078,13 +1503,13 @@ def probe_runtime(
                         resource.stage(
                             pods,
                             [
-                                phase_dir / runner.FPM_RUN_SCRIPT_FILENAME,
-                                phase_dir / runner.FPM_ENV_FILENAME,
-                                phase_dir / runner.RUNTIME_ENV_FILENAME,
+                                worker_dir / runner.FPM_RUN_SCRIPT_FILENAME,
+                                worker_dir / runner.FPM_ENV_FILENAME,
+                                worker_dir / runner.RUNTIME_ENV_FILENAME,
                                 runtime / "fpm_exec.sh",
                                 runtime / "preflight.py",
                                 *([runtime / "fpm_memory_observer.py"] if plan.options.executor == "slurm" else []),
-                                *extras,
+                                *worker_extras,
                             ],
                         )
                         resource.prepare_attempt(
@@ -1098,6 +1523,11 @@ def probe_runtime(
                         resource.execute(pods)
                         resource.collect(pods, require_benchmark=False)
                     phase["status"] = "completed" if execute else "preview"
+                    if execute:
+                        # The receipt already locates verified private results if publication
+                        # or teardown is interrupted after collection.
+                        phase.update(status="publication_pending", collection_succeeded=True)
+                        runner._atomic_json(index_path, index)
                 except KeyboardInterrupt:
                     phase["status"] = "interrupted"
                     result["status"] = attempt["status"] = "interrupted"
@@ -1105,25 +1535,89 @@ def probe_runtime(
                         runner._salvage_artifacts(resource, cell.cell_id)
                     raise
                 except Exception as error:
-                    phase.update(status="failed", error=str(error), error_type=type(error).__name__)
+                    phase.update(
+                        status="failed", error=redact(str(error), sensitive_values), error_type=type(error).__name__
+                    )
                     result["status"] = "failed"
-                    result["diagnostics"].append(f"{cell.workload_kind}: {error}")
+                    result["diagnostics"].append(f"{cell.workload_kind}: {redact(str(error), sensitive_values)}")
                     if resource is not None:
                         runner._salvage_artifacts(resource, cell.cell_id)
                 finally:
+                    teardown_ok = resource is None
                     if resource is not None:
                         try:
                             resource.cleanup()
+                            teardown_ok = True
                         except Exception as error:
-                            phase.update(status="cleanup_failed", cleanup_error=str(error))
+                            phase.update(cleanup_error=redact(str(error), sensitive_values))
+                            if phase["status"] != "interrupted":
+                                phase["status"] = "cleanup_failed"
                             result["status"] = "failed"
-                            result["diagnostics"].append(f"{cell.workload_kind} cleanup: {error}")
+                            result["diagnostics"].append(
+                                f"{cell.workload_kind} cleanup: {redact(str(error), sensitive_values)}"
+                            )
+                    diagnostics_ok = True
                     try:
-                        phase["artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+                        if resource is not None:
+                            _publish_probe_diagnostics(
+                                resource.output_dir,
+                                phase_dir,
+                                lambda snapshot: redact_diagnostics(
+                                    snapshot, sensitive_values, cell=cell, phase_dir=phase_dir
+                                ),
+                                campaign_root=root,
+                                runtime_dir=resource.runtime_dir if plan.options.executor == "slurm" else None,
+                            )
+                    except Exception as error:
+                        diagnostics_ok = False
+                        phase["diagnostic_error"] = redact(str(error), sensitive_values)
+                        if phase["status"] not in {"interrupted", "cleanup_failed", "publication_pending"}:
+                            # A failed collection still needs its retained private
+                            # delivery published and reclaimed on cleanup retry.
+                            phase["status"] = "cleanup_failed"
+                        if result["status"] != "interrupted":
+                            result["status"] = "failed"
+                        result["diagnostics"].append(
+                            f"{cell.workload_kind} diagnostic sanitization: {phase['diagnostic_error']}"
+                        )
+                    try:
+                        if diagnostics_ok:
+                            phase["artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+                            if phase["status"] == "publication_pending":
+                                issue = _phase_capture_error(root, phase, phase["artifacts"])
+                                if issue:
+                                    phase["observation_error"] = issue
+                                    result["status"] = "failed"
+                                    result["diagnostics"].append(f"{cell.workload_kind}: {issue}")
+                                    runner._atomic_json(index_path, index)
+                                else:
+                                    phase["status"] = "completed"
                     except (OSError, ValueError) as error:
-                        phase.update(status="failed", capture_error=str(error))
-                        result["status"] = "failed"
-                        result["diagnostics"].append(f"{cell.workload_kind} evidence capture: {error}")
+                        diagnostics_ok = False
+                        phase["capture_error"] = redact(str(error), sensitive_values)
+                        if phase["status"] not in {"interrupted", "cleanup_failed"}:
+                            phase["status"] = "publication_pending" if phase.get("collection_succeeded") else "failed"
+                        if result["status"] != "interrupted":
+                            result["status"] = "failed"
+                        result["diagnostics"].append(f"{cell.workload_kind} evidence capture: {phase['capture_error']}")
+                    if delivery_directory is not None and teardown_ok and diagnostics_ok:
+                        try:
+                            delivery_directory.cleanup()
+                        except Exception as error:
+                            phase.update(private_cleanup_error=redact(str(error), sensitive_values))
+                            if phase["status"] != "interrupted":
+                                phase["status"] = "cleanup_failed"
+                            result["status"] = "failed"
+                            result["diagnostics"].append(
+                                f"{cell.workload_kind} delivery cleanup: {redact(str(error), sensitive_values)}"
+                            )
+                    if (
+                        teardown_ok
+                        and diagnostics_ok
+                        and phase["status"] == "publication_pending"
+                        and phase.get("observation_error")
+                    ):
+                        phase["status"] = "failed"
                     result["phases"][cell.workload_kind] = copy.deepcopy(phase)
                     if execute:
                         attempt["status"] = result["status"] if result["status"] != "completed" else "running"

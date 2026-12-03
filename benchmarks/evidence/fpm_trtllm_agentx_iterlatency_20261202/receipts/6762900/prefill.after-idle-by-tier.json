@@ -1,0 +1,96 @@
+{
+  "role": "prefill",
+  "selected_passes": 52867,
+  "parts": [
+    {
+      "part": "before the first tier",
+      "passes": 447,
+      "after_idle": 1,
+      "after_idle_with_label_of_1s_or_more": 1,
+      "label_seconds": 323.33744740486145,
+      "after_idle_label_seconds": 286.4169707298279,
+      "after_idle_share_of_label_time_pct": 88.58144116267356,
+      "largest_after_idle_label_seconds": 286.4169707298279
+    },
+    {
+      "part": "seed42-c16 sending",
+      "passes": 1957,
+      "after_idle": 93,
+      "after_idle_with_label_of_1s_or_more": 93,
+      "label_seconds": 1197.2513267993927,
+      "after_idle_label_seconds": 1045.7403032779694,
+      "after_idle_share_of_label_time_pct": 87.34509454030365,
+      "largest_after_idle_label_seconds": 226.8009912967682
+    },
+    {
+      "part": "seed42-c16 drain",
+      "passes": 936,
+      "after_idle": 1,
+      "after_idle_with_label_of_1s_or_more": 1,
+      "label_seconds": 134.78574514389038,
+      "after_idle_label_seconds": 63.59558367729187,
+      "after_idle_share_of_label_time_pct": 47.18272218579233,
+      "largest_after_idle_label_seconds": 63.59558367729187
+    },
+    {
+      "part": "seed42-c32 sending",
+      "passes": 11398,
+      "after_idle": 96,
+      "after_idle_with_label_of_1s_or_more": 91,
+      "label_seconds": 1188.1980373859406,
+      "after_idle_label_seconds": 291.93293809890747,
+      "after_idle_share_of_label_time_pct": 24.569383967437428,
+      "largest_after_idle_label_seconds": 17.962911367416382
+    },
+    {
+      "part": "seed42-c32 drain",
+      "passes": 1900,
+      "after_idle": 1,
+      "after_idle_with_label_of_1s_or_more": 1,
+      "label_seconds": 237.91985940933228,
+      "after_idle_label_seconds": 93.1166090965271,
+      "after_idle_share_of_label_time_pct": 39.13780435466862,
+      "largest_after_idle_label_seconds": 93.1166090965271
+    },
+    {
+      "part": "seed42-c64 sending",
+      "passes": 15180,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 1184.069926738739,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": 0.0,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c64 drain",
+      "passes": 4206,
+      "after_idle": 1,
+      "after_idle_with_label_of_1s_or_more": 1,
+      "label_seconds": 386.6735963821411,
+      "after_idle_label_seconds": 63.305437088012695,
+      "after_idle_share_of_label_time_pct": 16.371802388454086,
+      "largest_after_idle_label_seconds": 63.305437088012695
+    },
+    {
+      "part": "seed42-c128 sending",
+      "passes": 15148,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 1184.173440694809,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": 0.0,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c128 drain",
+      "passes": 1695,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 133.78109121322632,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": 0.0,
+      "largest_after_idle_label_seconds": null
+    }
+  ]
+}

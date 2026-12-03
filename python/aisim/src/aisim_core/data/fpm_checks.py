@@ -25,12 +25,16 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
+import aisim_core
 from aisim_core.data import Manifest, _file, _verify, configuration_id
 from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
-    LIBRARY_SCHEMA_ID,
+    LIBRARY_SCHEMA_IDS,
     MAX_WORKLOAD_COORDINATE,
+    NATIVE_CUDA_POLICIES,
+    NATIVE_MEDIAN_POLICIES,
     NATIVE_REQUIRED_COLUMNS,
+    NATIVE_REQUIRED_COLUMNS_V7,
     ROLE_LIBRARY,
     ROLE_METADATA,
     FpmContractError,
@@ -40,6 +44,7 @@ from aisim_core.data.fpm_library import (
     read_library_metadata,
     recover_reconstructed_metadata,
 )
+from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
 ROLE_LEGACY_PROFILE = "fpm-profile"
 
@@ -125,8 +130,8 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     if len(by_role.get(ROLE_LIBRARY, [])) != 1 or len(by_role.get(ROLE_METADATA, [])) != 1:
         return found
 
-    if library.artifact_schema != LIBRARY_SCHEMA_ID:
-        add("library-schema", f"library schema {library.artifact_schema!r}; supported: {LIBRARY_SCHEMA_ID!r}")
+    if library.artifact_schema not in LIBRARY_SCHEMA_IDS:
+        add("library-schema", f"library schema {library.artifact_schema!r}; supported: {LIBRARY_SCHEMA_IDS!r}")
     if library.format != "parquet" or library.rows is None:
         add("library-declaration", "fpm-library must declare format='parquet' and a row count")
         return found
@@ -151,14 +156,15 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     except (OSError, ValueError) as exc:
         add("library-columns", f"cannot read the library columns: {exc}")
         columns = None
-    if columns is not None and (absent := [c for c in NATIVE_REQUIRED_COLUMNS if c not in columns]):
+    required = NATIVE_REQUIRED_COLUMNS_V7 if library.artifact_schema.endswith("/v7") else NATIVE_REQUIRED_COLUMNS
+    if columns is not None and (absent := [c for c in required if c not in columns]):
         add("library-columns", f"library lacks columns the native loader requires: {', '.join(absent)}")
     coordinate_minima = {"batch_size": 1, "total_prefill_tokens": 0, "total_kv_read_tokens": 0}
-    if columns is not None and coordinate_minima.keys() <= columns:
+    if columns is not None and {*coordinate_minima, "workload_kind"} <= columns:
         try:
             # Publication validation only: stream the coordinate columns with bounded memory.
             parquet = pq.ParquetFile(_file(root, library.path))
-            for batch in parquet.iter_batches(batch_size=4096, columns=list(coordinate_minima)):
+            for batch in parquet.iter_batches(batch_size=4096, columns=[*coordinate_minima, "workload_kind"]):
                 for name, minimum in coordinate_minima.items():
                     values = batch.column(name)
                     if (
@@ -168,7 +174,14 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
                         or pc.any(pc.greater(values, MAX_WORKLOAD_COORDINATE)).as_py()
                     ):
                         raise ValueError(f"{name} must contain integers in [{minimum}, {MAX_WORKLOAD_COORDINATE}]")
-        except (OSError, ValueError) as exc:
+                phase = batch.column("workload_kind")
+                if any(kind not in ("prefill", "decode") for kind in phase.unique().to_pylist()):
+                    raise ValueError("workload_kind must be prefill or decode")
+                # The native reader requires positive prefill work for prefill and exactly zero for decode.
+                prefill = pc.greater(batch.column("total_prefill_tokens"), 0)
+                if pc.any(pc.not_equal(pc.equal(phase, "prefill"), prefill)).as_py():
+                    raise ValueError("total_prefill_tokens must be positive for prefill and zero for decode")
+        except (OSError, ValueError, pa.ArrowException) as exc:
             add("library-coordinates", str(exc))
     if columns is not None and "latency_ms" in columns:
         try:
@@ -188,6 +201,8 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     except (FpmContractError, ValueError) as exc:
         add("invalid-sidecar", str(exc))
         return found
+    if library.artifact_schema != f"aic_fpm_forward_perf/v{metadata['schema_version']}":
+        add("library-schema", "sidecar schema_version differs from the library schema declared by the manifest")
     if metadata.get("parquet_sha256") != library.sha256:
         add("sidecar-hash", "sidecar parquet_sha256 differs from the library in the manifest")
     if library.rows is not None and metadata.get("row_count") != library.rows:
@@ -214,9 +229,104 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
         try:
             for code, message in _check_row_declarations(_file(root, library.path), effective, manifest, columns):
                 add(code, message)
+            if effective["schema_version"] == 7:
+                finding = _check_execution_rows(_file(root, library.path), columns, effective["measurement_policy"])
+                if finding is not None:
+                    add(*finding)
         except (OSError, ValueError, pa.ArrowException) as exc:
             add("library-rows", f"cannot scan the library rows: {exc}")
     return found
+
+
+def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tuple[str, str] | None:
+    # Match the native schema-7 reader. A legacy full-text row can predate KV seed provenance.
+    required = [*EXECUTION_COLUMNS, "workload_kind", "total_kv_read_tokens"]
+    speculative_policy = policy == "vllm_native_fpm_model_step_cuda_v1"
+    topology = ["tp", "pp", "dp", "cp", "moe_ep", "moe_tp"]
+    if speculative_policy:
+        if "dcp" in columns:
+            topology.append("dcp")
+        required.extend([*topology, "enable_wideep", "enable_eplb"])
+    median = NATIVE_MEDIAN_POLICIES.get(policy)
+    evidence = {}
+    if median:
+        _, protocol, boundary = median
+        evidence = dict(
+            measurement_policy=policy,
+            global_warmup_iterations=0,
+            warmup_repeats=5,
+            measurement_repeats=10,
+            state_protocol=protocol,
+            timing_boundary=boundary,
+        )
+    elif policy in NATIVE_CUDA_POLICIES:
+        evidence = dict(measurement_policy=policy, timing_scope="model_step_cuda")
+        required.extend(("measurement_reduction", "source_sample_count"))
+    required.extend(evidence)
+    if missing := set(required) - columns:
+        return "library-measurement-policy", f"schema-7 {policy!r} is missing row evidence: {sorted(missing)}"
+    if "kv_seed_regime" in columns:
+        required.append("kv_seed_regime")
+    for batch in pq.ParquetFile(parquet).iter_batches(batch_size=4096, columns=required):
+        for name in EXECUTION_COLUMNS:
+            values = batch.column(name)
+            if values.null_count or not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)):
+                return "library-execution-identity", f"schema-7 {name} must contain recorded, non-null strings"
+        try:
+            speculative_profiles = {
+                label
+                for label in batch.column("execution_profile").unique().to_pylist()
+                if label.startswith("speculative_round")
+                and aisim_core.RustForwardPassPerfModel._is_speculative_fpm_selector(label)
+            }
+        except ValueError as exc:
+            return "library-execution-identity", str(exc)
+        if speculative_policy and any(batch.column(name).type != pa.int64() for name in topology):
+            return "library-execution-identity", "speculative-round topology requires native INT64 columns"
+        for row in batch.to_pylist():
+            if any(type(row[name]) is not type(value) or row[name] != value for name, value in evidence.items()):
+                return "library-measurement-policy", f"row measurement evidence differs from {policy!r}"
+            execution = tuple(row[name] for name in EXECUTION_COLUMNS)
+            config_bound = execution != LEGACY_EXECUTION_IDENTITY
+            speculative = row["execution_profile"] in speculative_profiles
+            if speculative != speculative_policy:
+                return (
+                    "library-measurement-policy",
+                    "speculative-round execution requires the native CUDA measurement policy and vice versa",
+                )
+            if speculative and (
+                row["tp"] is None
+                or not 1 <= row["tp"] <= MAX_WORKLOAD_COORDINATE
+                or row["moe_tp"] not in (1, row["tp"])
+                or any(row.get(name, 1) != 1 for name in ("pp", "dp", "cp", "moe_ep", "dcp"))
+                or row["enable_wideep"] is not False
+                or row["enable_eplb"] is not False
+                or row["engram_residency"] != "none"
+                or row["input_modality"] != "text"
+            ):
+                return "library-execution-identity", "speculative-round data requires vLLM pure TP and text execution"
+            if policy == "vllm_native_ar_model_step_cuda_v1" and config_bound:
+                return (
+                    "library-measurement-policy",
+                    "the autoregressive native CUDA policy requires full text execution",
+                )
+            if policy in NATIVE_CUDA_POLICIES:
+                count, reduction = row["source_sample_count"], row["measurement_reduction"]
+                if type(count) is not int or not (
+                    (reduction == "single_sample" and count == 1)
+                    or (reduction == "actual_upper_median" and 2 <= count <= MAX_WORKLOAD_COORDINATE)
+                ):
+                    return "library-measurement-policy", "native CUDA timing reduction and sample count disagree"
+            seed = row.get("kv_seed_regime")
+            if median and seed == "fake_fallback":
+                return "library-measurement-policy", "native median measurements cannot use fake_fallback KV state"
+            if (
+                (config_bound or policy == "vllm_native_ar_model_step_cuda_v1")
+                and (row["workload_kind"] == "decode" or row["total_kv_read_tokens"] > 0)
+                and seed != "real_kv"
+            ):
+                return "library-kv-seed", "config-bound cached prefill/decode requires real_kv provenance"
+    return None
 
 
 _MEDIAN_ROW_POLICY = {

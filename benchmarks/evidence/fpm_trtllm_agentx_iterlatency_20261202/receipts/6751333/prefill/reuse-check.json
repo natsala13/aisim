@@ -1,0 +1,27 @@
+{
+  "reuse": "on",
+  "block_tokens": 128,
+  "long_prompt_tokens": 100000,
+  "prompt_tokens_sent": 859975,
+  "prefill_tokens_computed": 660167,
+  "prefill_tokens_skipped": 199808,
+  "minimum_skipped_with_reuse": 199488,
+  "passes_reporting_the_cached_prefix": [
+    {
+      "counter_id": 37,
+      "new_tokens": 160,
+      "existing_context_tokens": 99840
+    },
+    {
+      "counter_id": 38,
+      "new_tokens": 2080,
+      "existing_context_tokens": 99968
+    }
+  ],
+  "server_cached_tokens": {
+    "long_cold": 0,
+    "long_repeat": 99840,
+    "long_extend": 99968
+  },
+  "repeat_text_matches_cold": true
+}

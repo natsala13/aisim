@@ -66,8 +66,8 @@ DeepSeek, or GLM attention observations do not supply Pro DSA coverage. The
 collector uses the native SGLang K3.1 module and a pinned runtime; initial
 measurements and graph qualification are tracked separately from analytic SOL
 support. Module measurements establish execution of their tested points, not
-full-grid coverage or prediction accuracy. FPM data and its validation are
-maintained in a separate change.
+full-grid coverage or prediction accuracy. The whole-forward calibration below
+uses the trained checkpoint.
 
 The model case declaration retains TP1/2/4/8 (96/48/24/12 local heads).
 The native full-node adapter owns its visible GPU group and runs each selected
@@ -96,6 +96,8 @@ from its mutable tag alone.
 
 ## Measured coverage and accuracy limits
 
+### DSA operations
+
 The November 9 expanded dataset covers H100, H200, B200, GB200 and GB300 at
 TP1/2/4/8, plus B300 TP8. Its 504 new points join the unchanged 72 B300
 TP1/2/4 points: 576 rows across 24 GPU/TP configurations, with 13 context and
@@ -113,5 +115,24 @@ against SemiAnalysis, full-model qualification, or current-head CI evidence.
 The runtime uses one dummy-initialized DSA layer, eager execution, CP=1, DCP=1
 and no speculation. Systems beyond the six listed above, serving graph/overlap
 behavior and SemiAnalysis configurations requiring speculation or context
-parallelism remain outside this measurement scope. No prediction-accuracy
-result is claimed.
+parallelism remain outside this operation-level measurement scope.
+
+### Whole-forward latency on GB300 TP8
+
+The text-decoder FPM roofline combines gated DSA with KDA state traffic. The
+measured vLLM configuration used FP8 sparse KV, BF16 convolution state and FP32
+recurrent state. SOL transfer requires evidence of FP32 recurrence for every
+requested phase. With insufficient evidence, automatic selection uses direct
+interpolation. The native collector supports zero-history prefill and decode
+with real KV and the same request's recurrent state. Speculative verification
+and Mamba cache mode `align` are outside this coverage.
+[Whole-forward model and native collection requirements](../methods/whole-forward.md#kda-hybrid-models)
+
+The published tables contain 51 prefill and 80 decode coordinates, measured on
+eight GB300 GPUs with TP8 and vLLM `0.1.dev24216+g266e88c05`. Direct FPM
+interpolation had 4.75% mean absolute percentage error on 26 held-out
+coordinates. Prefill missed its 20% p95 absolute-error threshold at **23.34%**
+(10 points). Decode passed at **11.54%** (16 points). These results measure
+native forward latency on that configuration.
+[Published tables](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/cd1f3c995b7e77c8fdccf1c196078e17c07c7eba/data/fpm/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm)
+and [accuracy report](https://huggingface.co/datasets/ai-dynamo/aisim-data/blob/825ae28c174172e604377d6c878d98c237778adb/data/fpm/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm/provenance/accuracy/fpm-both-phases.json).

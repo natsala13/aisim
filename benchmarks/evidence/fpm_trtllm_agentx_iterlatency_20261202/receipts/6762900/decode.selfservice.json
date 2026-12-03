@@ -1,0 +1,110 @@
+{
+  "role": "decode",
+  "capture": "evidence/6762900/seed",
+  "client_seed": 42,
+  "label": "iterLatencyMS / 1000",
+  "tools_sha256": {
+    "adapt_gbdt.py": "64db0bdc26214cf4dd1ca91678aa6a13f672f9620dd60e111855d71232db621f",
+    "prepare_native_training.py": "95a6193fa2db54d18bc667ca26a414dd89c9d25a0df709be263b027aa09f2597",
+    "validate_native_capture.py": "19d79debd74bf7dcad8ce3b83932f7c859c7924c2c74be3c8d848af986f07982",
+    "_runtime.abi3.so": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+  },
+  "b_only": {
+    "split": "alternating_per_work_kind",
+    "train": {
+      "passes": 195181,
+      "by_kind": {
+        "decode": 195181
+      },
+      "first_observed_at_unix_ms": 1796205599327,
+      "last_observed_at_unix_ms": 1796211532952
+    },
+    "test": {
+      "passes": 195181,
+      "by_kind": {
+        "decode": 195181
+      },
+      "first_observed_at_unix_ms": 1796205601541,
+      "last_observed_at_unix_ms": 1796211532965
+    },
+    "scores": {
+      "pure_decode": {
+        "n": 195181.0,
+        "mape_pct": 6.1868831315121335,
+        "median_ape_pct": 4.8741496476184,
+        "p95_ape_pct": 17.159699265558796
+      },
+      "_all": {
+        "n": 195181.0,
+        "mape_pct": 6.1868831315121335,
+        "median_ape_pct": 4.8741496476184,
+        "p95_ape_pct": 17.159699265558796
+      }
+    }
+  },
+  "b_plus_c": {
+    "train_percent": 50,
+    "seed": {
+      "passes": 195181,
+      "by_kind": {
+        "decode": 195181
+      },
+      "first_observed_at_unix_ms": 1796205599327,
+      "last_observed_at_unix_ms": 1796208435366
+    },
+    "replay": {
+      "passes": 195181,
+      "by_kind": {
+        "decode": 195181
+      },
+      "first_observed_at_unix_ms": 1796208435383,
+      "last_observed_at_unix_ms": 1796211532965
+    },
+    "feedback_sha256": "ac717e5067c723d96e17827470e9308750d794122f89ae6d4fc87ddf96f4f184",
+    "scored_observations": 195181,
+    "admitted_observations": 578,
+    "admission": {
+      "rule": "planner-tick",
+      "tick_seconds": 5.0,
+      "heartbeat_seconds": 1.0,
+      "admitted_by_store": {
+        "pure_decode": 578
+      },
+      "idle_ticks": 41
+    },
+    "scores": {
+      "frozen": {
+        "_all": {
+          "n": 195181.0,
+          "mape_pct": 6.21658701617606,
+          "median_ape_pct": 4.843911579350445,
+          "p95_ape_pct": 16.608440974360853
+        },
+        "pure_decode": {
+          "n": 195181.0,
+          "mape_pct": 6.21658701617606,
+          "median_ape_pct": 4.843911579350445,
+          "p95_ape_pct": 16.608440974360853
+        }
+      },
+      "adaptive": {
+        "_all": {
+          "n": 195181.0,
+          "mape_pct": 7.488705063391294,
+          "median_ape_pct": 5.186944301383189,
+          "p95_ape_pct": 22.674797207224177
+        },
+        "pure_decode": {
+          "n": 195181.0,
+          "mape_pct": 7.488705063391294,
+          "median_ape_pct": 5.186944301383189,
+          "p95_ape_pct": 22.674797207224177
+        }
+      }
+    },
+    "predictions": {
+      "file": "predictions.jsonl",
+      "sha256": "f632d9af7f0ca9f834ceab3477b4ed4918f8ce3ac8c4cd41894fcddaa76f803b"
+    }
+  }
+}

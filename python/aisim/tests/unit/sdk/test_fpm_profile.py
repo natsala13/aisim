@@ -20,24 +20,38 @@ from aisim_core.sdk.fpm_profile import FpmModelProfile, load_fpm_profile
 
 pytestmark = pytest.mark.unit
 
+PROFILE_REVISION = "a" * 40
+
 
 @pytest.fixture
 def checkpoint_configs(monkeypatch):
+    from aisim_core.sdk.models.helpers import _get_model_info
+
     fpm_profile._load_pinned_checkpoint_config.cache_clear()
+    _get_model_info.cache_clear()
+    utils.get_model_config_from_model_path.cache_clear()
+    utils._load_model_config_from_model_path.cache_clear()
     configs = {
         "test/unknown-decoder": {"architectures": ["UnregisteredDecoderForCausalLM"]},
-        "nvidia/GLM-5.2-NVFP4": {"architectures": ["GlmMoeDsaForCausalLM"]},
-        "MiniMaxAI/MiniMax-M2.7": {"architectures": ["MiniMaxM2ForCausalLM"]},
+        # Reuse bundled metadata as synthetic pinned Hub responses. Both
+        # eligibility and real graph compilation must consume these bytes.
+        "nvidia/GLM-5.2-NVFP4": utils._load_pre_downloaded_hf_config("nvidia/GLM-5.2-NVFP4"),
+        "MiniMaxAI/MiniMax-M2.7": utils._load_pre_downloaded_hf_config("MiniMaxAI/MiniMax-M2.7"),
     }
 
-    def download(model, filename, *, revision):
-        assert filename == "config.json"
-        assert revision == "profile-test-fixture-v1"
-        return copy.deepcopy(configs[model])
+    def download(model, filename, *, revision, raise_on_404=True):
+        assert revision == PROFILE_REVISION
+        if filename == "config.json":
+            return copy.deepcopy(configs[model])
+        assert filename == "hf_quant_config.json"
+        return None
 
     monkeypatch.setattr(utils, "_download_hf_json", download)
     yield configs
     fpm_profile._load_pinned_checkpoint_config.cache_clear()
+    _get_model_info.cache_clear()
+    utils.get_model_config_from_model_path.cache_clear()
+    utils._load_model_config_from_model_path.cache_clear()
 
 
 @pytest.fixture
@@ -45,7 +59,7 @@ def profile_dict(checkpoint_configs):
     return {
         "schema_version": 1,
         "model": "test/unknown-decoder",
-        "model_revision": "profile-test-fixture-v1",
+        "model_revision": PROFILE_REVISION,
         "architecture": "UnregisteredDecoderForCausalLM",
         "context_length": 4096,
         "num_experts": 64,
@@ -213,6 +227,150 @@ def test_profile_architecture_matches_collector_text_config_view(profile_dict, c
         "text_config": {"architectures": [profile_dict["architecture"]]},
     }
     assert _normalize(_request(profile_dict))["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+
+
+@pytest.mark.parametrize("text_only", [None, False, True])
+@pytest.mark.parametrize("state_dtype", ["float32", "auto", "bfloat16", None])
+@pytest.mark.parametrize(
+    "wrapper, text_method",
+    [
+        ("KimiK25ForConditionalGeneration", "direct"),
+        ("KimiK3ForConditionalGeneration", "direct"),
+        ("KimiK31ForConditionalGeneration", "sol"),
+    ],
+)
+def test_kimi_wrapper_sol_requires_supported_graph_and_explicit_text_scope(
+    profile_dict, checkpoint_configs, text_only, text_method, wrapper, state_dtype
+):
+    profile_dict["architecture"] = "KimiLinearForCausalLM"
+    checkpoint_configs[profile_dict["model"]] = {
+        "architectures": [wrapper, "OtherModel"],
+        "text_config": {"architectures": [profile_dict["architecture"]]},
+    }
+    if state_dtype is not None:
+        resources = profile_dict["deployments"][0]["resources"]
+        for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+            resources.pop(key)
+        resources["runtime_memory"] = {
+            "kv_cache_bytes": 1024,
+            "gpu_memory_utilization": 0.8,
+            "max_model_len": 4096,
+            "provenance": json.dumps(
+                {
+                    "runtime": json.loads(
+                        (
+                            Path(__file__).parents[3] / "collector/fpm_forward/runtime/vllm-kimi-k31.example.json"
+                        ).read_text()
+                    )["runtime"],
+                    "runtime_settings": {
+                        "cache_config": {"mamba_cache_dtype": "bfloat16", "mamba_ssm_cache_dtype": state_dtype}
+                    },
+                }
+            ),
+        }
+    request = _request(profile_dict)
+    if text_only is not None:
+        request["estimator_config"]["fpm_interpolation"]["text_only"] = text_only
+    expected = text_method if text_only is True else "direct"
+    if wrapper == "KimiK31ForConditionalGeneration" and state_dtype not in {"float32", "auto"}:
+        expected = "direct"
+    assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == expected
+
+
+@pytest.mark.parametrize(
+    "wrapper,decoder",
+    [
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"),
+        ("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"),
+    ],
+)
+@pytest.mark.parametrize("wrapper_profile", [False, True])
+def test_text_only_qwen35_rejects_sol_before_graph_construction(
+    profile_dict, checkpoint_configs, monkeypatch, wrapper, decoder, wrapper_profile
+):
+    profile_dict["architecture"] = wrapper if wrapper_profile else decoder
+    checkpoint_configs[profile_dict["model"]] = {
+        "architectures": [wrapper],
+        "text_config": {"num_hidden_layers": 6} if wrapper_profile else {"architectures": [decoder]},
+    }
+    monkeypatch.setattr(engine, "compile_engine", _fail_graph)
+    request = _request(profile_dict)
+    controls = request["estimator_config"]["fpm_interpolation"]
+    controls["text_only"] = True
+    for method in ("auto", "direct"):
+        controls["method"] = method
+        assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+    controls["method"] = "sol"
+    for entry_point in (RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available):
+        with pytest.raises(ValueError, match=r"SOL interpolation requires a supported roofline.*method='direct'"):
+            entry_point(request)
+
+
+@pytest.mark.parametrize("wrapper_profile", [False, True])
+@pytest.mark.parametrize("moe", [False, True])
+def test_text_only_qwen35_queries_unmeasured_point_with_direct_interpolation(
+    profile_dict, checkpoint_configs, monkeypatch, tmp_path, wrapper_profile, moe
+):
+    stem = "Qwen3_5Moe" if moe else "Qwen3_5"
+    profile_dict["architecture"] = stem + ("ForConditionalGeneration" if wrapper_profile else "ForCausalLM")
+    profile_dict["deployments"][0]["system"] = "h200_sxm"
+    checkpoint_configs[profile_dict["model"]] = {
+        "architectures": [stem + "ForConditionalGeneration"],
+        "text_config": {"num_hidden_layers": 6}
+        if wrapper_profile
+        else {"architectures": [profile_dict["architecture"]]},
+    }
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    monkeypatch.setattr(engine, "get_model", _fail_graph)
+    parquet = _write_external_profile_pair(profile_dict, tmp_path, decode_points=[(1, 1, 2.0), (1, 64, 8.3)])
+    request = _request(profile_dict)
+    request["estimator_config"]["fpm_interpolation"].update(text_only=True, fpm_parquet_path=str(parquet))
+    model = RustForwardPassPerfModel.best_available(request)
+    try:
+        resolved = model.diagnostics()["provenance"]["config"]
+        assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+        assert _normalize(resolved) == resolved
+        # Linear interpolation at KV=32 gives 2 + (32 - 1) * (8.3 - 2) / (64 - 1) = 5.1 ms.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 32}}]
+        ) == pytest.approx(5.1)
+    finally:
+        model.close()
+
+
+def test_text_only_kimi25_uses_direct_at_unmeasured_batch_and_rejects_sol(
+    profile_dict, checkpoint_configs, monkeypatch, tmp_path
+):
+    profile_dict["architecture"] = "DeepseekV3ForCausalLM"
+    profile_dict["deployments"][0]["system"] = "h200_sxm"
+    checkpoint_configs[profile_dict["model"]] = {
+        "architectures": ["KimiK25ForConditionalGeneration"],
+        "text_config": {"architectures": [profile_dict["architecture"]]},
+    }
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    monkeypatch.setattr(engine, "get_model", _fail_graph)
+    parquet = _write_external_profile_pair(
+        profile_dict,
+        tmp_path,
+        decode_points=[(1, 4, 3.0), (1, 64, 3.0), (4, 4, 6.0), (4, 256, 6.0)],
+    )
+    request = _request(profile_dict)
+    controls = request["estimator_config"]["fpm_interpolation"]
+    controls.update(text_only=True, fpm_parquet_path=str(parquet))
+    model = RustForwardPassPerfModel.best_available(request)
+    try:
+        resolved = model.diagnostics()["provenance"]["config"]
+        assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+        # Batch 2 is unmeasured; interpolate the synthetic 3/6 ms batch 1/4 curves.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 2, "sum_decode_kv_tokens": 32}}]
+        ) == pytest.approx(4.0)
+    finally:
+        model.close()
+    controls["method"] = "sol"
+    for entry_point in (RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available):
+        with pytest.raises(ValueError, match=r"SOL interpolation requires a supported roofline.*method='direct'"):
+            entry_point(request)
 
 
 @pytest.mark.parametrize("wrapper", ["NemotronH_Omni_Reasoning_V3", "InternVLChatModel"])
@@ -661,7 +819,8 @@ def test_registered_build_failure_is_not_direct_fallback(profile_dict, monkeypat
     monkeypatch.setattr(engine, "_literal_backend_version", lambda _s, _b, version, *_args: version)
     observed = []
 
-    def broken_model(_path, config, _backend, version, *, database):
+    def broken_model(_path, config, _backend, version, *, database, model_revision):
+        assert model_revision == profile_dict["model_revision"]
         observed.append((config.fmha_quant_mode.name, version))
         raise RuntimeError("registered model has an unrelated implementation error")
 
@@ -922,9 +1081,9 @@ def test_grouped_profile_memory_keeps_byte_budget_and_context_bound(grouped_prof
     assert result["total_kv_size_tokens"] is None
     assert result["kv_size_per_token_bytes"] is None
     assert result["tolerance_adjusted"]["total_kv_size_tokens"] is None
-    # Full: four pages * 32B; local: <=four aligned pages *16B;
-    # conv: <=six pages spanning retained history plus the 16-token chunk *8B.
-    assert result["request_peak_cache_bytes"] == 240
+    # Full: four pages * 32B. A window group counts vLLM's startup count with two batches of 16 tokens:
+    # local cdiv(min(31 + 32, 64), 16) + 1 = 5 pages * 16B; conv cdiv(min(3 + 32, 64), 4) + 1 = 10 pages * 8B.
+    assert result["request_peak_cache_bytes"] == 288
     assert result["cache_groups"] == grouped_profile["deployments"][0]["resources"]["cache_groups"]
     assert result["memory_breakdown"]["cuda_graph_reserved_bytes"] == 20
     with pytest.raises(ValueError, match="context_length"):
@@ -1299,11 +1458,11 @@ def test_runtime_linear_memory_uses_observation_and_canonical_budget(runtime_pro
 
 
 def test_runtime_grouped_memory_keeps_layout_and_transient_pages(grouped_profile, runtime_profile, profile_memory):
-    # Reuse the hand-derived 240-byte per-request grouped footprint above.
+    # Reuse the hand-derived 288-byte per-request grouped footprint above.
     runtime_profile["deployments"][0]["resources"]["max_num_tokens"] = 16
     result = profile_memory(max_num_tokens=16, context_length=64)
     assert result["total_kv_size_bytes"] == 600
-    assert result["request_peak_cache_bytes"] == 240
+    assert result["request_peak_cache_bytes"] == 288
     assert result["memory_breakdown"] is None
     assert result["total_kv_size_tokens"] is None
     assert result["cache_groups"] == grouped_profile["deployments"][0]["resources"]["cache_groups"]
@@ -1438,6 +1597,61 @@ def test_runtime_memory_records_the_vllm_version_of_its_evidence(runtime_profile
             load_fpm_profile(_with_evidence(runtime_profile, runtime_framework_version=text))
     with pytest.raises(ValidationError):
         load_fpm_profile(_with_evidence(runtime_profile, runtime_framework_version=33))
+
+
+def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
+    from jsonschema import Draft202012Validator
+
+    from aisim import _runtime
+    from aisim_core.fpm_profile import FpmRuntimeMemoryProfile
+
+    assert "model_dtype" not in _saved_runtime_memory(runtime_profile)
+    schema = Draft202012Validator(FpmRuntimeMemoryProfile.model_json_schema())
+    raw_memory = _saved_runtime_memory(runtime_profile)
+    assert schema.is_valid(raw_memory)
+    for value in (None, " TORCH.BF16 ", "\u0085fp64\u202f", "double", "torch.bfloat16"):
+        assert schema.is_valid({**raw_memory, "model_dtype": value})
+    for value in ("auto", "unknown", "float7", "\x1cBF16\x1c"):
+        assert not schema.is_valid({**raw_memory, "model_dtype": value})
+    control = _with_evidence(runtime_profile, model_dtype="\x1cBF16\x1c")
+    with pytest.raises(ValueError, match="unsupported initialized model_dtype"):
+        load_fpm_profile(control)
+    with pytest.raises(ValueError, match="unsupported initialized model_dtype"):
+        _normalize(_request(control))
+    observed = _with_evidence(runtime_profile, model_dtype=" TORCH.BF16 ")
+    assert _saved_runtime_memory(observed)["model_dtype"] == " TORCH.BF16 "
+    for profile, expected in ((runtime_profile, None), (observed, " TORCH.BF16 ")):
+        normalized = _normalize(_request(profile))["fpm_profile"]
+        memory = normalized["deployments"][0]["resources"]["runtime_memory"]
+        assert ("model_dtype" in memory, memory.get("model_dtype")) == (expected is not None, expected)
+    for ambiguous in ("auto", "unknown", " TORCH.AUTO "):
+        raw = {"runtime_settings": {"model_config": {"dtype": ambiguous}}}
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _runtime.observed_model_dtype(json.dumps(raw))
+        archived = {"cell_observations": [{"runtime_memory": {"model_dtype": ambiguous}}]}
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _runtime.observed_model_dtype(json.dumps(archived))
+        profile = _with_evidence(runtime_profile, model_dtype=ambiguous)
+        with pytest.raises(ValueError, match="concrete dtype"):
+            load_fpm_profile(profile)
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _normalize(_request(profile))
+
+    for config in ({"model_config": {}}, {"model_config": {"dtype": None}}):
+        assert _runtime.observed_model_dtype(json.dumps({"runtime_settings": config})) is None
+        worker = {"kind": "worker", "resolved_config": config}
+        assert _runtime.observed_model_dtype(json.dumps({"artifacts": [{"evidence": worker}]})) is None
+    for malformed in (False, 123, [], {}):
+        config = {"model_config": {"dtype": malformed}}
+        worker = {"kind": "worker", "resolved_config": config}
+        for raw in ({"runtime_settings": config}, {"artifacts": [{"evidence": worker}]}):
+            with pytest.raises(ValueError, match="model_dtype"):
+                _runtime.observed_model_dtype(json.dumps(raw))
+
+    for blank in ("", " ", "torch.", " TORCH. "):
+        with pytest.raises(ValidationError) as error:
+            load_fpm_profile(_with_evidence(runtime_profile, model_dtype=blank))
+        assert [item["loc"][-1] for item in error.value.errors()] == ["model_dtype"]
 
 
 @pytest.mark.parametrize(
@@ -1726,7 +1940,7 @@ def test_grouped_budget_canonical_identity_and_bounds(grouped_profile):
     }
     estimate = RustForwardPassPerfModel.estimate_cache_budget(config, budget)
     assert estimate["total_kv_size_bytes"] == 600
-    assert estimate["request_peak_cache_bytes"] == 192  # 4*32 + 3*16 + 2*8.
+    assert estimate["request_peak_cache_bytes"] == 216  # 4*32 + 4*16 + 3*8.
     config["system"] = "another_gpu"
     with pytest.raises(ValueError, match="matching FPM deployment"):
         RustForwardPassPerfModel.estimate_cache_budget(config, budget)
@@ -1915,7 +2129,7 @@ def test_saved_profile_compiler_controls_merge_with_caller_options(native_profil
     assert controls["features"]["attention_kv_weight"] == 7
 
 
-def _write_external_profile_pair(profile, directory, *, prefill_points=None):
+def _write_external_profile_pair(profile, directory, *, prefill_points=None, decode_points=None):
     """Generate routing/identity evidence; these synthetic rows are not silicon data."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -1925,21 +2139,23 @@ def _write_external_profile_pair(profile, directory, *, prefill_points=None):
     rows = [
         {
             **identity,
-            "cell_id": f"synthetic-{phase}-{kv}",
+            "cell_id": f"synthetic-{phase}-{batch}-{kv}",
             "model_path": profile["model"],
             "weight_quantization": "synthetic",
             "workload_kind": phase,
             "partition_policy": "balanced_v1",
-            "batch_size": 1,
+            "batch_size": batch,
             "total_prefill_tokens": tokens,
             "total_kv_read_tokens": kv,
             "latency_ms": latency,
             "kv_seed_regime": "real_kv",
         }
-        for phase, tokens, kv, latency in [
-            *[("prefill", *point) for point in (prefill_points or [(1, 0, 2.0)])],
-            ("decode", 0, 1, 3.0),
-            ("decode", 0, 64, 3.0),
+        for phase, batch, tokens, kv, latency in [
+            *[("prefill", 1, *point) for point in (prefill_points or [(1, 0, 2.0)])],
+            *[
+                ("decode", batch, 0, kv, latency)
+                for batch, kv, latency in (decode_points or [(1, 1, 3.0), (1, 64, 3.0)])
+            ],
         ]
     ]
     path = directory / "synthetic-profile.parquet"
@@ -2237,6 +2453,7 @@ def test_registered_glm_auto_retains_sol_with_explicit_fp8_fmha(profile_dict, mo
     built_models = []
 
     def record_model(*args, **kwargs):
+        assert kwargs["model_revision"] == profile_dict["model_revision"]
         model = real_get_model(*args, **kwargs)
         built_models.append(model)
         return model
@@ -2261,6 +2478,106 @@ def test_registered_glm_auto_retains_sol_with_explicit_fp8_fmha(profile_dict, mo
         )
         > 0
     )
+
+
+@pytest.mark.parametrize("shadow_during", ["validation", "compilation", "restore"])
+def test_profile_graph_keeps_hub_geometry_when_a_local_checkpoint_appears(
+    profile_dict, checkpoint_configs, monkeypatch, tmp_path, shadow_during
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    model_id = "nvidia/GLM-5.2-NVFP4"
+    profile_dict.update(model=model_id, architecture="GlmMoeDsaForCausalLM")
+    profile_dict["deployments"][0].update(system="b200_sxm", tp=1, dp=8, moe_tp=1, moe_ep=8)
+    hub_config = checkpoint_configs[model_id]
+    hub_layers = hub_config["num_hidden_layers"]
+    local = tmp_path / model_id
+
+    def create_shadow():
+        local.mkdir(parents=True)
+        (local / "config.json").write_text(json.dumps({**hub_config, "num_hidden_layers": hub_layers - 1}))
+
+    if shadow_during == "validation":
+        validate = fpm_profile._validate_checkpoint_architecture
+
+        def validate_then_shadow(*args, **kwargs):
+            result = validate(*args, **kwargs)
+            if not local.exists():
+                create_shadow()
+            return result
+
+        monkeypatch.setattr(fpm_profile, "_validate_checkpoint_architecture", validate_then_shadow)
+
+    get_model = engine.get_model
+    built_layers = []
+
+    def record_model(*args, **kwargs):
+        if shadow_during == "compilation" and not local.exists():
+            create_shadow()
+        model = get_model(*args, **kwargs)
+        built_layers.append(model._num_layers)
+        return model
+
+    monkeypatch.setattr(engine, "get_model", record_model)
+    path = _write_external_profile_pair(profile_dict, tmp_path)
+    forward = RustForwardPassPerfModel.best_available(
+        _request(profile_dict, estimator_config={"fpm_interpolation": {"method": "sol", "fpm_parquet_path": str(path)}})
+    )
+    saved = json.dumps(forward.diagnostics()["provenance"]["config"])
+    restored = ForwardPassPerfModelConfig(**json.loads(saved))
+    assert restored.fpm_checkpoint_source == model_id
+    if shadow_during == "restore":
+        snapshot = forward.save_state_snapshot(tmp_path / "snapshot")
+        assert snapshot["fpm_checkpoint_source"] == model_id
+        create_shadow()
+        RustForwardPassPerfModel.best_available(state_snapshot=tmp_path / "snapshot")
+    RustForwardPassPerfModel.best_available(copy.deepcopy(restored))
+    assert built_layers == [hub_layers] * (3 if shadow_during == "restore" else 2)
+    # A new independent request still selects the now-present local checkpoint.
+    assert utils.get_model_config_from_model_path(model_id, model_revision=PROFILE_REVISION)["layers"] == hub_layers - 1
+
+
+def test_profile_snapshot_saved_before_checkpoint_source_remains_readable(tmp_path, profile_dict):
+    model = RustForwardPassPerfModel.best_available(_request(profile_dict, "direct", estimation_mode="fpm_regression"))
+    snapshot = tmp_path / "snapshot"
+    saved = model.save_state_snapshot(snapshot)
+    manifest = json.loads((snapshot / "manifest.json").read_text())
+    del manifest["identity"]["fpm_checkpoint_source"]
+    del saved["fpm_checkpoint_source"]
+    data = json.dumps(manifest).encode()
+    (snapshot / "manifest.json").write_bytes(data)
+    saved["estimator_config"]["state_snapshot"]["sha256"] = hashlib.sha256(data).hexdigest()
+    (snapshot / "config.json").write_text(json.dumps(saved))
+    restored = RustForwardPassPerfModel.best_available(state_snapshot=snapshot)
+    assert restored.diagnostics()["provenance"]["config"]["fpm_checkpoint_source"] == profile_dict["model"]
+
+
+def test_saved_local_profile_keeps_original_directory_after_chdir(tmp_path, monkeypatch, profile_dict):
+    model = profile_dict["model"]
+    local = tmp_path / model
+    local.mkdir(parents=True)
+    cfg = {"architectures": [profile_dict["architecture"]]}
+    (local / "config.json").write_text(json.dumps(cfg))
+    monkeypatch.chdir(tmp_path)
+    resolved = _normalize(_request(profile_dict))
+    assert resolved["fpm_checkpoint_source"] == str(local)
+    other = tmp_path / "other"
+    shadow = other / model
+    shadow.mkdir(parents=True)
+    (shadow / "config.json").write_text(json.dumps({"architectures": ["DifferentDecoder"]}))
+    monkeypatch.chdir(other)
+    assert _normalize(ForwardPassPerfModelConfig(**json.loads(json.dumps(resolved)))) == resolved
+    with pytest.raises(ValueError, match="architecture mismatch"):
+        _normalize(_request(profile_dict))
+    (local / "config.json").unlink()
+    with pytest.raises(ValueError, match="config.json not found"):
+        _normalize(resolved)
+
+
+@pytest.mark.parametrize("source", ["other/checkpoint", "/other/checkpoint"])
+def test_saved_profile_source_rejects_a_different_model(profile_dict, source):
+    with pytest.raises(ValueError, match="fpm_checkpoint_source .* does not match profile model"):
+        _normalize(_request(profile_dict, fpm_checkpoint_source=source))
 
 
 def test_profile_topology_accepts_dense_tp_without_moe_partition(profile_dict, monkeypatch):
@@ -2678,21 +2995,45 @@ def test_unknown_profile_outer_auto_skips_analytical_backend_parsing(profile_dic
     )
 
 
-def test_registered_profile_outer_auto_keeps_op_level_priority_with_inner_direct(profile_dict, monkeypatch):
+@pytest.mark.parametrize("attention_backend", ["auto", "FLASHINFER_MLA"])
+def test_registered_profile_outer_auto_keeps_op_level_priority_with_inner_direct(
+    profile_dict, monkeypatch, attention_backend
+):
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     profile_dict.update(model="nvidia/GLM-5.2-NVFP4", architecture="GlmMoeDsaForCausalLM")
     # Op-level priority uses a currently shipped op database; FPM0.25.1 pairs
     # are external inputs and do not establish op-level data availability.
-    profile_dict["deployments"][0].update(system="b200_sxm", tp=1, dp=8, moe_tp=1, moe_ep=8, backend_version="0.24.0")
+    profile_dict["deployments"][0].update(
+        system="b200_sxm", tp=1, dp=8, moe_tp=1, moe_ep=8, backend_version="0.24.0", attention_backend=attention_backend
+    )
+    specs = []
+    encode = engine.aisim_core.engine_spec_bincode_from_json
+
+    def record(value):
+        specs.append(json.loads(value)["engine"])
+        return encode(value)
+
+    monkeypatch.setattr(engine.aisim_core, "engine_spec_bincode_from_json", record)
     monkeypatch.setattr(engine, "_direct_fpm_spec_json", _fail_graph)
     model = RustForwardPassPerfModel.best_available(_request(profile_dict, "direct", estimation_mode="auto"))
     provenance = model.diagnostics()["provenance"]
     assert provenance["selected_estimation_mode"] == "op_level"
     assert provenance["selection_failures"] == []
     assert provenance["config"]["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+    if attention_backend == "FLASHINFER_MLA":
+        wire = specs[-1]
+        assert wire["extra"]["attention_backend"] == "flashinfer"
+        assert fpm_profile._quantization_from_engine_config(json.dumps(wire))["kvcache_quant_mode"] == "fp8"
 
 
-@pytest.mark.parametrize("options", [{"text_only": True}, {"unrecorded_quant_modes": ["fmha"]}])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"unrecorded_quant_modes": ["fmha"]},
+        {"unrecorded_quant_modes": ["comm"]},
+        {"text_only": True, "unrecorded_quant_modes": ["fmha"]},
+    ],
+)
 def test_profile_rejects_unsupported_fpm_options_at_canonical_and_compile_boundaries(profile_dict, options):
     config = _request(profile_dict, "direct")
     config["estimator_config"] = {"fpm_interpolation": {"method": "direct", **options}}
@@ -2722,7 +3063,7 @@ def test_linear_profile_memory_requires_recorded_dcp1(profile_memory, dcp):
             profile_memory(dcp_size=dcp)
 
 
-@pytest.mark.parametrize("profile_backend", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize("profile_backend", ["flashmla", "trtllm_mla", "FLASHINFER_MLA", "flashinfer"])
 @pytest.mark.parametrize("override", [None, "match", "conflict"])
 def test_profile_memory_wire_attention_identity(profile_dict, native_profile_config, profile_backend, override):
     from aisim_core.sdk.fpm_profile import _quantization_from_engine_config
@@ -2742,3 +3083,383 @@ def test_profile_memory_wire_attention_identity(profile_dict, native_profile_con
             assert wire["extra"]["attention_backend"] == profile_backend
         modes = _quantization_from_engine_config(json.dumps(wire))
         assert modes["kvcache_quant_mode"] == profile_dict["deployments"][0]["kv_cache_dtype"]
+
+
+@pytest.mark.parametrize("architecture", ["NemotronHForCausalLM", "NemotronH_Omni_Reasoning_V3"])
+@pytest.mark.parametrize("text_only", [False, True])
+def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
+    profile_dict, checkpoint_configs, monkeypatch, tmp_path, architecture, text_only
+):
+    profile_dict["architecture"] = architecture
+    profile_dict["deployments"][0]["system"] = "h200_sxm"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [architecture]}
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    monkeypatch.setattr(engine, "get_model", _fail_graph)
+    parquet = _write_external_profile_pair(profile_dict, tmp_path, decode_points=[(1, 1, 2.0), (1, 64, 8.3)])
+    request = _request(profile_dict)
+    controls = request["estimator_config"]["fpm_interpolation"]
+    controls.update(text_only=text_only, fpm_parquet_path=str(parquet))
+    model = RustForwardPassPerfModel.best_available(request)
+    try:
+        resolved = model.diagnostics()["provenance"]["config"]
+        assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+        # Linear interpolation at KV=32 gives 2 + (32 - 1) * (8.3 - 2) / (64 - 1) = 5.1 ms.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 32}}]
+        ) == pytest.approx(5.1)
+    finally:
+        model.close()
+    controls["method"] = "sol"
+    for entry_point in (RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available):
+        with pytest.raises(ValueError, match=r"SOL interpolation requires a supported roofline.*method='direct'"):
+            entry_point(request)
+
+
+def test_nemotron_shortcut_profile_has_no_sol_roofline(profile_dict, checkpoint_configs):
+    # The shortcut family is registered for fitted estimators only; it has no
+    # op graph, so auto must keep the profile on direct interpolation.
+    profile_dict["architecture"] = "Nemotron4ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    request = _request(profile_dict)
+    facts = json.loads(fpm_profile._validate_forward_pass_profile(json.dumps({**request, "pp": 1})))
+    assert facts["registered"] is True
+    assert facts["supports_sol"] is False
+    assert "method='direct'" in facts["unsupported_sol_reason"]
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForCausalLM",
+        "NemotronHForCausalLM",
+        "KimiK25ForConditionalGeneration",
+        "KimiK3ForConditionalGeneration",
+    ],
+)
+@pytest.mark.parametrize("mode", ["op_level", "auto"])
+def test_registered_profile_without_sol_keeps_op_level_candidate(
+    profile_dict, checkpoint_configs, monkeypatch, architecture, mode
+):
+    profile_dict["architecture"] = architecture
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [architecture]}
+    attempts = []
+
+    def unavailable(*args, **kwargs):
+        attempts.append(kwargs["forward_model"])
+        raise RuntimeError("synthetic op database unavailable after compilation was selected")
+
+    monkeypatch.setattr(engine, "compile_engine", unavailable)
+    request = _request(profile_dict, estimation_mode=mode, fallback_policy="deny")
+    resolved = _normalize(request)
+    assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+    if mode == "op_level":
+        with pytest.raises(ValueError, match="synthetic op database unavailable"):
+            RustForwardPassPerfModel.best_available(request)
+        assert attempts == ["op_level"]
+    else:
+        model = RustForwardPassPerfModel.best_available(request)
+        assert attempts == ["op_level", "fpm"]
+        assert model.diagnostics()["provenance"]["selected_estimation_mode"] == "fpm_regression"
+        model.close()
+    request["estimator_config"]["fpm_interpolation"]["method"] = "sol"
+    resolved = _normalize(request)
+    assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "sol"
+    assert _normalize(json.loads(json.dumps(resolved))) == resolved
+    attempts.clear()
+    message = "synthetic op database unavailable" if mode == "op_level" else "SOL interpolation requires"
+    with pytest.raises(ValueError, match=message):
+        RustForwardPassPerfModel.best_available(request)
+    assert attempts == ["op_level"]
+    request["estimation_mode"] = "fpm_interpolation"
+    with pytest.raises(ValueError, match="SOL interpolation requires"):
+        _normalize(request)
+
+
+@pytest.mark.parametrize(
+    "recorded,expected", [(["auto", "float32"], "float32"), (["float32", "bfloat16"], None), (["float32", None], None)]
+)
+@pytest.mark.parametrize("kind", ["collection", "finalized"])
+def test_kda_effective_recurrent_dtype_requires_unanimous_evidence(profile_dict, recorded, expected, kind):
+    resources = profile_dict["deployments"][0]["resources"]
+    for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+        resources.pop(key)
+    runtime = json.loads(
+        (Path(__file__).parents[3] / "collector/fpm_forward/runtime/vllm-kimi-k31.example.json").read_text()
+    )["runtime"]
+    evidence = [
+        {"runtime": runtime, "runtime_settings": {"cache_config": {"mamba_ssm_cache_dtype": dtype}}}
+        for dtype in recorded
+    ]
+    if kind == "collection":
+        provenance = {
+            "source": "bound_collection_phases",
+            "phases": dict(zip(("prefill", "decode"), evidence, strict=True)),
+        }
+    else:
+        provenance = {
+            "cell_observations": [
+                {"runtime_memory": {"provenance": json.dumps({**item, "rank_capacities": [{"phase": phase}]})}}
+                for phase, item in zip(("prefill", "decode"), evidence, strict=True)
+            ]
+        }
+    resources["runtime_memory"] = {
+        "kv_cache_bytes": 1024,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": 4096,
+        "provenance": json.dumps(provenance),
+    }
+    deployment = load_fpm_profile(profile_dict).deployments[0]
+    assert fpm_profile._fpm_kda_state_dtype(deployment) == expected
+
+
+@pytest.mark.parametrize(
+    "role, phases, method, bound",
+    [
+        (None, ["prefill"], "direct", (None, None)),
+        ("aggregated", ["prefill"], "direct", (None, None)),
+        ("aggregated", ["decode"], "direct", (None, None)),
+        ("aggregated", ["other"], "direct", (None, None)),
+        ("aggregated", ["decode", "prefill"], "sol", ("float32", "float32")),
+        ("prefill", ["prefill"], "sol", ("float32", None)),
+        ("decode", ["decode"], "sol", (None, "float32")),
+        ("decode", ["prefill"], "direct", (None, None)),
+    ],
+)
+@pytest.mark.parametrize("evidence_shape", ["bound", "finalized", "finalized-combined"])
+def test_bound_kda_state_requires_the_deployments_phases(
+    profile_dict, checkpoint_configs, role, phases, method, bound, evidence_shape
+):
+    profile_dict["architecture"] = "KimiK31ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    deployment = profile_dict["deployments"][0]
+    if role:
+        deployment["worker_type"] = role
+    resources = deployment["resources"]
+    for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+        resources.pop(key)
+    settings = {"cache_config": {"mamba_cache_dtype": "bfloat16", "mamba_ssm_cache_dtype": "float32"}}
+    evidence = {
+        "source": "bound_collection_phases",
+        "phases": {phase: {"runtime_settings": settings} for phase in phases},
+    }
+    if evidence_shape.startswith("finalized"):
+        groups = [[phase] for phase in phases] if evidence_shape == "finalized" else [phases]
+        evidence = {
+            "cell_observations": [
+                {
+                    "runtime_memory": {
+                        "provenance": json.dumps(
+                            {
+                                "runtime_settings": settings,
+                                "rank_capacities": [{"phase": phase, "dp_rank": 0, "tp_rank": 0} for phase in group],
+                            }
+                        )
+                    }
+                }
+                for group in groups
+            ]
+        }
+    resources["runtime_memory"] = {
+        "kv_cache_bytes": 1024,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": 4096,
+        "provenance": json.dumps(evidence),
+    }
+    request = _request(profile_dict, worker_type=role or "aggregated")
+    assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == method
+    context, generation = {}, {}
+    spec = {"context_ops": [{"Kda": context}], "generation_ops": [{"Kda": generation}]}
+    engine._bind_fpm_kda_state_dtype(spec, load_fpm_profile(profile_dict).deployments[0])
+    assert (context["recurrent_state_dtype"], generation["recurrent_state_dtype"]) == bound
+
+
+@pytest.mark.parametrize("identity", ["audited", "absent", "version", "source_revision", "source_files"])
+@pytest.mark.parametrize("auto_field", ["mamba_ssm_cache_dtype", "mamba_cache_dtype"])
+def test_kda_auto_state_requires_runtime_identity_not_profile_version(
+    profile_dict, checkpoint_configs, identity, auto_field
+):
+    from collector.fpm_forward.runtime_k31 import VERSION
+
+    profile_dict["architecture"] = "KimiK31ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    deployment = profile_dict["deployments"][0]
+    deployment["backend_version"] = VERSION
+    resources = deployment["resources"]
+    for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+        resources.pop(key)
+    runtime = json.loads(
+        (Path(__file__).parents[3] / "collector/fpm_forward/runtime/vllm-kimi-k31.example.json").read_text()
+    )["runtime"]
+    if identity == "version":
+        runtime["version"] = "0.0.0+unaudited"
+    elif identity == "source_revision":
+        runtime["source_revision"] = "0" * 64
+    elif identity == "source_files":
+        runtime["source_files"]["vllm/model_executor/models/config.py"] = "0" * 64
+    cache = {"mamba_cache_dtype": "bfloat16", "mamba_ssm_cache_dtype": "float32", auto_field: "auto"}
+    evidence = {"runtime_settings": {"model_config": {"dtype": "torch.bfloat16"}, "cache_config": cache}}
+    if identity != "absent":
+        evidence["runtime"] = runtime
+    resources["runtime_memory"] = {
+        "kv_cache_bytes": 1024,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": 4096,
+        "provenance": json.dumps(evidence),
+    }
+    request = _request(profile_dict)
+    request["backend_version"] = VERSION
+    facts = json.loads(fpm_profile._validate_forward_pass_profile(json.dumps({**request, "pp": 1})))
+    assert facts["supports_sol"] is (identity == "audited")
+    assert facts["supports_sol_state"] is (identity == "audited" or auto_field == "mamba_cache_dtype")
+    assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == (
+        "sol" if identity == "audited" else "direct"
+    )
+
+
+@pytest.mark.parametrize("mode", ["op_level", "auto", "fpm_interpolation"])
+def test_explicit_sol_with_unsupported_convolution_only_restricts_fpm(
+    profile_dict, checkpoint_configs, monkeypatch, mode
+):
+    profile_dict["architecture"] = "KimiK31ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    resources = profile_dict["deployments"][0]["resources"]
+    for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+        resources.pop(key)
+    resources["runtime_memory"] = {
+        "kv_cache_bytes": 1024,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": 4096,
+        "provenance": json.dumps(
+            {"runtime_settings": {"cache_config": {"mamba_cache_dtype": "float32", "mamba_ssm_cache_dtype": "float32"}}}
+        ),
+    }
+    request = _request(profile_dict, "sol", estimation_mode=mode)
+    if mode == "fpm_interpolation":
+        with pytest.raises(ValueError, match="K3.1 SOL does not support FP32 convolution state"):
+            _normalize(request)
+        return
+    resolved = _normalize(request)
+    assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "sol"
+    assert _normalize(json.loads(json.dumps(resolved))) == resolved
+    attempts = []
+
+    def unavailable(*args, **kwargs):
+        attempts.append(kwargs["forward_model"])
+        raise RuntimeError("synthetic op database unavailable")
+
+    monkeypatch.setattr(engine, "compile_engine", unavailable)
+    message = "synthetic op database unavailable" if mode == "op_level" else "FP32 convolution state"
+    with pytest.raises(ValueError, match=message):
+        RustForwardPassPerfModel.best_available(request)
+    assert attempts == ["op_level"]
+
+
+def test_op_level_sol_database_does_not_validate_unused_auto_direct(profile_dict, checkpoint_configs, monkeypatch):
+    profile_dict["architecture"] = "Qwen3_5MoeForCausalLM"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    attempts = []
+
+    def unavailable(*args, **kwargs):
+        attempts.append(kwargs["forward_model"])
+        raise RuntimeError("synthetic op-level compiler reached")
+
+    monkeypatch.setattr(engine, "compile_engine", unavailable)
+    request = _request(profile_dict, estimation_mode="op_level", fallback_policy="deny", database_mode="SOL")
+    resolved = _normalize(request)
+    assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+    assert _normalize(resolved) == resolved
+    with pytest.raises(ValueError, match="synthetic op-level compiler reached"):
+        RustForwardPassPerfModel.best_available(request)
+    assert attempts == ["op_level"]
+    with pytest.raises(ValueError, match="synthetic op-level compiler reached"):
+        RustForwardPassPerfModel.best_available(resolved)
+    assert attempts == ["op_level", "op_level"]
+    request["estimation_mode"] = "fpm_interpolation"
+    for method in ("auto", "direct"):
+        request["estimator_config"]["fpm_interpolation"]["method"] = method
+        with pytest.raises(ValueError, match="direct FPM interpolation requires database_mode='SILICON'"):
+            _normalize(request)
+
+
+def test_auto_direct_invalid_database_does_not_fall_back_to_regression(profile_dict):
+    # An unregistered architecture skips op-level. Auto must propagate the
+    # direct candidate's configuration error instead of returning regression.
+    request = _request(profile_dict, database_mode="SOL", estimation_mode="auto")
+    with pytest.raises(ValueError, match="direct FPM interpolation requires database_mode='SILICON'"):
+        RustForwardPassPerfModel.best_available(request)
+
+
+def test_profile_eligibility_keeps_hub_source_when_alias_resolution_creates_local_shadow(
+    profile_dict, tmp_path, monkeypatch
+):
+    import io
+
+    monkeypatch.chdir(tmp_path)
+    profile_dict["model_revision"] = "release-candidate"
+    local = tmp_path / profile_dict["model"]
+
+    def resolve(request, **kwargs):
+        local.mkdir(parents=True)
+        (local / "config.json").write_text(json.dumps({"architectures": ["DifferentLocalDecoder"]}))
+        return io.BytesIO(json.dumps({"sha": PROFILE_REVISION}).encode())
+
+    monkeypatch.setattr(utils.urllib.request, "urlopen", resolve)
+    resolved = _normalize(_request(profile_dict, "direct"))
+    assert resolved["fpm_profile"]["model_revision"] == PROFILE_REVISION
+    assert resolved["fpm_profile"]["architecture"] == "UnregisteredDecoderForCausalLM"
+
+
+def test_profile_alias_is_resolved_once_and_persisted_before_eligibility(profile_dict, checkpoint_configs, monkeypatch):
+    import io
+
+    profile_dict["model_revision"] = "release-candidate"
+    commits = iter(["a" * 40, "b" * 40])
+    resolutions = []
+    reads = []
+
+    def hub_info(request, **kwargs):
+        resolutions.append(request.full_url)
+        return io.BytesIO(json.dumps({"sha": next(commits)}).encode())
+
+    monkeypatch.setattr(utils.urllib.request, "urlopen", hub_info)
+
+    def download(model, filename, *, revision, raise_on_404=True):
+        reads.append((filename, revision))
+        if filename != "config.json":
+            return None
+        decoder = copy.deepcopy(checkpoint_configs[model])
+        if revision == "b" * 40:
+            return {"architectures": ["Qwen3VLForConditionalGeneration"], "text_config": {**_DECODER_FIELDS, **decoder}}
+        return decoder
+
+    monkeypatch.setattr(utils, "_download_hf_json", download)
+    request = _request(profile_dict)
+    request["estimator_config"]["fpm_interpolation"]["text_only"] = True
+    resolved = _normalize(request)
+    assert reads == [("config.json", "a" * 40)]
+    assert resolved["fpm_checkpoint_source"] == profile_dict["model"]
+    assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+    assert resolved["fpm_profile"]["model_revision"] == "a" * 40
+    assert _normalize(resolved) == resolved
+    utils._load_model_config_from_model_path(
+        profile_dict["model"], model_revision=resolved["fpm_profile"]["model_revision"]
+    )
+    assert len(resolutions) == 1
+    assert resolutions[0].endswith("/revision/release-candidate")
+    # A fresh request observes an advancing alias; it cannot reuse commit A's
+    # cached eligibility metadata under the alias with B's sidecars.
+    second = _normalize(request)
+    assert reads[-1] == ("config.json", "b" * 40)
+    assert second["estimator_config"]["fpm_interpolation"]["method"] == "sol"
+    assert second["fpm_profile"]["model_revision"] == "b" * 40
+    utils._load_model_config_from_model_path(
+        profile_dict["model"], model_revision=second["fpm_profile"]["model_revision"]
+    )
+    assert len(resolutions) == 2
+    assert reads == [
+        ("config.json", "a" * 40),
+        ("hf_quant_config.json", "a" * 40),
+        ("config.json", "b" * 40),
+        ("hf_quant_config.json", "b" * 40),
+    ]

@@ -18,6 +18,23 @@ from scripts.e2e_accuracy.simulation_features import build as build_features
 from scripts.release.package_identity import runtime_module
 
 
+LEGACY_PROBE = object()
+
+
+def probe_path(probe, version, hardware):
+    """A relative operation-table path from an ``op_data_probe`` template over ``{version}`` and ``{hardware}``."""
+    message = "op_data_probe must be a relative path template over {version} and {hardware}"
+    if not isinstance(probe, str):
+        raise ValueError(message)
+    try:
+        relative = probe.format(version=version, hardware=hardware)
+    except (KeyError, IndexError, ValueError, AttributeError) as exc:
+        raise ValueError(message) from exc
+    if not relative or relative.startswith("/") or "\\" in relative or ".." in relative.split("/"):
+        raise ValueError(message)
+    return relative
+
+
 def _op_data_root():
     """Where the evaluated wheel reads operation tables.
 
@@ -49,6 +66,10 @@ def predict(config_path, output):
     engine = config["engine"]
     pinned = config.pop("prediction_database_version", None)
     host_cpu = config.pop("serving_host_cpu", None)
+    # The early availability probe names one operation table. Without this key it is the reviewed B300 GLM/Qwen3.5
+    # table; a config for another model or system names its own (``{version}``, ``{hardware}``), or null for none, and
+    # then unavailable data surfaces from the replay itself.
+    probe = config.pop("op_data_probe", LEGACY_PROBE)
     version = pinned or database.get_latest_database_version(system=engine["hardware"], backend=engine["backend"])
     if not version:
         return {"outcome": "unsupported", "reason": "database_unavailable"}
@@ -58,18 +79,23 @@ def predict(config_path, output):
         # coordinate; this process serves one prediction, so the opt-in reaches nothing else.
         os.environ["AIC_ALLOW_UNLISTED_VERSIONS"] = "1"
     engine["backend_version"] = version
-    try:
-        data_root = _op_data_root()
-    except ImportError:
-        return {"outcome": "unsupported", "reason": "database_unavailable", "prediction_backend_version": version}
-    relative = (
-        f"b300_sxm/sparse_attention/sglang/{version}/dsa_generation_module_perf.parquet"
-        if engine["backend"] == "sglang"
-        else f"b300_sxm/attention/vllm/{version}/context_attention_perf.parquet"
-    )
-    data_file = data_root / relative
-    if not data_file.is_file():
-        return {"outcome": "unsupported", "reason": "database_unavailable", "prediction_backend_version": version}
+    relative = data_file = None
+    if probe is not None:
+        try:
+            data_root = _op_data_root()
+        except ImportError:
+            return {"outcome": "unsupported", "reason": "database_unavailable", "prediction_backend_version": version}
+        if probe is LEGACY_PROBE:
+            relative = (
+                f"b300_sxm/sparse_attention/sglang/{version}/dsa_generation_module_perf.parquet"
+                if engine["backend"] == "sglang"
+                else f"b300_sxm/attention/vllm/{version}/context_attention_perf.parquet"
+            )
+        else:
+            relative = probe_path(probe, version, engine["hardware"])
+        data_file = data_root / relative
+        if not data_file.is_file():
+            return {"outcome": "unsupported", "reason": "database_unavailable", "prediction_backend_version": version}
     parsed = api.CorePredictionConfig.model_validate(config)
     # AgentX replays real chat requests: apply the measured serving-path CPU overhead where the wheel has it, only
     # when the operator stated the serving nodes' host CPU (no receipt records it; the SKU does not determine it).
@@ -79,6 +105,13 @@ def predict(config_path, output):
         and "cpu_overhead_host_cpu" in inspect.signature(compiler.prediction_to_replay_spec).parameters
         else {}
     )
+    if host_cpu is not None and not overhead:
+        # An older wheel would drop the CPU model and replay without any host cost, silently.
+        return {
+            "outcome": "unsupported",
+            "reason": "host_cost_lookup_unavailable",
+            "prediction_backend_version": version,
+        }
     spec = compiler.prediction_to_replay_spec(parsed, **overhead)
     factory = api.EngineReplayRunnerFactory()
     try:
@@ -90,7 +123,26 @@ def predict(config_path, output):
             "prediction_backend_version": version,
         }
     (output / "resolved-config.json").write_text(json.dumps(parsed.model_dump(mode="json"), allow_nan=False))
-    (output / "compiled-replay.json").write_text(json.dumps(asdict(spec), allow_nan=False))
+    compiled = asdict(spec)
+    (output / "compiled-replay.json").write_text(json.dumps(compiled, allow_nan=False))
+    host_cost = None
+    if host_cpu is not None:
+        # The lookup fills only what the config leaves unset, and returns the deployment unchanged when nothing was
+        # measured for this exact (backend, version, endpoint, system, CPU model, tokenizer). Without a tokenization
+        # stage in the replay (the config's or the lookup's) the point would score with no host cost at all.
+        stage = compiled["backend_deployment"].get("tokenization")
+        if stage is None:
+            return {"outcome": "unsupported", "reason": "host_cost_unavailable", "prediction_backend_version": version}
+        host_cost = {
+            "serving_host_cpu": host_cpu,
+            "from_lookup": [
+                name
+                for name in ("tokenization", "extra_cpu_overhead")
+                if engine.get(name) is None and compiled["backend_deployment"].get(name) is not None
+            ],
+            "tokenization": stage,
+            "extra_cpu_overhead": compiled["backend_deployment"].get("extra_cpu_overhead"),
+        }
     context_path = output / "feature-context.json"
     context = json.loads(context_path.read_text()) if context_path.exists() else None
     architecture, dspark_architectures = None, None
@@ -127,7 +179,7 @@ def predict(config_path, output):
     (output / "dashboard.json").write_text(json.dumps(payload, allow_nan=False))
     op_data = (
         [{"file": relative, "sha256": hashlib.sha256(data_file.read_bytes()).hexdigest()}]
-        if data_file.is_file()
+        if data_file is not None and data_file.is_file()
         else []
     )
     return {
@@ -136,6 +188,7 @@ def predict(config_path, output):
         "prediction_backend_version": version,
         "wall_seconds": time.monotonic() - started,
         "op_data": op_data,
+        **({} if host_cost is None else {"host_cost": host_cost}),
     }
 
 

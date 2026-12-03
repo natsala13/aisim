@@ -57,7 +57,7 @@ ai-dynamo/aisim#435; this skill does not widen them.
 - The library on this branch has no publish function (`aisim data fetch` only downloads and verifies selected
   dataset files, see `docs/reference/cli.md`; it never uploads). Stop at the
   validated local bundle plus the gate output and give the user the exact upload step; upload only
-  with explicit authorization, using their existing `huggingface-cli login` or `HF_TOKEN`
+  with explicit authorization, using their existing `hf auth login` or `HF_TOKEN`
   (never print or store it).
 - Promotion (internal to public) is a path-identical copy of selected configuration directories after
   the same validator passes, redaction is applied, the public catalog is regenerated and a maintainer

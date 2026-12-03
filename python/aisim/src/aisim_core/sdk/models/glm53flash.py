@@ -435,6 +435,16 @@ class Glm53FlashModel(BaseModel):
     def get_kvcache_bytes_per_sequence(self, seq_len: int) -> float:
         return sum(core.glm53_cache_bytes(spec, seq_len) for spec in self._cache_specs)
 
+    def get_kvcache_rank_bytes_per_token(self) -> float:
+        """Token-linear sparse-MLA latent KV plus amortized pooled index-key bytes.
+
+        Excludes fixed per-request KDA recurrent/conv state and index-pool tail
+        buffers; matches the conservative slope used by
+        :meth:`get_kvcache_batch_capacity`.
+        """
+        pool = self.extra_params.index_kpool
+        return (self.get_kvcache_bytes_per_sequence(pool) - self.get_kvcache_bytes_per_sequence(0)) / pool
+
     def get_kvcache_max_tokens(self, kv_budget_bytes: float) -> int:
         return self._binary_search_kvcache_max_tokens(kv_budget_bytes)
 
@@ -442,5 +452,5 @@ class Glm53FlashModel(BaseModel):
         # Reserve one fixed recurrent/tail state for every active scheduler
         # slot before budgeting the global token pool's conservative slope.
         fixed = self.get_kvcache_bytes_per_sequence(0)
-        slope = (self.get_kvcache_bytes_per_sequence(4) - fixed) / 4
+        slope = self.get_kvcache_rank_bytes_per_token()
         return max(0, int((kv_budget_bytes - max_batch_size * fixed) // slope))

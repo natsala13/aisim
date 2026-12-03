@@ -22,6 +22,7 @@ from .test_fpm_cpu_affinity import _snapshot
 from .test_fpm_profile_collection import _argv, _plan, _profile, no_models_or_timing_data  # noqa: F401
 from .test_fpm_runner import _native_payload
 from .test_fpm_runtime_memory import _initialized
+from .test_fpm_runtime_probe import shared_private_delivery_root  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -127,7 +128,7 @@ class _SyntheticSlurm:
         )
         monkeypatch.setattr(observer, "_offloader_type", lambda: "vllm.model_executor.offloader.base.NoopOffloader")
 
-    def command(self, args, **_kwargs):
+    def command(self, args, *, stdin_text=None, **_kwargs):
         with self.lock:
             self.commands.append(args)
             if args[0] == "scontrol":
@@ -153,6 +154,16 @@ class _SyntheticSlurm:
             assert raw.name == f"node{rank:04d}"
             assert "FPM_MASTER_ADDR=node-a" in args
             command = args[args.index("/usr/bin/env") + 6 :]
+            worker_env = json.loads(stdin_text)
+            assert worker_env == {"PYTHONPATH": "/site-plugins"}
+            bootstrap, _ = runner._worker_command([], worker_env)
+            assert command[: len(bootstrap)] == bootstrap
+            command = command[len(bootstrap) :]
+            if command[:2] == ["bash", "-c"]:
+                assert command[3] == "fpm-attempt-provenance"
+                assert "source /tmp/fpm-bench/collector-runtime-env.sh" in command[2]
+                assert (stage / "collector-runtime-env.sh").is_file()
+                command = command[4:]
             if command[:2] == ["python3", "-c"]:
                 # Interpret the actual preparation program with the Pyxis /results mount mapped locally.
                 with self.patch.context() as patch:
@@ -179,7 +190,7 @@ class _SyntheticSlurm:
                     str(startup),
                     str(stage / "fpm_env.sh"),
                 ],
-                env={**os.environ, "FPM_NODE_RANK": str(rank), "FPM_MASTER_ADDR": "node-a"},
+                env={**os.environ, **worker_env, "FPM_NODE_RANK": str(rank), "FPM_MASTER_ADDR": "node-a"},
                 capture_output=True,
                 text=True,
                 check=True,
@@ -193,7 +204,8 @@ class _SyntheticSlurm:
             assert "--compilation-config" not in launch and "fpm_points.json" not in {p.name for p in stage.iterdir()}
             runtime = (stage / "fpm_exec.sh").read_text()
             assert "collector-runtime-env.sh" in runtime and 'export PYTHONPATH="${workdir}' in runtime
-            cell = next(cell for cell in self.plan.cells if cell.cell_id == raw.parent.parent.name)
+            provenance = json.loads((raw / runner.COLLECTOR_PROVENANCE_FILENAME).read_bytes())
+            cell = next(cell for cell in self.plan.cells if cell.cell_id == provenance["cell_id"])
             self.executed.append((cell.workload_kind, rank))
             self.sequence += 1
             step = f"1234.{self.sequence}"

@@ -36,11 +36,15 @@ either measurement source can train a **gradient-boosted decision tree
 
 | Route | Measurements and model | Execution path |
 | --- | --- | --- |
-| **Self-benchmarking → direct interpolation** | Controlled engine measurements form a timing table queried by interpolation. No regression training is needed. | The guided `onboard` commands plan, collect and validate supported Dynamo self-benchmarks. |
+| **Self-benchmarking → direct interpolation** | Controlled engine measurements form a timing table queried by interpolation. No regression training is needed. | The guided `onboard` commands plan, collect and validate supported Dynamo self-benchmarks. An SGLang self-benchmark runs the collector entry point that those commands wrap; see [Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector). |
 | **End-to-end offline profiling → GBDT** | Native FPM capture records engine iterations while your own workload runs on your deployment. Train a GBDT from those observations. | Use the [collection and GBDT chapter](e2e-gbdt.md) with standalone validation/preparation helpers, the trainer and the performance-model SDK. |
 
 The GBDT route covers aggregated and separate prefill/decode capture for vLLM and
-SGLang, with backend-specific qualification boundaries. Use your own cluster tools
+SGLang, with backend-specific qualification boundaries. [TRT-LLM](native-trtllm-setup.md)
+uses the same capture, training and evaluation steps, with TRT-LLM's iteration
+timer as the label. The capture checks and scores recorded for it come from one
+pinned Blackwell deployment.
+Replay with a TRT-LLM model has not been run. Use your own cluster tools
 or start from completed captures; no particular cluster service is required. Native
 FPM capture supplies these measurements; per-request data hooks are a future
 extension. The `onboard` collection, import and finalization commands operate on
@@ -50,7 +54,8 @@ If matching measurements already exist, reuse their verified data and provenance
 instead of collecting again. Both routes require the measured deployment's
 identity and resource metadata: timing data alone does not establish serving
 memory capacity. The [examples](examples.md) cover importing an existing Kimi
-profile, collecting a new MiniMax profile, and native FPM capture for GBDT training.
+profile, collecting a new MiniMax profile, collecting a Qwen3 profile from SGLang,
+and native FPM capture for GBDT training.
 
 ### Choose a learned-model workflow
 
@@ -114,7 +119,7 @@ For online learning from per-iteration telemetry, continue with
 | Area | Current support and boundary |
 | --- | --- |
 | End-to-end offline profiling | [Manual collection and training](e2e-gbdt.md) using your deployment tools or completed native captures; see the [native collection examples](examples.md#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers). Capture integrity, required-store coverage and measured accuracy are separate checks. |
-| Self-benchmark backend | vLLM configurations that pass model/runtime qualification. SGLang and TensorRT-LLM are not supported by this guided collection workflow yet; this does not describe their broader AISim modeling support. |
+| Self-benchmark backend | vLLM configurations that pass model/runtime qualification, through the guided `onboard` commands. SGLang 0.5.22 and 0.5.23 through the collector entry point only ([Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)): each cell runs on one node and measures no power, and the guided request, repeatability validation, runtime probe, memory finalization and Replay validation do not accept SGLang yet. TensorRT-LLM is not supported by this collection workflow yet. Neither statement describes the broader AISim modeling support of these backends. |
 | Model metadata | A local pinned `config.json` or an existing FPM profile. Direct interpolation can use a verified architecture without a registered analytical class. New architectures may need benchmark state preparation, measurement hooks or an audited resource-observation adapter. |
 | Parallelism | Whole-pass timing can capture intra-iteration computation and communication. Exact topology/resource identity and query coverage remain required; see [current guided CLI coverage](implementation.md#parallelism-support-and-guided-cli-coverage) for collection automation limits. |
 | Self-benchmark serving roles | Aggregated workers collect both prefill and decode. Prefill and decode can also be collected independently with separate accepted configurations. Their role exports must be composed separately for serving; `onboard validate-fpm` currently validates aggregated replay. |
@@ -285,7 +290,10 @@ Keep one session checkpoint and track every selected configuration independently
 An existing profile or capture still needs identity, resource and coverage review;
 it can skip new GPU collection when matching evidence is available. The
 [collection and GBDT chapter](e2e-gbdt.md) supplies that route's runnable commands,
-API explanations and formulas.
+API explanations and formulas. An SGLang self-benchmark follows the same stages
+with collector commands in place of the guided `onboard` commands named below;
+[Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)
+maps each stage.
 
 ### 1. Inspect the model and target
 

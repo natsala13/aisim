@@ -1,0 +1,16 @@
+{
+ "note": "Hashed when the receipts were copied, after the scoring. score_selfservice.py was edited after the scoring only to record more tool hashes; the other scoring tools were not edited in between.",
+ "sha256": {
+  "aisim/python/aisim/src/aisim_core/sdk/fpm_learned.py": "653ea3b2f07385b0d576c75d53cf84787d75f6b209d54e9dd109ca4026b79e52",
+  "rerun-agentx/score_selfservice.py": "0e9cb01e643de049b2d2cdbe36945b910176f62ec74a2b6045ef856ed78e14ae",
+  "rerun-agentx/stage_windows.py": "bf5f3f98f51a40690bf0d326074b213df8b577e381980767f285841793471c2e",
+  "rerun-agentx/select_after_smoke.py": "7c4a1db523399f218222464b42a52011af4d0b86789033889ec573bbaa9a4f96",
+  "rerun-agentx/after_idle.py": "17091bc9b4515ae02bbd55d916381d42192739894edc22b0189780131035ab04",
+  "rerun-agentx/after_idle_by_tier.py": "d9fd08cca346e84baaab9b4a5be3107bb830b214691418a074b64ac4f99f1fdd",
+  "rerun-agentx/label_bias.py": "f821923f9e89edc6386ce3fb37c40aa3c17f57801d333e7896d7812e4ab32613",
+  "rerun-agentx/results_tables.py": "6fda07c02654a039f122f16609dcd10687661183255caba8063be4618f91b526",
+  "rerun-agentx/compare_labels.py": "f70a2cb9c9c4b3977c3192754dc07bf7024729a64280f10017314b81992a71f7",
+  "rerun-agentx/first_chunk_example.py": "ce29a91e57f70b6d78e9a3032e5b6e37087cbdba113364813997d92d6b4ff6b8",
+  "rerun-agentx/build_iterlatency_evidence.py": "dfd398d0e5e128b051a9d3b7e0891947d52660210420369b70be41d606e95777"
+ }
+}

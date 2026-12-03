@@ -15,12 +15,15 @@ each example; replace deployment placeholders with inspected runtime facts.
 | --- | --- | --- |
 | [A: Kimi K3 TP8+DCP8](#example-a-onboard-the-collected-kimi-k3-tp8dcp8-profile) | An existing version-6 timing pair with retained resource provenance | CPU import, SDK query and Replay; no GPU collection |
 | [B: MiniMax-M2.7 TP4](#example-b-collect-a-minimax-m27-tp4-profile) | A pinned local model config and a prepared target runtime | Four-H200 aggregated collection, quality checks, memory finalization and Replay |
-| [C: Native P/D capture](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers) | Your instrumented vLLM or SGLang deployment and workload | Capture and check each role independently, with real KV transfer |
+| [C: Native P/D capture](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers) | Your instrumented vLLM, SGLang or TRT-LLM deployment and workload | Capture and check each role independently, with real KV transfer |
 | [D: Native aggregated capture](#example-d-collect-native-fpm-from-an-aggregated-worker) | Your aggregated deployment or completed native files | Shared capture requirements and a pinned SGLang worker recipe |
+| [E: SGLang self-benchmark](#example-e-collect-an-sglang-profile-with-the-collector) | A stock SGLang 0.5.22 or 0.5.23 image and a model the collector resolves | One-H200 collection with the collector entry point, pair check and SDK query; no guided `onboard` commands |
 
 For end-to-end offline profiling with your own workload, use the
 [E2E-to-GBDT walkthrough](e2e-gbdt.md). Examples C and D provide native capture
-settings for that route; Examples A and B use self-benchmark timing tables.
+settings for that route; Examples A, B and E use self-benchmark timing tables.
+For TRT-LLM, aggregated or P/D, the [TRT-LLM setup page](native-trtllm-setup.md)
+holds the launch commands and capture checks.
 
 The examples illustrate different supported routes. Their model, topology,
 runtime and memory values are not defaults for another deployment. Use separate
@@ -711,9 +714,18 @@ The result records completed replay separately from exact/interpolated/unsupport
 queries. A missing query stops execution; the partial report does not audit the
 remaining trace. The supplied file is replayed completely. See
 [AgentX scope and coverage results](implementation.md#validate-fpm-query-coverage-with-agentx-replay).
-This does not qualify unsupported grouped-cache P/D handoff or full multimodal
-execution. Independent prefill/decode plans must be composed separately where
-Replay supports their memory/transfer semantics.
+This does not qualify grouped-cache P/D handoff or full multimodal execution.
+Independent prefill/decode plans must be composed separately where Replay
+supports their memory/transfer semantics. For grouped caches, Replay supports
+P/D for a profile of vLLM 0.31.0, 0.32.0 or 0.33.0 whose groups all state
+`prefix_cacheable` and `transfer_bytes_per_block`. Use evidence for each group
+on the selected vLLM version. For GLM-5.3-Flash on vLLM 0.31.0 and 0.32.0,
+NIXL counters measured total transfer bytes per request across four TP ranks.
+The increase in mean bytes per rank for each additional full-attention block
+gives that group's value. The connector's region layout and cache geometry
+split the remaining bytes among the ring and state groups. See the
+[GLM transfer evidence](../../../benchmarks/evidence/nixl-pd-transfer-bytes-20261115/README.md)
+and [grouped caches](../../replay/engine/kv-cache.md#other-cache-modes).
 
 The generated synthetic examples preserve the same accepted profile, data root,
 worker width and strict direct-FPM selection:
@@ -751,7 +763,7 @@ artifact recovery or cleanup after interruption, follow
 ## Example C: collect native FPM with separate prefill and decode workers
 
 Use your own cluster, deployment tools and workload client. Start from a working
-vLLM or SGLang deployment with **real KV transfer**, then enable native capture
+vLLM, SGLang or TRT-LLM deployment with **real KV transfer**, then enable native capture
 on every relevant serving worker. A frontend or HTTP trace alone does not
 contain the engine measurements needed for training.
 
@@ -779,6 +791,7 @@ into a different serving role.
 | --- | --- |
 | vLLM | Verify its native instrumented scheduler is active on both roles. Record the actual connector and transfer settings. Decode admission can carry prefill work; account for trainer exclusions. |
 | SGLang | Enable forward-pass metrics and verify scheduled-prefill accounting. The pinned producer below needs its native counter correction. Use serial scheduling for this qualified timing path; give the roles separate GPUs and reachable KV-transfer endpoints. |
+| TRT-LLM | Keep serial scheduling on the PyTorch worker and check its labels against raw engine stats on both roles. Verify a completed request's NIXL transfer on every decode rank. The [TRT-LLM setup page](native-trtllm-setup.md) has the commands. |
 
 Before collecting your workload, complete a short request with multiple output
 tokens. Require native busy rows from both roles and evidence of completed KV
@@ -801,8 +814,8 @@ Replay support or resource capacity; retain those checks separately.
 
 An aggregated worker handles prefill and decode in one serving configuration.
 Use the same [capture and smoke checks](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers)
-with role `aggregated` and a persistent `aggregated/fpm` output prefix. Both
-vLLM and SGLang require verified native instrumentation. Keep pure-prefill,
+with role `aggregated` and a persistent `aggregated/fpm` output prefix. vLLM,
+SGLang and TRT-LLM all require verified native instrumentation. Keep pure-prefill,
 pure-decode and mixed observations under the original aggregated identity.
 
 Run your own workload and retain its session semantics, arrival schedule,
@@ -919,3 +932,195 @@ predictions requires separate native mixed-work measurements and a fitted mixed
 store. Successful collection does not establish publisher losslessness, model
 accuracy or SGLang Replay compatibility; follow the walkthrough's
 [consumer checks](e2e-gbdt.md#4-use-the-model-in-replay).
+
+## Example E: collect an SGLang profile with the collector
+
+This example collects a self-benchmark table from SGLang itself, for a dense
+model on one H200 GPU. The guided `onboard` commands accept vLLM only, so the
+example runs the collector entry point that `onboard collect-fpm` wraps. The six
+[workflow stages](README.md#workflow) still apply. The table shows what takes
+the place of each guided step of
+[Example B](#example-b-collect-a-minimax-m27-tp4-profile):
+
+| Stage | Guided vLLM route | SGLang |
+| --- | --- | --- |
+| 1–2. Inspect; choose the worker and limits | Fields of the `onboard init` request | Collector options and a stock SGLang 0.5.22 or 0.5.23 image |
+| 3. Profile | `onboard init`; a reviewed request and profile | No request or profile. The frozen collector plan records the model config and its hash |
+| 4. Plan | `onboard plan`; the `onboard collect-fpm` preview | The collector command with `--plan-only` |
+| 5. Collect and verify | `collect-fpm --execute --smoke`, then `--execute`; `validate-collection`; `finalize` | The collector command with `--smoke`, then without it; the pair check of B4. No repeatability validation and no memory finalization |
+| 6. Use | SDK query; `validate-fpm`; `validate-serving` | SDK query. No guided Replay or serving validation |
+
+Read [SGLang cells](../../../python/aisim/collector/README.md#sglang-cells)
+before planning. It names the cells a plan can hold (the tensor-parallel cells
+of a dense model, and the one-GPU, pure TP, TEP and DEP cells of an MoE model,
+each on one node), the options an SGLang plan requires and refuses, and the
+scope of the decode rows. Complete
+[environment setup](implementation.md#prepare-the-environment) first; its
+`onboard` checks are not needed here.
+
+### E1. Prepare the campaign
+
+Use a fresh absolute directory. The collector publishes into the systems tree
+that the SDK reads later, so create that tree with the packaged hardware file,
+as `onboard plan` does for a guided campaign:
+
+```bash
+export FPM_RUN=/absolute/new/path/qwen3-8b-h200-sglang
+export FPM_SGLANG_VERSION=0.5.23
+mkdir -p "$FPM_RUN/systems/data"
+cp "$(python -c 'from importlib.resources import files; print(files("aisim_core") / "systems" / "h200_sxm.yaml")')" \
+  "$FPM_RUN/systems/"
+cat > "$FPM_RUN/deployment.yaml" <<'YAML'
+K8sConfig:
+  k8s_namespace: REPLACE_WITH_EXISTING_NAMESPACE
+  k8s_image: REPLACE_WITH_STOCK_SGLANG_IMAGE
+  k8s_pvc_name: REPLACE_WITH_MODEL_PVC
+  k8s_pvc_mount_path: /models
+  k8s_model_path_in_pvc: REPLACE_WITH_RELATIVE_CHECKPOINT_DIRECTORY
+  k8s_hf_home: /tmp/hf-home
+YAML
+```
+
+`FPM_SGLANG_VERSION` is the SGLang release installed in the image and also the
+data label of the table. The pod refuses an installed release other than 0.5.22
+or 0.5.23 before the engine starts. The image needs no Dynamo worker.
+`k8s_hf_home` keeps cache directories out of
+[a shared model volume](../../../python/aisim/collector/README.md#a-shared-model-cache-volume).
+For an MoE model, read
+[MoE cells](../../../python/aisim/collector/README.md#moe-cells) first: its
+prompts are dataset text, which the pod fetches or reads from a file you supply.
+
+### E2. Freeze and inspect the plan
+
+```bash
+cd "$FPM_RUN"
+collect_args=(
+  --backend sglang
+  --model-path Qwen/Qwen3-8B --gpu h200_sxm --fpm-max-gpus 1
+  --fpm-prefill-cudagraph-policy runtime
+  --fpm-runtime-backend-version "$FPM_SGLANG_VERSION"
+  --fpm-backend-version "$FPM_SGLANG_VERSION"
+  --generator-config "$FPM_RUN/deployment.yaml"
+  --checkpoint-dir "$FPM_RUN/fpm-checkpoint"
+  --fpm-artifact-root "$FPM_RUN/fpm-artifacts"
+  --fpm-database-root "$FPM_RUN/systems/data"
+)
+python3 -m collector.fpm_forward "${collect_args[@]}" --plan-only
+```
+
+**Expected:** the command prints the frozen plan as JSON, with one prefill cell
+and one decode cell at TP 1, and launches nothing. Planning refuses an option
+SGLang cells do not take, such as `--fpm-model-profile`, an explicit capture
+list or `--fpm-measure-power`, and names it. The points of each cell are
+planned in the pod, from the limits and graph sizes the engine reports.
+
+This example was collected on Kubernetes. On Slurm, pass `--fpm-executor slurm`
+and `--fpm-slurm-container-image` in place of the Kubernetes image, inside your
+own allocation as for a
+[guided campaign](implementation.md#choose-the-collection-executor).
+
+### E3. Run smoke, then formal collection
+
+```bash
+python3 -m collector.fpm_forward "${collect_args[@]}" --smoke
+python3 -m collector.fpm_forward "${collect_args[@]}"
+```
+
+Smoke runs the first cell of each phase on a minimal grid and publishes no table.
+Before the formal run, require `passed` for `smoke.status` and for each cell in
+`fpm-checkpoint/fpm_forward_smoke.json`; this takes the place of the guided
+readiness report. Smoke and formal checkpoints and artifacts stay apart.
+
+The formal run collects the default grid and publishes only when every cell
+passed. On one H200 this example's smoke took about 9 minutes and its formal
+run about 32 minutes, for 5,179 prefill and 931 decode points. Inspect
+`fpm-checkpoint/fpm_forward.json` as in B3: both cells published and
+`skipped_first_publisher_wins` empty. The table is
+`$FPM_RUN/systems/data/h200_sxm/sglang/$FPM_SGLANG_VERSION/fpm_forward_perf.parquet`
+with its metadata file. Use a fresh `FPM_RUN` for another SGLang release or
+another variant of the same cell, and do not run two campaigns with the same
+cells in one namespace
+([reason](../../../python/aisim/collector/README.md#two-campaigns-in-one-namespace)).
+
+### E4. Inspect the published pair
+
+Run the pair inspection of
+[B4](#b4-inspect-the-published-pair) with this path:
+
+```bash
+export FPM_PARQUET="$FPM_RUN/systems/data/h200_sxm/sglang/$FPM_SGLANG_VERSION/fpm_forward_perf.parquet"
+```
+
+Expect `backend` `sglang`, `backend_version` equal to `FPM_SGLANG_VERSION`,
+metadata schema 7 and no power: an SGLang plan measures none. The
+`validate-collection` and `finalize` steps of B4 and B5 do not apply.
+Collection repeatability and runtime memory therefore remain unverified for an
+SGLang table; record them as open results.
+
+### E5. Check queries
+
+Query one measured point of each phase through the SDK. Without a guided
+profile, the identity is given directly:
+
+```bash
+python - <<'PY'
+import json
+import math
+import os
+from pathlib import Path
+import pyarrow.parquet as pq
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+root = Path(os.environ["FPM_RUN"])
+version = os.environ["FPM_SGLANG_VERSION"]
+config = ForwardPassPerfModelConfig(
+    model="Qwen/Qwen3-8B", system="h200_sxm", backend="sglang", backend_version=version,
+    worker_type="aggregated", tp=1, systems_paths=(str(root / "systems"),),
+    estimation_mode="fpm_interpolation", fallback_policy="deny",
+    estimator_config={"correction": {"enabled": False}},
+)
+pair = root / "systems/data/h200_sxm/sglang" / version / "fpm_forward_perf.parquet"
+rows = pq.read_table(pair).to_pylist()
+model = RustForwardPassPerfModel.best_available(config)
+try:
+    for phase in ("prefill", "decode"):
+        row = next(row for row in rows if row["workload_kind"] == phase)
+        scheduled = (
+            {"num_prefill_requests": row["batch_size"], "sum_prefill_tokens": row["total_prefill_tokens"],
+             "sum_prefill_kv_tokens": row["total_kv_read_tokens"]}
+            if phase == "prefill" else
+            {"num_decode_requests": row["batch_size"], "sum_decode_kv_tokens": row["total_kv_read_tokens"]}
+        )
+        latency = model.estimate_forward_pass_time_ms({"version": 1, "scheduled_requests": scheduled})
+        assert latency is not None and math.isclose(latency, row["latency_ms"], rel_tol=1e-9)
+        print(json.dumps({"phase": phase, "predicted_ms": latency, "measured_ms": row["latency_ms"]}))
+    (root / "estimator-provenance.json").write_text(json.dumps(model.diagnostics(), indent=2) + "\n")
+finally:
+    model.close()
+PY
+```
+
+A notice that `attention_lane_defaults.yaml` falls back to the packaged defaults
+is expected for this systems tree. A measured-point match validates the lookup
+path; it is not held-out accuracy evidence. `onboard validate-fpm` and
+`onboard validate-serving` do not accept an SGLang plan, so Replay coverage and
+matched serving accuracy are separate work.
+
+### Boundaries of an SGLang table
+
+The collector README states each of these where it applies:
+
+- **Decode rows** are those of the decode graph sizes SGLang chooses by itself,
+  which differ from the list AISim's generated SGLang serving deployment passes
+  ([SGLang cells](../../../python/aisim/collector/README.md#sglang-cells)).
+- **Prefill batch sizes.** The default grid collects prefill batches up to 4, as
+  for vLLM. A query above them is answered only when the table passes the
+  reader's batch check, which a small model can miss
+  ([Prefill batch sizes](../../../python/aisim/collector/README.md#prefill-batch-sizes)).
+- **KV cache precision.** Validation refuses a `bfloat16` cell when SGLang
+  stored another precision, and the cell then publishes no row
+  ([KV cache of a bfloat16 cell](../../../python/aisim/collector/README.md#kv-cache-of-a-bfloat16-cell)).
+- **MoE layouts.** SGLang itself refuses the pure TP cells of some FP8
+  checkpoints, and a DEP prefill cell can need `--fpm-gpu-memory-utilization`
+  ([refused pure TP cells](../../../python/aisim/collector/README.md#pure-tp-cells-that-sglang-refuses-to-build),
+  [DEP cells](../../../python/aisim/collector/README.md#dep-cells)).

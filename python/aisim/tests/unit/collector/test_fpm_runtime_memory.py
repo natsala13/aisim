@@ -9,6 +9,7 @@ import importlib.util
 import json
 import re
 import sys
+from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -1086,6 +1087,246 @@ def test_new_versions_observe_and_finalize_layer_strided_memory(tmp_path, monkey
     assert resolved["runtime_memory"]["kv_cache_bytes"] == 88 * 128
 
 
+@pytest.mark.parametrize(
+    "connector,layout,enabled,incompatible",
+    [
+        ("NixlPushConnector", "BLHNC", None, True),
+        ("NixlPushConnector", "BLHNC", True, True),
+        ("NixlPushConnector", "BLHNC", False, False),
+        ("NixlPushConnector", "BLHNC", 0, False),
+        ("NixlPushConnector", "BLHNC", "false", True),
+        ("NixlPushConnector", "LBNHC", True, False),
+        ("NixlPullConnector", "BLHNC", True, False),
+    ],
+)
+def test_detached_packed_push_compares_all_recorded_attention_backends(connector, layout, enabled, incompatible):
+    from aisim import _runtime
+
+    def observed(phase, backends):
+        worker = {
+            "kind": "worker",
+            "phase": phase,
+            "attention_backend": backends,
+            "cache": {"kv_cache_layout": layout},
+            "resolved_config": {
+                "kv_transfer_config": {
+                    "kv_connector": connector,
+                    "kv_buffer_device": "cuda",
+                    "kv_connector_extra_config": {} if enabled is None else {"enforce_handshake_compat": enabled},
+                }
+            },
+        }
+        return _runtime.GroupedPdObservation(phase, (json.dumps({"artifacts": [{"evidence": worker}]}), None, "auto"))
+
+    prefill = observed("prefill", ["FLASH_ATTN", "FLASHINFER"])
+    assert prefill.requirement(observed("decode", ["FLASHINFER", "FLASH_ATTN"])) is None
+    reason = prefill.requirement(observed("decode", ["FLASH_ATTN", "OTHER"]))
+    if incompatible:
+        assert "attention_backend" in reason
+    else:
+        assert reason is None
+
+
+def test_detached_grouped_model_uses_only_its_digest_bound_checkpoint(tmp_path):
+    from aisim import _runtime
+
+    checkpoint = tmp_path / "config.json"
+    checkpoint.write_text(
+        json.dumps({"model_type": "qwen2_vl", "text_config": {"num_attention_heads": 8, "hidden_size": 512}})
+    )
+    source = {
+        "launch": {
+            "model_config": {"path": str(checkpoint), "sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest()}
+        },
+        "runtime_settings": {"model_config": {"hf_overrides": {}}},
+    }
+    captured = (json.dumps(source), None, "auto")
+    _runtime.GroupedPdObservation("prefill", captured)
+    checkpoint.write_text("{}")
+    with pytest.raises(ValueError, match="checkpoint config digest"):
+        _runtime.GroupedPdObservation("prefill", captured)
+    # A complete saved HF config without class-changing overrides provides the effective geometry itself.
+    saved = json.loads(captured[0])
+    saved["runtime_settings"]["model_config"].update(
+        trust_remote_code=False,
+        hf_config={
+            "model_type": "qwen2_vl",
+            "text_config": {"model_type": "qwen2", "num_attention_heads": 8, "hidden_size": 512},
+        },
+    )
+    for remove_checkpoint in (False, True):
+        if remove_checkpoint:
+            checkpoint.unlink()
+        known = _runtime.GroupedPdObservation("prefill", (json.dumps(saved), None, "auto"))
+        for head_size in (64, 128):
+            peer = {"runtime_settings": {"model_config": {"model_arch_config": {"head_size": head_size}}}}
+            decode = _runtime.GroupedPdObservation("decode", (json.dumps(peer), None, "auto"))
+            reason = known.requirement(decode)
+            if head_size == 64:
+                assert reason is None
+            else:
+                assert "head_size" in reason
+    _runtime.GroupedPdObservation("prefill", captured)
+
+
+def test_grouped_pair_compares_physical_precision_labels():
+    from aisim import _runtime
+
+    evidence = ("{}", None, "auto")
+    row = ("bf16", "0.33.0", None, 2)
+    assert _runtime.grouped_observation_requirement(evidence, evidence, row, ("bfloat16", *row[1:]), 2) is None
+    assert "kv_cache_dtype" in _runtime.grouped_observation_requirement(evidence, evidence, row, ("fp8", *row[1:]), 2)
+
+
+def test_sparse_formal_finalization_still_binds_its_installed_version_and_rank_roster(tmp_path, monkeypatch):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    cell = _evidence(tmp_path, monkeypatch, version="0.32.0", initialized=_initialized_layer_strided)
+    resources = _resolve(cell, tmp_path, expected_backend_version="0.32.0")
+    saved = {}
+    _merge_resources([resources], saved, source_references=True, observation_format="source_references_v2")
+    assert saved["observation_provenance"] == "source_references_v2"
+    assert len(saved["worker_observation_digests"]) == 1
+    memory = saved["cell_observations"][0]["runtime_memory"]
+    portable = json.loads(memory["provenance"])
+    assert all(
+        not row["backends"] and row["kv_cache_layout"] is None for row in portable.get("worker_observations", [])
+    )
+    assert portable["worker_observations"]
+    captured = (json.dumps(saved), None, "auto")
+    recorded = ("bfloat16", "0.32.0", None, 4)
+    assert _runtime.grouped_observation_requirement(captured, captured, recorded, recorded, 2) is None
+    # Keep the receipt and its digest intact, changing only the caller's selected deployment.
+    other_version = ("bfloat16", "0.33.0", None, 4)
+    with pytest.raises(ValueError, match="vllm_version"):
+        _runtime.GroupedPdObservation("decode", captured, other_version, 2)
+    wrong_width = ("bfloat16", "0.32.0", None, 2)
+    with pytest.raises(ValueError, match="worker roster"):
+        _runtime.grouped_observation_requirement(captured, captured, wrong_width, wrong_width, 2)
+
+    legacy = {}
+    _merge_resources([resources], legacy, source_references=True, observation_format="source_references")
+    memory_copy = legacy["cell_observations"][0]["runtime_memory"]
+    archived = json.loads(memory_copy["provenance"])
+    # A v1 probe can store the original formal snapshot without its normalized settings.
+    # A finalized cell receipt separately requires its runtime settings and source references.
+    probe = {
+        "schema_version": "aisimulate-onboarding-runtime-probe/v1",
+        "checkpoint": "checkpoint",
+        "configuration": "tp2",
+        "observations_index": "observations.json",
+        "model_metadata": {},
+        "user_overrides": {},
+        "source_artifacts": [
+            {"path": name, "sha256": "0" * 64} for name in ("observations.json", "launch.json", "model-config.json")
+        ],
+        "observed_resources": {
+            "runtime_memory": {"kv_cache_bytes": memory_copy["kv_cache_bytes"]},
+            "cache_groups": legacy["cell_observations"][0]["cache_groups"],
+        },
+    }
+    snapshot = deepcopy(archived)
+    snapshot["resolved_config"].setdefault("cache_config", {})["kv_cache_layout"] = "HND"
+    for absent in (False, True):
+        record = dict(snapshot, runtime_settings=None)
+        if absent:
+            del record["runtime_settings"]
+        captured_legacy = (json.dumps({**probe, "nixl_observation": record}), None, "auto")
+        assert _runtime.grouped_observation_requirement(captured_legacy, captured_legacy, recorded, recorded, 2) is None
+    for settings in ("invalid", {"cache_config": "invalid"}):
+        malformed = (
+            json.dumps({**probe, "nixl_observation": {**snapshot, "runtime_settings": settings}}),
+            None,
+            "auto",
+        )
+        with pytest.raises(ValueError, match="runtime_settings"):
+            _runtime.grouped_observation_requirement(malformed, malformed, recorded, recorded, 2)
+    runtime_model = archived["runtime_settings"]["model_config"]
+    assert runtime_model["model"] == archived["resolved_config"]["model_config"]["model"]
+    del runtime_model["model"]
+    other_model = (json.dumps({"runtime_settings": {"model_config": {"model": "different"}}}), None, "auto")
+    memory_copy["provenance"] = json.dumps(archived)
+    assert "matching model" in _runtime.grouped_observation_requirement((json.dumps(legacy), None, "auto"), other_model)
+    runtime_model["model"] = "different"
+    memory_copy["provenance"] = json.dumps(archived)
+    with pytest.raises(ValueError, match="model conflicts"):
+        _runtime.observed_model_dtype(json.dumps(legacy))
+
+    # A formal collection may contain a separate measurement for each selected cell.
+    second = json.loads(json.dumps(resources))
+    other = json.loads(second["runtime_memory"]["provenance"])
+    other["cell_id"] += "-second"
+    second["runtime_memory"]["provenance"] = json.dumps(other)
+    multi = {}
+    _merge_resources([resources, second], multi, source_references=True)
+    assert _runtime.observed_model_dtype(json.dumps(multi))
+    for i in (0, 1):
+        damaged = json.loads(json.dumps(multi))
+        damaged["cell_observations"].pop(i)
+        for digest in multi["worker_observation_digests"]:
+            damaged["worker_observation_digests"] = [digest]
+            with pytest.raises(ValueError, match="worker roster"):
+                _runtime.observed_model_dtype(json.dumps(damaged))
+    with pytest.raises(ValueError, match="worker roster"):
+        _merge_resources([resources, resources], {}, source_references=True)
+
+    portable["artifacts"].reverse()
+    memory["provenance"] = json.dumps(portable)
+    assert _runtime.observed_model_dtype(json.dumps(saved))
+    for key in ("kind", "path", "sha256"):
+        edited = json.loads(json.dumps(portable))
+        worker = next(ref for ref in edited["artifacts"] if ref["kind"] == "worker")
+        scheduler = next(ref for ref in edited["artifacts"] if ref["kind"] == "scheduler")
+        worker[key], scheduler[key] = scheduler[key], worker[key]
+        memory["provenance"] = json.dumps(edited)
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(json.dumps(saved))
+    for key in ("backend_version", "rank_capacities", "artifacts"):
+        edited = json.loads(json.dumps(portable))
+        if key == "backend_version":
+            edited[key] = "0.33.0"
+            error = "vllm_version conflicts"
+        else:
+            edited[key].pop()
+            error = "worker roster"
+        memory["provenance"] = json.dumps(edited)
+        with pytest.raises(ValueError, match=error):
+            _runtime.observed_model_dtype(json.dumps(saved))
+
+
+def test_grouped_pair_checks_the_full_observed_version_only_for_the_prefix_enabled_role(tmp_path, monkeypatch):
+    from aisim.config.engine import GroupedObservationError, grouped_pd_pair_requirement
+    from aisim_core.fpm_profile import FpmDeploymentProfile
+
+    cell = _evidence(tmp_path, monkeypatch, version="0.33.0", initialized=_initialized_layer_strided)
+    resources = _resolve(cell, tmp_path, expected_backend_version="0.33.0")
+
+    def deployment(version):
+        worker = {"kind": "worker", "runtime": {"version": version}}
+        return FpmDeploymentProfile.model_validate(
+            {
+                **_profile()["deployments"][0],
+                "backend_version": "0.33.0",
+                "kv_cache_dtype": "bfloat16",
+                "resources": {
+                    **resources,
+                    "runtime_memory": {
+                        **resources["runtime_memory"],
+                        "runtime_framework_version": None,
+                        "provenance": json.dumps({"artifacts": [{"evidence": worker}]}),
+                    },
+                },
+            }
+        )
+
+    measured, unknown = deployment("0.33.0+cu130"), deployment(None)
+    for p, d, on in [(measured, unknown, (True, False)), (unknown, measured, (False, True))]:
+        with pytest.raises(GroupedObservationError, match=r"observed vllm_version .*0.33.0\+cu130"):
+            grouped_pd_pair_requirement(p, d, prefix_caching=on)
+        assert grouped_pd_pair_requirement(p, d, prefix_caching=on[::-1]) is None
+
+
 @pytest.mark.parametrize("backend", ["uva", "prefetch"])
 def test_active_weight_offload_is_observed_and_cannot_resolve(tmp_path, monkeypatch, backend):
     original = _initialized
@@ -1184,6 +1425,129 @@ def test_modelopt_nvfp4_allows_bfloat16_attention_and_shared_experts(tmp_path, m
     settings = json.loads(resources.runtime_memory.provenance)["runtime_settings"]
     assert settings["model_config"]["dtype"] == "torch.bfloat16"
     assert settings["quantization_config"]["quant_method"] == "NVFP4"
+
+
+def _kimi_k31_precision_evidence(backend):
+    # Independently authored identity facts, not a checkpoint or native cache
+    # fixture. This exercises precision intake only, not hybrid memory support.
+    cell = replace(
+        _cell(dp=2),
+        backend_policy=planner.BackendPolicy("native", {}, {}, aic_fields={"attention_backend": backend}),
+        weight_quantization="bfloat16",
+        gemm_quant_mode="bfloat16",
+        moe_quant_mode="w4a16_mxfp4",
+        fmha_quant_mode="bfloat16",
+    )
+    native = _vllm_config(tp=1, dp=2)
+    native.model_config.quantization = "mxfp4"
+    native.quant_config = _typed("vllm.model_executor.layers.quantization.mxfp4", "Mxfp4Config")
+    config = observer.resolved_config(native)
+    config["model_config"]["architectures"] = ["KimiK31ForConditionalGeneration"]
+    native_backend, cache_dtype = {
+        "flashmla": ("FLASHMLA_SPARSE", "fp8_ds_mla"),
+        "trtllm_mla": ("FLASHINFER_MLA_SPARSE", "fp8_e4m3"),
+    }[backend]
+    config["attention_config"] = {"backend": native_backend, "indexer_kv_dtype": "fp8"}
+    config["cache_config"]["cache_dtype"] = cache_dtype
+    return cell, {"kind": "scheduler", "resolved_config": config}
+
+
+def _validate_kimi_k31_precision(cell, payload):
+    return runtime_memory._validate_config(payload, cell, context=4096, tokens=1024, sequences=64, fraction=0.9)
+
+
+@pytest.mark.parametrize(
+    "backend,cache_dtype", [("flashmla", "fp8_ds_mla"), ("trtllm_mla", "fp8_e4m3"), ("trtllm_mla", "fp8")]
+)
+def test_kimi_k31_cache_precision_preserves_native_layout_without_attesting_moe_activations(backend, cache_dtype):
+    cell, payload = _kimi_k31_precision_evidence(backend)
+    payload["resolved_config"]["cache_config"]["cache_dtype"] = cache_dtype
+    config = payload["resolved_config"]
+    assert runtime_memory._resolved_cache_dtype(config, cell) == "fp8"
+    assert config["cache_config"]["cache_dtype"] == cache_dtype
+    assert config["quantization_config"] == {"type": "vllm.model_executor.layers.quantization.mxfp4.Mxfp4Config"}
+    with pytest.raises(ValueError, match="requires initialized MoE backend and activation evidence"):
+        _validate_kimi_k31_precision(cell, payload)
+
+
+@pytest.mark.parametrize("backend", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "architecture",
+        "missing_architecture",
+        "missing_attention",
+        "native_backend",
+        "indexer",
+        "public_backend",
+        "planned_kv",
+    ],
+)
+def test_kimi_k31_precision_requires_matching_observed_and_planned_identity(backend, change):
+    cell, payload = _kimi_k31_precision_evidence(backend)
+    from .test_k31_runtime_observations import _moe
+
+    cell = replace(cell, moe_quant_mode="w4a8_mxfp4_mxfp8_trtllm")
+    payload["initialized_moe"] = _moe()
+    _validate_kimi_k31_precision(cell, payload)  # Valid complete precision baseline.
+    config = payload["resolved_config"]
+    if change == "architecture":
+        config["model_config"]["architectures"] = ["KimiK3ForConditionalGeneration"]
+    elif change == "missing_architecture":
+        config["model_config"].pop("architectures")
+    elif change == "missing_attention":
+        config.pop("attention_config")
+    elif change == "native_backend":
+        config["attention_config"]["backend"] = "FLASH_ATTN"
+    elif change == "indexer":
+        config["attention_config"]["indexer_kv_dtype"] = "bf16"
+    elif change == "public_backend":
+        cell = replace(cell, backend_policy=planner.BackendPolicy("auto", {}, {}))
+    else:
+        cell = replace(cell, kv_cache_dtype="bfloat16")
+    diagnostic = (
+        "requires the selected native attention backend and FP8 indexer"
+        if change in {"indexer", "native_backend", "missing_attention", "public_backend", "planned_kv"}
+        else "precision"
+    )
+    with pytest.raises(ValueError, match=diagnostic):
+        _validate_kimi_k31_precision(cell, payload)
+
+
+@pytest.mark.parametrize(
+    "backend,cache_dtype",
+    [
+        ("flashmla", "fp8"),
+        ("flashmla", "fp8_e4m3"),
+        ("trtllm_mla", "fp8_ds_mla"),
+        ("trtllm_mla", "fp8_e5m2"),
+        ("flashmla", "auto"),
+        ("trtllm_mla", "bfloat16"),
+    ],
+)
+def test_kimi_k31_precision_never_aliases_distinct_native_cache_layouts(backend, cache_dtype):
+    cell, payload = _kimi_k31_precision_evidence(backend)
+    payload["resolved_config"]["cache_config"]["cache_dtype"] = cache_dtype
+    with pytest.raises(ValueError, match="KV precision/layout"):
+        _validate_kimi_k31_precision(cell, payload)
+
+
+@pytest.mark.parametrize("change", ["method", "quant_class", "base_dtype", "gemm", "moe", "moe_bf16"])
+def test_kimi_k31_mxfp4_precision_cannot_relabel_other_quantization(change):
+    cell, payload = _kimi_k31_precision_evidence("flashmla")
+    config = payload["resolved_config"]
+    if change == "method":
+        config["model_config"]["quantization"] = "compressed-tensors"
+    elif change == "quant_class":
+        config["quantization_config"]["type"] = "vllm.model_executor.layers.quantization.mxfp4.GptOssMxfp4Config"
+    elif change == "base_dtype":
+        config["model_config"]["dtype"] = "torch.float16"
+    elif change == "gemm":
+        cell = replace(cell, gemm_quant_mode="nvfp4")
+    else:
+        cell = replace(cell, moe_quant_mode="bfloat16" if change == "moe_bf16" else "nvfp4")
+    with pytest.raises(ValueError, match="weight precision"):
+        _validate_kimi_k31_precision(cell, payload)
 
 
 @pytest.mark.parametrize(

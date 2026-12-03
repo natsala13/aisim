@@ -268,7 +268,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   gated. Override a pattern with `--mtp-phase-ops <prefill|decode>:<phase>=regex`; an estimator without the
   breakdown (`AttributeError`), or an iteration with an operation that matches no pattern (its time would be missing
   from every forward pass) or more than one (it would be counted twice), leaves the forward passes `unavailable`
-  as `prediction_unsupported:`. A response without rank or operation evidence (a learned, regression or whole-model estimator) leaves them `unavailable` as `prediction_unsupported:` and keeps the iteration's own score, and the estimate's `correction_factor` multiplies the phase sums (the operations are uncorrected; a factor that is not a positive finite number leaves them `unavailable`). A breakdown that raises `ValueError` or `RuntimeError` after the iteration priced
+  as `prediction_unsupported:`. An operation named `iteration_*` in a decode iteration (the GPU work and idle between
+  the forwards' device timers, such as sampling or a state commit) is priced in the iteration only: the iteration
+  row counts it, no forward pass does, and it is not unassigned; one that a `--mtp-phase-ops` pattern also matches is
+  ambiguous. A response without rank or operation evidence (a learned, regression or whole-model estimator) leaves them `unavailable` as `prediction_unsupported:` and keeps the iteration's own score, and the estimate's `correction_factor` multiplies the phase sums (the operations are uncorrected; a factor that is not a positive finite number leaves them `unavailable`). A breakdown that raises `ValueError` or `RuntimeError` after the iteration priced
   leaves them `unavailable` with the message (`prediction_error:` in the record); a malformed one (a `max_rank` outside `ranks`) stops the run. A forward pass with no usable measurement is `invalid` on every path
   (the record drops it from the truth table), unless its iteration was dropped.
 - Every `--pairs-out` row carries a unique `case_id` and the step's `phase`, `batch_size`, `num_tokens`,

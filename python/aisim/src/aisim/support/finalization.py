@@ -17,7 +17,7 @@ from typing import Any
 
 from aisim.fpm_profile import FpmResourceProfile
 
-from .config_profile import _linear_layout_gap, linear_runtime_resources
+from .config_profile import _linear_layout_gap, _unique_object, linear_runtime_resources
 from .plan import _plan_documents, check_plan, plan_lock, prefix_caching_note, request_id
 from .schema import FPMDeployment, SupportRequest
 
@@ -52,7 +52,7 @@ def add_finalization_parser(actions: Any) -> None:
 
 
 def _json(path: Path) -> dict[str, Any]:
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     if not isinstance(value, dict):
         raise ValueError(f"expected a JSON object in {path}")
     return value
@@ -83,19 +83,27 @@ def finalization_manifest(request: SupportRequest) -> dict[str, Any] | None:
     runtime = deployment.resources.runtime_memory if deployment is not None else None
     if runtime is None:
         return None
-    try:
-        value = json.loads(runtime.provenance)
-    except ValueError:
+    from .runtime import _parse_runtime_provenance
+
+    value = _parse_runtime_provenance(runtime.provenance)
+    if value is None:
         return None
-    if not isinstance(value, dict) or value.get("schema_version") != _SCHEMA:
+    if value.get("schema_version") != _SCHEMA:
+        schema = value.get("schema_version")
+        if (isinstance(schema, str) and schema.startswith("aisimulate-onboarding-finalization/")) or (
+            isinstance(value.get("source_request_id"), str)
+            and isinstance(value.get("source_collection_plan_sha256"), str)
+            and isinstance(value.get("cell_observations"), list)
+        ):
+            raise ValueError("invalid indexed finalization schema")
         return None
-    if "observation_provenance" in value and value["observation_provenance"] != "source_references":
+    if "observation_provenance" in value and value["observation_provenance"] not in (
+        "source_references",
+        "source_references_v2",
+    ):
         raise ValueError("unsupported finalized observation provenance format")
-    try:
-        profile_provenance = json.loads(request.fpm_profile.provenance)
-    except ValueError:
-        profile_provenance = {}
-    profile_quality = profile_provenance.get("collection_quality") if isinstance(profile_provenance, dict) else None
+    profile_provenance = _parse_runtime_provenance(request.fpm_profile.provenance)
+    profile_quality = profile_provenance.get("collection_quality") if profile_provenance is not None else None
     quality = value.get("collection_quality")
     if quality != profile_quality and (quality is not None or profile_quality != _unassessed_quality()):
         raise ValueError("finalized profile collection quality differs from its memory manifest")
@@ -182,7 +190,22 @@ def verify_finalized_data(request: SupportRequest, root: Path) -> None:
 
 
 def _merge_resources(
-    observations: list[dict[str, Any]], manifest: dict[str, Any], *, source_references: bool = False
+    observations: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    *,
+    source_references: bool = False,
+    observation_format: str = "source_references_v2",
+    old_projection: bool = False,
+    previous_layouts: bool = False,
+    include_coverage: bool = True,
+    include_class_groups: bool = True,
+    include_selected_names: bool = True,
+    include_class_bounds: bool = True,
+    include_transfer_widths: bool = True,
+    include_packed_members: bool = True,
+    include_packed_group_count: bool = True,
+    include_page_or_query_geometry: bool = True,
+    include_mla_region_sizes: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -191,11 +214,15 @@ def _merge_resources(
     runtime_geometry = None
     minimum = None
     summaries = []
+    if source_references and observation_format not in ("source_references", "source_references_v2"):
+        raise ValueError("unsupported finalized observation provenance format")
+    worker_digests = []
+    formal_cells = set()
     for observation in observations:
         resources = FpmResourceProfile.model_validate(observation)
         if resources.memory_source != "runtime" or resources.cache_layout != "grouped":
             raise ValueError("finalization requires observed grouped runtime cache resources")
-        evidence = json.loads(resources.runtime_memory.provenance)
+        evidence = json.loads(resources.runtime_memory.provenance, object_pairs_hook=_unique_object)
         settings = evidence.get("runtime_settings") if isinstance(evidence, dict) else None
         if not isinstance(settings, dict) or not settings:
             raise ValueError("runtime memory evidence lacks resolved launch settings")
@@ -233,10 +260,61 @@ def _merge_resources(
         if source_references:
             # Raw records remain immutable collection artifacts. Reference their
             # exact bytes instead of copying every rank/layer into each candidate.
+            current = observation_format == "source_references_v2"
+            if current:
+                from .runtime import LEGACY_PROVENANCE_SCHEMA, _worker_observation_digest, _worker_observations
+
+                if evidence.get("source") == "vllm_initialized_cache":
+                    cell = evidence.get("cell_id")
+                    if not isinstance(cell, str) or not cell or cell in formal_cells:
+                        raise ValueError("missing or duplicate formal cell in grouped worker roster")
+                    formal_cells.add(cell)
+                # Formal observations can retain the original relative launch path.
+                # The verified probe archives the matching checkpoint beside its index.
+                digest = ((evidence.get("launch") or {}).get("model_config") or {}).get("sha256")
+                probe = manifest.get("runtime_probe") or {}
+                legacy_path = None
+                if probe.get("schema_version") == LEGACY_PROVENANCE_SCHEMA and probe.get("observations_index"):
+                    legacy_path = Path(probe["observations_index"]).with_name("model-config.json")
+                staged = next(
+                    (
+                        Path(item["path"])
+                        for item in probe.get("source_artifacts", [])
+                        if digest
+                        and item.get("sha256") == digest
+                        and (
+                            item.get("kind") == "model_config"
+                            or ("kind" not in item and Path(item["path"]) == legacy_path)
+                        )
+                    ),
+                    None,
+                )
+                evidence["worker_observations"] = _worker_observations(
+                    evidence,
+                    checkpoint=staged if staged is not None and staged.is_file() else None,
+                    kv_cache_bytes=resources.runtime_memory.kv_cache_bytes,
+                    cache_groups=observation["cache_groups"],
+                    old_projection=old_projection,
+                    previous_layouts=previous_layouts,
+                    include_coverage=include_coverage,
+                    include_class_groups=include_class_groups,
+                    include_selected_names=include_selected_names,
+                    include_class_bounds=include_class_bounds,
+                    include_transfer_widths=include_transfer_widths,
+                    include_packed_members=include_packed_members,
+                    include_packed_group_count=include_packed_group_count,
+                    include_page_or_query_geometry=include_page_or_query_geometry,
+                    include_mla_region_sizes=include_mla_region_sizes,
+                )
             evidence["artifacts"] = [
-                {key: value for key, value in artifact.items() if key != "evidence"}
+                {
+                    **{key: value for key, value in artifact.items() if key != "evidence"},
+                    **({"kind": artifact["evidence"]["kind"]} if current else {}),
+                }
                 for artifact in evidence["artifacts"]
             ]
+            if current:
+                worker_digests.append(_worker_observation_digest(evidence, evidence, manifest, cell=observation))
             summaries.append(
                 {
                     **observation,
@@ -245,7 +323,11 @@ def _merge_resources(
             )
     assert canonical is not None and minimum is not None
     if source_references:
-        manifest["observation_provenance"] = "source_references"
+        if worker_digests:
+            from aisim import _runtime
+
+            manifest["worker_observation_digests"] = _runtime.nixl_bound_cell_digests(worker_digests)
+        manifest["observation_provenance"] = observation_format
     manifest["cell_observations"] = summaries if source_references else observations
     manifest["capacity_policy"] = "minimum observed request-usable rank-local capacity across compatible cells"
     provenance = _canonical(manifest)
@@ -267,6 +349,9 @@ def _finalized_resources(
     manifest: dict[str, Any],
     *,
     source_references: bool = False,
+    observation_format: str = "source_references_v2",
+    saved_manifest: dict[str, Any] | None = None,
+    previous_layouts: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The finalized resources in the source profile's cache layout, and the merged grouped measurements.
 
@@ -274,14 +359,52 @@ def _finalized_resources(
     profile that has runtime-probe evidence stays linear, so the merged groups are returned in the linear layout.
     Every other profile, such as a config-derived one, gets the merged grouped measurements, as before.
     """
-    from .runtime import as_saved_resources, runtime_probe_manifest
+    from .runtime import (
+        _has_mla_region_sizes,
+        _has_page_or_query_geometry,
+        _has_selected_class_bounds,
+        _old_worker_projection,
+        as_saved_resources,
+        runtime_probe_manifest,
+    )
 
     probe = runtime_probe_manifest(source)
     if probe is not None:
         # A source imported before the later cache group fields existed keeps them out of its finalized groups and of
         # the cell observations that its provenance records.
         observations = [as_saved_resources(probe["observed_resources"], item) for item in observations]
-    merged = _merge_resources(observations, manifest, source_references=source_references)
+    saved_workers = []
+    if saved_manifest is not None and observation_format == "source_references_v2":
+        saved_workers = [
+            json.loads(cell["runtime_memory"]["provenance"], object_pairs_hook=_unique_object).get(
+                "worker_observations"
+            )
+            for cell in saved_manifest["cell_observations"]
+        ]
+    merged = _merge_resources(
+        observations,
+        manifest,
+        source_references=source_references,
+        observation_format=observation_format,
+        previous_layouts=previous_layouts,
+        old_projection=bool(saved_workers) and all(_old_worker_projection(rows) for rows in saved_workers),
+        include_coverage=not saved_workers
+        or not all(_old_worker_projection(rows, ("backend_name_source",)) for rows in saved_workers),
+        include_class_groups=not saved_workers
+        or not all(_old_worker_projection(rows, ("backend_class_groups",)) for rows in saved_workers),
+        include_selected_names=not saved_workers
+        or not all(_old_worker_projection(rows, ("backend_selected_names",)) for rows in saved_workers),
+        include_class_bounds=not saved_workers or any(_has_selected_class_bounds(rows) for rows in saved_workers),
+        include_mla_region_sizes=not saved_workers or any(_has_mla_region_sizes(rows) for rows in saved_workers),
+        include_page_or_query_geometry=not saved_workers
+        or any(_has_page_or_query_geometry(rows) for rows in saved_workers),
+        include_packed_group_count=not saved_workers
+        or not all(_old_worker_projection(rows, ("packed_mla_group_count",)) for rows in saved_workers),
+        include_packed_members=not saved_workers
+        or not all(_old_worker_projection(rows, ("packed_mla_members",)) for rows in saved_workers),
+        include_transfer_widths=not saved_workers
+        or not all(_old_worker_projection(rows, ("transfer_widths",)) for rows in saved_workers),
+    )
     if source.profile_deployment().resources.cache_layout != "linear" or probe is None:
         return merged, merged
     linear = linear_runtime_resources(merged)

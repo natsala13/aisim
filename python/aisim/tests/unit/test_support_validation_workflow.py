@@ -1037,22 +1037,53 @@ def test_serving_threshold_reassessment_preserves_measurements(
     assert raw == {path: path.read_bytes() for path in raw}
 
 
-@pytest.mark.parametrize("legacy_provenance", [False, True])
+@pytest.mark.parametrize("receipt", ["current", "embedded", "scheduler", "historical-scheduler"])
 def test_replay_accepts_verified_memory_finalization_and_rejects_changed_capacity(
-    tmp_path, monkeypatch, legacy_provenance
+    tmp_path, capsys, monkeypatch, receipt
 ):
     from collector.fpm_forward.repeatability import load_repeatability_source
 
     from aisim import supervision
+    from aisim.support import runtime
     from aisim.support.finalization import _merge_resources, _verify_collection, finalize
 
     from .test_onboard_finalization import build_completed_collection
+    from .test_onboard_runtime import _completed_runtime_collection, _use_scheduler_layout_campaign
 
-    original, root = build_completed_collection(tmp_path)
     target = tmp_path / "resolved"
-    finalize(original, root, target)
+    if receipt in ("scheduler", "historical-scheduler"):
+        historical = receipt == "historical-scheduler"
+        project = runtime._worker_observations
+        with monkeypatch.context() as writer:
+            _use_scheduler_layout_campaign(writer)
+            if historical:
+                writer.setattr(
+                    runtime,
+                    "_worker_observations",
+                    lambda *args, **kwargs: project(*args, **{**kwargs, "previous_layouts": True}),
+                )
+            _, original, _, root = _completed_runtime_collection(tmp_path, capsys)
+            finalize(original, root, target)
+        workers = runtime.runtime_probe_manifest(original)["nixl_observation"]["worker_observations"]
+        assert workers and all(
+            row["gpu_cache_layout"] == "LBHNC" and row["kv_cache_layout"] == (None if historical else "LBHNC")
+            for row in workers
+        )
+    else:
+        original, root = build_completed_collection(tmp_path)
+        finalize(original, root, target)
     request = SupportRequest.from_yaml(target / "request.yaml")
-    if legacy_provenance:
+    if receipt in ("scheduler", "historical-scheduler"):
+        manifest = json.loads(request.profile_deployment().resources.runtime_memory.provenance)
+        cells = manifest["cell_observations"]
+        assert cells
+        for cell in cells:
+            workers = json.loads(cell["runtime_memory"]["provenance"])["worker_observations"]
+            assert workers and all(
+                row["gpu_cache_layout"] == "LBHNC" and row["kv_cache_layout"] == (None if historical else "LBHNC")
+                for row in workers
+            )
+    if receipt == "embedded":
         # Reproduce the previous embedded observation format, keeping its exact
         # profile/request identity through subsequent replay reassessment.
         observations, manifest, formal_data, _ = _verify_collection(original, root)

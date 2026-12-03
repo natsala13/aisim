@@ -1086,12 +1086,6 @@ where
                 );
             }
             let attribution = admission.cache_tier_attribution;
-            self.collector.on_admit_with_tier_attribution(
-                admission.uuid,
-                self.now_ms,
-                admission.reused_input_tokens,
-                attribution,
-            );
             self.collector.on_pool_admission_with_tier_attribution(
                 admission.uuid,
                 ReplayRequestPool::Agg,

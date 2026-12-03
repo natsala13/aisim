@@ -1100,11 +1100,13 @@ def test_forward_pass_config_preserves_existing_positional_arguments(tmp_path: P
         "wideep_num_slots": 64,
     }
     config = ForwardPassPerfModelConfig(*legacy_fields.values())
+    assert "fpm_checkpoint_source" not in config.to_dict(resolve_systems_paths=False)
     assert vars(config) == {
         **legacy_fields,
         "afd_routing_location": None,
         "afd_pool_role": None,
         "fpm_profile": None,
+        "fpm_checkpoint_source": None,
         "dcp": None,
         "fpm_fmha_quant_mode": None,
         "moe_kernel_source": None,
@@ -1120,6 +1122,7 @@ def test_forward_pass_config_preserves_existing_positional_arguments(tmp_path: P
         "afd_routing_location": None,
         "afd_pool_role": None,
         "fpm_profile": None,
+        "fpm_checkpoint_source": None,
         "dcp": None,
         "fpm_fmha_quant_mode": None,
         "moe_kernel_source": source,
@@ -2730,3 +2733,43 @@ def test_engine_config_json_separates_dcp_op_shaping_overrides(variant_a, varian
     assert identity["dcp_q_replicate"] == variant_b.get("dcp_q_replicate")
     # Same overrides -> same key (the memo still hits).
     assert rust_engine_step._engine_config_json(_model(**variant_b), database) == key_b
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["no pin", "pin"])
+@pytest.mark.parametrize("typed", [False, True], ids=["mapping", "typed"])
+def test_unset_roots_expand_unless_a_dataset_is_pinned(monkeypatch, tmp_path, pinned, typed) -> None:
+    """Without a pin, normalization and serialization expand unset roots as before; a pin leaves them for selection."""
+    import aisim_core.data.ensure as ensure
+    from aisim_core.data import default_systems
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import (
+        ForwardPassPerfModelConfig,
+        RustForwardPassPerfModel,
+        _resolve_forward_pass_systems_paths,
+    )
+
+    root = tmp_path / "default-systems"
+    root.mkdir()
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+
+    def compose(*args, **kwargs):
+        if pinned:
+            pytest.fail("a pinned normalization must not compose the default dataset")
+        return root
+
+    monkeypatch.setattr(default_systems, "_resolved", {})
+    monkeypatch.setattr(default_systems, "_compose", compose)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(root))
+    pin = ensure.DataPin(local_root=tmp_path) if pinned else None
+    monkeypatch.setattr(ensure, "pin_from_environment", lambda: pin)
+    config = ForwardPassPerfModelConfig(
+        model="Qwen/Qwen3-0.6B", system="h200_sxm", backend="vllm", backend_version="0.11.0", worker_type="aggregated"
+    )
+    unresolved = config.to_dict(resolve_systems_paths=False)
+    assert unresolved["systems_paths"] == []
+    assert _resolve_forward_pass_systems_paths((), resolve_default=False) == []
+
+    normalized = RustForwardPassPerfModel.normalize_config(config if typed else unresolved)
+
+    assert normalized["systems_paths"] == ([] if pinned else [str(root)])

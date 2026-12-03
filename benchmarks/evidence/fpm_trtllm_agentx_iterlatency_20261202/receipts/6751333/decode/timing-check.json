@@ -1,0 +1,16 @@
+{
+  "role": "decode",
+  "engine_rows": 740,
+  "engine_idle": 1,
+  "trace_idle": 29,
+  "matched_busy": 739,
+  "matched_decode": 739,
+  "label_vs_gpu_forward": {
+    "passes_compared": 739,
+    "label_seconds": 8.580317,
+    "gpu_forward_seconds": 7.732742,
+    "passes_with_label_over_twice_gpu_forward": 1,
+    "largest_extra_ms": 13.592,
+    "largest_extra_iter": 168
+  }
+}

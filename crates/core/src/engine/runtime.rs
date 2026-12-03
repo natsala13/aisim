@@ -52,6 +52,17 @@ impl EngineFactory {
     /// Construct a factory with a process-local timing provider.
     pub fn with_timing_model(config: EngineConfig, timing: Arc<dyn TimingModel>) -> Result<Self> {
         let config = config.into_runtime_config()?;
+        if config.worker_type == crate::engine::WorkerType::Decode
+            && config.enable_prefix_caching
+            && crate::engine::GroupedPrefixRules::can_resume_before_transfer(
+                &config.kv_cache_groups,
+                config.prefix_match_unit,
+                config.vllm_version.as_deref(),
+                config.max_model_len,
+            )
+        {
+            timing.validate_decode_prefill_timing()?;
+        }
         Ok(Self {
             config,
             timing,

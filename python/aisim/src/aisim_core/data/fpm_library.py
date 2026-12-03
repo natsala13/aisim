@@ -38,12 +38,26 @@ from aisim_core.fpm_profile import FpmDeploymentProfile, FpmResourceProfile
 
 LIBRARY_SCHEMA_NAME = "aic_fpm_forward_perf"
 LIBRARY_SCHEMA_ID = "aic_fpm_forward_perf/v6"
-SUPPORTED_LIBRARY_VERSIONS = (6,)
+SUPPORTED_LIBRARY_VERSIONS = (6, 7)
+LIBRARY_SCHEMA_IDS = tuple(f"{LIBRARY_SCHEMA_NAME}/v{version}" for version in SUPPORTED_LIBRARY_VERSIONS)
 LIBRARY_FILE = "fpm_forward_perf.parquet"
 METADATA_FILE = "fpm_forward_perf.metadata.json"
 
 ROLE_LIBRARY = "fpm-library"
 ROLE_METADATA = "fpm-library-metadata"
+NATIVE_MEDIAN_POLICIES = {
+    "vllm_native_fpm_prefix_seed_median_v1": (
+        "vllm",
+        "glm53flash_prefix_cache_real_seed_v1",
+        "dynamo_vllm_instrumented_scheduler_fpm_wall_time",
+    ),
+    "sglang_native_fpm_radix_seed_median_v1": (
+        "sglang",
+        "glm53flash_sglang_radix_real_seed_v1",
+        "sglang_native_fpm_rank0_device_timer_wall_time",
+    ),
+}
+NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
 EVALUATION_ROLES = ("measurement-data", "measurement-manifest", "measurement-provenance")
@@ -88,6 +102,24 @@ def _selector_schema(schema: dict[str, Any]) -> None:
 def _policy_schema(schema: dict[str, Any]) -> None:
     schema.update(next(branch for branch in schema.pop("anyOf") if branch.get("type") != "null"))
     schema.pop("default", None)
+
+
+def _v7_metadata_schema(schema: dict[str, Any]) -> None:
+    rules = [
+        ([policy], {"backend": backend, "warmup_repeats": 5, "measurement_repeats": 10})
+        for policy, (backend, _, _) in NATIVE_MEDIAN_POLICIES.items()
+    ]
+    rules.append((sorted(NATIVE_CUDA_POLICIES), {"backend": "vllm", "timing_scope": "model_step_cuda"}))
+    schema["allOf"] = [
+        {
+            "if": {"required": ["measurement_policy"], "properties": {"measurement_policy": {"enum": policies}}},
+            "then": {
+                "required": list(expected),
+                "properties": {key: {"const": value} for key, value in expected.items()},
+            },
+        }
+        for policies, expected in rules
+    ]
 
 
 class FpmLibraryMetadata(BaseModel):
@@ -155,6 +187,33 @@ class FpmLibraryMetadata(BaseModel):
         return self
 
 
+class FpmLibraryMetadataV7(FpmLibraryMetadata):
+    """Schema 7 keeps the explicit execution identity read by the native loader."""
+
+    model_config = ConfigDict(json_schema_extra=_v7_metadata_schema)
+
+    schema_version: Literal[7] = Field(description="Library schema version with explicit execution identity.")
+    coordinate_system: Literal["iteration_totals_balanced_v1"]
+    measurement_policy: Literal[
+        "dynamo_native_single_sample_v1",
+        "per_row_single_sample_or_median_of_3",
+        "per_row_single_sample_or_full_grid_median_v1",
+        "vllm_native_fpm_prefix_seed_median_v1",
+        "sglang_native_fpm_radix_seed_median_v1",
+        "vllm_native_fpm_model_step_cuda_v1",
+        "vllm_native_ar_model_step_cuda_v1",
+    ]
+    system: str
+    backend: str
+    backend_version: str
+
+    @model_validator(mode="after")
+    def _native_policy(self):
+        if self.measurement_policy in NATIVE_CUDA_POLICIES or self.measurement_policy in NATIVE_MEDIAN_POLICIES:
+            check_effective_measurement_policy(self.model_dump())
+        return self
+
+
 class FpmLibraryRow(BaseModel):
     """Notes for one row of ``fpm_forward_perf.parquet`` (``aic_fpm_forward_perf/v6``).
 
@@ -199,6 +258,20 @@ class FpmLibraryRow(BaseModel):
 
 NATIVE_REQUIRED_COLUMNS: tuple[str, ...] = tuple(
     name for name, field_info in FpmLibraryRow.model_fields.items() if field_info.is_required()
+)
+
+
+class FpmLibraryRowV7(FpmLibraryRow):
+    """Schema-7 columns consumed in addition to the schema-6 row identity."""
+
+    model_config_sha256: str
+    execution_profile: str
+    engram_residency: str
+    input_modality: str
+
+
+NATIVE_REQUIRED_COLUMNS_V7 = tuple(
+    name for name, field_info in FpmLibraryRowV7.model_fields.items() if field_info.is_required()
 )
 
 
@@ -280,15 +353,15 @@ def read_library_metadata(path: Path) -> dict[str, Any]:
     version = raw.get("schema_version")
     if raw.get("schema_name") != LIBRARY_SCHEMA_NAME:
         raise FpmContractError(f"FPM sidecar {path} is not an {LIBRARY_SCHEMA_NAME} sidecar")
-    if type(version) is int and version >= 7:
+    if type(version) is int and version >= 8:
         raise FpmContractError(
-            f"FPM library schema v{version} is not supported yet (supported: v6); "
-            "v7 and v8 library support is a planned follow-up"
+            f"FPM library schema v{version} is not supported yet (supported: v6, v7); "
+            "v8 library support is a planned follow-up"
         )
-    if version not in SUPPORTED_LIBRARY_VERSIONS:
-        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6")
+    if type(version) is not int or version not in SUPPORTED_LIBRARY_VERSIONS:
+        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6, v7")
     try:
-        FpmLibraryMetadata.model_validate(raw)
+        (FpmLibraryMetadataV7 if version == 7 else FpmLibraryMetadata).model_validate(raw)
     except ValidationError as exc:
         raise FpmContractError(f"invalid FPM sidecar {path}: {_first_error(exc)}") from exc
     return raw
@@ -322,6 +395,16 @@ def check_effective_measurement_policy(
             raise FpmContractError(f"FPM sidecar {name} is required after reconstruction")
         if expected is not None and declared != expected:
             raise FpmContractError(f"FPM sidecar {name} {declared!r} differs from the requested {expected!r}")
+    policy = metadata["measurement_policy"]
+    if policy in NATIVE_MEDIAN_POLICIES:
+        if metadata["backend"] != NATIVE_MEDIAN_POLICIES[policy][0]:
+            raise FpmContractError(f"FPM median policy {policy!r} requires its native backend")
+        if (metadata.get("warmup_repeats"), metadata.get("measurement_repeats")) != (5, 10):
+            raise FpmContractError("FPM median sidecar requires 5 warm-up and 10 measurement repeats")
+    elif policy in NATIVE_CUDA_POLICIES and (
+        metadata["backend"] != "vllm" or metadata.get("timing_scope") != "model_step_cuda"
+    ):
+        raise FpmContractError("native CUDA FPM sidecar requires vllm and timing_scope=model_step_cuda")
 
 
 # --------------------------------------------------------------------------- schema-6 recovery

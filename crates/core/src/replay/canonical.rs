@@ -388,7 +388,6 @@ mod tests {
         let uuid = Uuid::from_u128(904);
         collector.on_arrival(uuid, 0.0, 32_768, 2);
         for (at_ms, reused_input_tokens) in [(5.0, 512), (25.0, 25_088)] {
-            collector.on_admit(uuid, at_ms, reused_input_tokens);
             collector.on_pool_admission_with_tier_attribution(
                 uuid,
                 ReplayRequestPool::Agg,

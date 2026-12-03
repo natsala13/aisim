@@ -780,6 +780,8 @@ because the held-out cohort is selected without any model.
   pacing. Those matched requests are excluded from TPOT and counted under the
   TPOT e2e cell. A zero AISim TPOT is kept: replay emits zero ITL when tokens
   share a timestamp.
+- Rule W1 (warm-up exclusion) is reported beside these metrics, which never apply it; see
+  [AgentX warm-up exclusion](#agentx-warm-up-exclusion-rule-w1).
 - Step error is the MAPE of predicted versus measured forward-pass time on the
   held-out seed-7 step capture at the same lane count, ± std/√n. Runs publish
   `n`, `sum_ape` and `sum_sq_ape` so entries pool steps exactly. Variants at one
@@ -813,6 +815,39 @@ because the held-out cohort is selected without any model.
   native cache receipts to match the measured trajectory before publishing
   accuracy. Preparation and warmup remain outside scoring.
 
+### AgentX warm-up exclusion (rule W1)
+
+AgentX silicon truth keeps the requests that run while the serving stack warms up (cold caches, graph capture):
+a point's first requests can take seconds longer than the same requests later in the run, while the replay
+predicts them at steady state. The benchmark guidelines ask to discard warm-up iterations and say how many, so W1
+reports the request metrics without them, beside the official ones.
+
+- **Cohort:** the point's scored silicon requests: profiling phase, completed, with a finite TTFT. Preparation
+  and warm-up phase requests are never scored and are not part of it.
+- **Window:** from the earliest silicon issue time to the earliest silicon first-token time (issue time plus
+  TTFT) in the cohort. A request issued at or before the window end is a warm-up request.
+- **Scope:** a warm-up request leaves all four request statistics (TPOT and TTFT, e2e and p5–p95 quantile), on
+  the silicon and the prediction side; the replay still simulates it. The TPOT burst exclusion (silicon TPOT
+  under 1 ms) still applies to the rest.
+- **Silicon fields only:** the selection reads silicon issue times and TTFT, never a prediction, so one selection
+  applies to every prediction of the same measurement.
+- **Validity:** V1, at most the larger of the lane count and 1 % of the matched requests may be matched
+  exclusions, or W1 is unavailable for the point; V2, the exclusions come from the start of the run only, holds by
+  construction (the selection is a time prefix). A completed request without an issue time, or with a negative
+  TTFT, also makes W1 unavailable; no other rule is substituted. Because V1 counts matched requests, W1 can be
+  available for one prediction of a measurement and unavailable for another; when it is available the excluded
+  requests are the same.
+- **Reporting:** `accuracy_metrics.warmup` holds `rule`, `window_s`, the excluded pair numbers (`requests`), their
+  count `excluded`, `excluded_matched` (those with a matched prediction) and the four request metrics in the shape
+  of the official ones. It is `null` when W1 is unavailable or the run did not complete. Validation recomputes the
+  four metrics from the published pairs and the excluded pair numbers and checks `excluded` and V1; the selection
+  itself needs silicon issue times, which are not published.
+- **Page:** the AgentX overview adds a before and after table with one row per model, hardware and performance
+  model (official → with W1, averaged over the runs that carry W1) and the excluded count. Each concurrency page
+  adds the excluded count and the same four rows. Results recorded before W1 show "Not computed" in the overview
+  table and no W1 rows on concurrency pages; a run whose W1 was unavailable shows "Unavailable". The official
+  numbers stay the published gate.
+
 ### Publication and detail data
 
 The runner fetches checksum-pinned inputs at one immutable HF revision, then runs
@@ -825,7 +860,8 @@ collection are used.
 form one complete campaign. Each result records `performance_model`
 (`op_level` or `fpm_learned`), `accuracy_metrics` (`tpot_ms` and `ttft_ms` with
 `n`, `excluded`, `e2e`, `e2e_se`, `quantile`, `quantile_se`; `step` with `seed`,
-`dropped_shifted` and `decode`/`prefill` sums, or null) and `cpu_overhead`
+`dropped_shifted` and `decode`/`prefill` sums, or null; optional `warmup`, the rule W1 metrics above,
+or null) and `cpu_overhead`
 (`tokenization` and `extra_cpu_overhead`, or null). Validation recomputes the
 point estimates from the published request pairs. Historical publications without
 these fields remain readable as op-based results under `details/<run-id>.json`;

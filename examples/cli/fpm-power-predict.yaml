@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Run from the repository root; see docs/perf-model/power.md#try-the-published-h200-profile.
+# The fetched profile folder is passed with --set engine.ais_perf_model.systems_paths.
+traffic:
+  source: {type: synthetic, input_tokens: 2048, output_tokens: 256}
+  load: {type: concurrency, concurrency: 8}
+  stop: {requests: 256}
+engine:
+  mode: aggregated
+  model: Qwen/Qwen3-32B-FP8
+  hardware: h200_sxm
+  backend: vllm
+  backend_version: "0.34.0"
+  fallback_policy: deny
+  ais_perf_model:
+    estimation_mode: fpm_interpolation
+    estimator_config:
+      correction: {enabled: false}
+  workers:
+    aggregated:
+      parallelism:
+        tensor: 2
+        pipeline: 1
+        attention_data: 1
+        moe_tensor: 2
+        moe_expert: 1
+      # The table's identity. A different value finds no FPM cell.
+      timing:
+        gemm_quant_mode: fp8_block
+        moe_quant_mode: fp8_block
+        fmha_quant_mode: bfloat16
+        kvcache_quant_mode: bfloat16
+        comm_quant_mode: half
+        attention_backend: default

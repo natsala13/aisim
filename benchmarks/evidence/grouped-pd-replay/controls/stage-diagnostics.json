@@ -1,0 +1,263 @@
+{
+  "cases": {
+    "aggregate": {
+      "glm-0.31.0-fine4-on-async": {
+        "input_prefix_reuse": "7905f1e49ee61b51caaa6fb239a47bdd804d2aafbbd014ee46ede9a17164f1df"
+      },
+      "glm-0.31.0-fine4-on-sync": {
+        "input_prefix_reuse": "7905f1e49ee61b51caaa6fb239a47bdd804d2aafbbd014ee46ede9a17164f1df"
+      },
+      "glm-0.32.0-fine4-on-async": {
+        "input_prefix_reuse": "1eadf087edbe3274f0eefeab558107f93ad375e707cafe46eeac9eb94a60497b"
+      },
+      "glm-0.32.0-fine4-on-sync": {
+        "input_prefix_reuse": "1eadf087edbe3274f0eefeab558107f93ad375e707cafe46eeac9eb94a60497b"
+      },
+      "glm-0.33.0-fine4-on-async": {
+        "input_prefix_reuse": "1eadf087edbe3274f0eefeab558107f93ad375e707cafe46eeac9eb94a60497b"
+      },
+      "glm-0.33.0-fine4-on-sync": {
+        "input_prefix_reuse": "1eadf087edbe3274f0eefeab558107f93ad375e707cafe46eeac9eb94a60497b"
+      }
+    },
+    "pd": {
+      "tight-coarse-on-async": {
+        "destination_admission": "73044b712104d0c472613c9f42abd26b8f66b603f4786f93d14dbe3ea23f3b98"
+      },
+      "tight-coarse-on-sync": {
+        "destination_admission": "50bfe9dcc3a97547571d93a8f9b442a9b226d76f051b51832ee62d4029b74d53"
+      },
+      "tight-fine4-on-async": {
+        "destination_admission": "3d3a57c25e2678972702225a3575c202b3e08cf11bf2bedebe229c168ea36bf5"
+      },
+      "tight-fine4-on-stop-async": {
+        "destination_admission": "87780c4e45ae3cb7acf88e36f43d8316cee9f4c8051fbd35316cbcd7aa7e5768"
+      },
+      "tight-fine4-on-sync": {
+        "destination_admission": "0e226c9b44fed64bd68d67e8a5dd82035b2fec2bd40519f8a8521b01c199ba3d"
+      },
+      "tightcold-fine4-on-async": {
+        "destination_admission": "35cba74809e3687198587fab68ec9ca6858788433cf1a1d3608dca778ba6168c"
+      },
+      "v032ckpt-coarse-on-async": {
+        "destination_admission": "73d15d514234917ecd900d8355703b1647edb9bfa9a5d144b19dfd93ffa077c2"
+      },
+      "v032ckpt-coarse-on-sync": {
+        "destination_admission": "2c13572cf3aeeb30826274162fcee254ace906994a1ceff581cf019d105aa57d"
+      },
+      "v032ckpt-fine4-on-async": {
+        "destination_admission": "55694c5568244ecf78427e2bcb2d7020b2c32559d796fd0312426cb3388bf045"
+      },
+      "v032ckpt-fine4-on-stop-async": {
+        "destination_admission": "940b5f6f8d54609a030fb342c9af85f501003e4a53979c4198cf3d3f71a178d2"
+      },
+      "v032ckpt-fine4-on-sync": {
+        "destination_admission": "8b3e36f87c0d51441f00397b3dd4967a436e2de32882f0cdc63a8b2c100b7e92"
+      },
+      "v033ckpt-coarse-on-async": {
+        "destination_admission": "73d15d514234917ecd900d8355703b1647edb9bfa9a5d144b19dfd93ffa077c2"
+      },
+      "v033ckpt-coarse-on-sync": {
+        "destination_admission": "2c13572cf3aeeb30826274162fcee254ace906994a1ceff581cf019d105aa57d"
+      },
+      "v033ckpt-fine4-on-async": {
+        "destination_admission": "55694c5568244ecf78427e2bcb2d7020b2c32559d796fd0312426cb3388bf045"
+      },
+      "v033ckpt-fine4-on-sync": {
+        "destination_admission": "8b3e36f87c0d51441f00397b3dd4967a436e2de32882f0cdc63a8b2c100b7e92"
+      },
+      "window-fine4-on-async": {
+        "destination_admission": "fb14fd22269e0fe576d5713c009161fab06e6a92238645fa439c3d77406d72eb"
+      },
+      "window-fine4-on-sync": {
+        "destination_admission": "5f905b760f478dc405cab21837eb2f18674ae9720cf8a566c2c53ce5a41da9be"
+      }
+    },
+    "short": {
+      "0.31.0 full_conv_ring neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.31.0 full_state_window both True False": {
+        "complete_local_transfer": "50d67396ec9c2f193e63b731ef9ee330adc67b9bb70fc040fc925d63dd37ce17",
+        "decode_handoff_prefill_time": "103f990fb95740e1a89150189cc25235700d2a293b99e683063175fd296baa63",
+        "destination_admission": "b811bdddfbef6daf9d3cdba30f67c43a5274920ebfd49dc066abc1d9eb0b3015",
+        "destination_waiting_queue": "812bf0012bf228027fbfc93b43802be332352946e194c506b1422a24cb0a7798"
+      },
+      "0.31.0 full_state_window both True True": {
+        "complete_local_transfer": "51f4107518c6437688fbe165a0e358ed8b232bed206f85151ffa447593767f2d",
+        "decode_handoff_prefill_time": "ad4e935351c8af1594709a2145cee39ec2df99de247ccd4178b84c2f3a2594e3",
+        "destination_waiting_queue": "774a536b0b7d5343b82cf49537358409519742c14971403e5038c4c35417d752",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.31.0 full_state_window decode True False": {
+        "complete_local_transfer": "c64fc3de0e3bfcb0ec189341625dda39b469463dbe844e3344ad15df500bae78",
+        "decode_handoff_prefill_time": "aa2450d27679e24096778705221e79b4a8e18e8da4b828f7963f2b4e6b2418f7",
+        "destination_waiting_queue": "fca32fdce499c4dc548f30204519998a84ac6e942becb1e9838a8fd60ff96a56",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.31.0 full_state_window decode True True": {
+        "complete_local_transfer": "d2defc451ecbbb043bb013a3e77d7efe8b59fad983d038eb5128d2e1dc025393",
+        "decode_handoff_prefill_time": "25f36c00a77bae4c54d634433fad1d7b47b10e1aad572b45c50b678459cc31d1",
+        "destination_waiting_queue": "2260c9fabde91d63471d8f14736ed2b69c4934837bb04bb8e5f44f784e075b2f",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.31.0 full_state_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.31.0 full_window neither True False": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.31.0 full_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.31.0 full_window prefill True True": {
+        "decode_final_prompt_token": "99b291bd78ed51c08f1cdc8cc8f362b16d91c5933d27d05f2e01eb340eb79a50"
+      },
+      "0.31.0 state_window both True False": {
+        "complete_local_transfer": "524ef1a1f11a5ab805e0c8db0f09a24c5dd5fb4a091fdf850f9c04b5d129193a"
+      },
+      "0.31.0 state_window both True True": {
+        "complete_local_transfer": "d0a68fd6b327432bc58a1ab68e0a9a6487229e4caa2f0c8fc861422c888ed5db",
+        "resident_recurrent_state": "7d796151b625ed87119de4b5af594eb5b95320d55b449d2f6c1a70d746cd232c"
+      },
+      "0.31.0 state_window decode True False": {
+        "complete_local_transfer": "99468b8f303fd9006313b4754aec6f516c261b7e0d4c2b7c70c0478df9f71c73",
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.31.0 state_window decode True True": {
+        "complete_local_transfer": "cec7ded9315a1ab050e7c7fdcdcc8b4a7bad002247e45eeabd06afee32d6fe4d"
+      },
+      "0.31.0 state_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.31.0 state_window prefill True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.32.0 full_conv_ring neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.32.0 full_state_window both True False": {
+        "complete_local_transfer": "498258e3f8605e84a4e9119a2ba4770434a8263e31068f141b9e02f5804e5c2a",
+        "decode_handoff_prefill_time": "55a78c7d66241f97c0679f90e728fc4b9ffe8312af75a303cc0fd2453035a941",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.32.0 full_state_window both True True": {
+        "complete_local_transfer": "a989e582c8a9840b7e56e2f1b8fd6e272bed1e8e4ef5fac74773bb93df1ce9b0",
+        "decode_handoff_prefill_time": "f81b90b4acb9c6d9bd69b90bd0b9a1bfd917f4b82a2e03d316f1078e0c108083",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.32.0 full_state_window decode True False": {
+        "complete_local_transfer": "c64fc3de0e3bfcb0ec189341625dda39b469463dbe844e3344ad15df500bae78",
+        "decode_handoff_prefill_time": "aa2450d27679e24096778705221e79b4a8e18e8da4b828f7963f2b4e6b2418f7",
+        "destination_waiting_queue": "fca32fdce499c4dc548f30204519998a84ac6e942becb1e9838a8fd60ff96a56",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.32.0 full_state_window decode True True": {
+        "complete_local_transfer": "d2defc451ecbbb043bb013a3e77d7efe8b59fad983d038eb5128d2e1dc025393",
+        "decode_handoff_prefill_time": "25f36c00a77bae4c54d634433fad1d7b47b10e1aad572b45c50b678459cc31d1",
+        "destination_waiting_queue": "2260c9fabde91d63471d8f14736ed2b69c4934837bb04bb8e5f44f784e075b2f",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.32.0 full_state_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.32.0 full_window neither True False": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.32.0 full_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.32.0 full_window prefill True True": {
+        "decode_final_prompt_token": "99b291bd78ed51c08f1cdc8cc8f362b16d91c5933d27d05f2e01eb340eb79a50"
+      },
+      "0.32.0 state_window both True False": {
+        "complete_local_transfer": "00c4bcd80a4a5dc9a1f25e7e4d27493eb836da047f38f5b0b202479f92118df9",
+        "resident_recurrent_state": "aad0bcec2323e0852229e26937a9c637f33ccbdd8541a4bff4ad4ba28a29413f"
+      },
+      "0.32.0 state_window both True True": {
+        "complete_local_transfer": "c67cbb315bb8a518e80b0a3ce48327acb9bc9dcfa0f32fa9c69e8ec8f8a03a30",
+        "resident_recurrent_state": "916a0c7dc630d4246218ae0447635e720c93972e644d3183e3db8059f4c030d0"
+      },
+      "0.32.0 state_window decode True False": {
+        "complete_local_transfer": "99468b8f303fd9006313b4754aec6f516c261b7e0d4c2b7c70c0478df9f71c73",
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.32.0 state_window decode True True": {
+        "complete_local_transfer": "cec7ded9315a1ab050e7c7fdcdcc8b4a7bad002247e45eeabd06afee32d6fe4d"
+      },
+      "0.32.0 state_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.33.0 full_conv_ring neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.33.0 full_state_window both True False": {
+        "complete_local_transfer": "498258e3f8605e84a4e9119a2ba4770434a8263e31068f141b9e02f5804e5c2a",
+        "decode_handoff_prefill_time": "55a78c7d66241f97c0679f90e728fc4b9ffe8312af75a303cc0fd2453035a941",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.33.0 full_state_window both True True": {
+        "complete_local_transfer": "a989e582c8a9840b7e56e2f1b8fd6e272bed1e8e4ef5fac74773bb93df1ce9b0",
+        "decode_handoff_prefill_time": "f81b90b4acb9c6d9bd69b90bd0b9a1bfd917f4b82a2e03d316f1078e0c108083",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.33.0 full_state_window decode True False": {
+        "complete_local_transfer": "c64fc3de0e3bfcb0ec189341625dda39b469463dbe844e3344ad15df500bae78",
+        "decode_handoff_prefill_time": "aa2450d27679e24096778705221e79b4a8e18e8da4b828f7963f2b4e6b2418f7",
+        "destination_waiting_queue": "fca32fdce499c4dc548f30204519998a84ac6e942becb1e9838a8fd60ff96a56",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.33.0 full_state_window decode True True": {
+        "complete_local_transfer": "d2defc451ecbbb043bb013a3e77d7efe8b59fad983d038eb5128d2e1dc025393",
+        "decode_handoff_prefill_time": "25f36c00a77bae4c54d634433fad1d7b47b10e1aad572b45c50b678459cc31d1",
+        "destination_waiting_queue": "2260c9fabde91d63471d8f14736ed2b69c4934837bb04bb8e5f44f784e075b2f",
+        "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
+      },
+      "0.33.0 full_state_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.33.0 full_window neither True False": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.33.0 full_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.33.0 full_window prefill True True": {
+        "decode_final_prompt_token": "99b291bd78ed51c08f1cdc8cc8f362b16d91c5933d27d05f2e01eb340eb79a50"
+      },
+      "0.33.0 state_window both True False": {
+        "complete_local_transfer": "00c4bcd80a4a5dc9a1f25e7e4d27493eb836da047f38f5b0b202479f92118df9",
+        "resident_recurrent_state": "aad0bcec2323e0852229e26937a9c637f33ccbdd8541a4bff4ad4ba28a29413f"
+      },
+      "0.33.0 state_window both True True": {
+        "complete_local_transfer": "c67cbb315bb8a518e80b0a3ce48327acb9bc9dcfa0f32fa9c69e8ec8f8a03a30",
+        "resident_recurrent_state": "916a0c7dc630d4246218ae0447635e720c93972e644d3183e3db8059f4c030d0"
+      },
+      "0.33.0 state_window decode True False": {
+        "complete_local_transfer": "99468b8f303fd9006313b4754aec6f516c261b7e0d4c2b7c70c0478df9f71c73",
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      },
+      "0.33.0 state_window decode True True": {
+        "complete_local_transfer": "cec7ded9315a1ab050e7c7fdcdcc8b4a7bad002247e45eeabd06afee32d6fe4d"
+      },
+      "0.33.0 state_window neither True True": {
+        "destination_admission": "e6b407fc02f7efd350615a1230b03e472a4641c497efc142608aa0dc04526f30"
+      }
+    }
+  },
+  "source_sha256": {
+    "aggregate/prefix-reuse-attribution.json": "721945424613cd3d18440c8279934d0612276933e22303c222ac19f4edc5e592",
+    "pd/admission-mask-runs.json": "8d95ddc83a75da6f080ff1b92a393d6bffeaaf7617b681e5a7ee2ed4468a25a5",
+    "pd/admission-request-events.json": "49cd71eb051455511b03f5e1e52ec61c69dcd077aaf1509f255969ddbf2ebd1c",
+    "short/admission-mask-restorations.json": "37c1c6c9d950e9ea6bbf9a57b164813e849927f4cb7e7897e1c7ccb2565ccef2",
+    "short/first-affected-passes.json": "0edd97a333e9fc5a0c5444318a3e2d03a29ff8337a457a94998189123b57d7bc",
+    "short/full-prompt-0b17c18d4.json": "46a7940af06e0cd408327c662ac943e8004187ad4ea48af026ae8d0e7ffefe30",
+    "short/full-prompt-da8b34af7.json": "c8e69cfeb9b4f6ec1a357373edd9df769ba02e3f26c9d8bd62a93e3ab111c9b3",
+    "short/queue-input-controls-178c225c8.json": "afd59cf75a447e406a7afb0f676d90ea481b1343958a238a6cc624f6e5e8c4eb",
+    "short/queue-input-controls-1fd677fe6.json": "d6de92090a7589ae36a8ccac41d891424cf83c932274ea8708515d96ecdff0b6",
+    "short/queue-input-controls-4c830ee59.json": "c724dc069a8cbeb164375bf56695a65c290a4dbfd8938628b9e6098cfca4b72f",
+    "short/resident-request-events-2b0cf36cf.json": "29a6bdcbceb628cc9dd44c798036b4631620f7e8c4f67eb864a046c4ffdf0ca4",
+    "short/resident-request-events-b9aa0cc1e.json": "9c05017744df010f43fc0d4eb4f2c4036f1414cbce441720fecb8757009a094b",
+    "short/restored-queue-4c830ee59.json": "4be305a6d3eccea5d6d1e32ff73cabb76d05027e9e5d71fcf04bc15bdf812726"
+  }
+}

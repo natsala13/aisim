@@ -1221,7 +1221,7 @@ pub enum TimingModelConfig {
     External {
         #[serde(deserialize_with = "deserialize_timing_provider")]
         provider: String,
-        #[serde(default)]
+        #[serde(default = "empty_timing_config")]
         config: Value,
     },
 }
@@ -1386,6 +1386,12 @@ fn deserialize_timing_provider<'de, D: serde::Deserializer<'de>>(
 /// Implementations may call AIC, interpolate profiler data, or use another
 /// provider without adding that dependency to `aisim-core`.
 pub trait TimingModel: Send + Sync {
+    /// Check that the provider can price destination prefill before admitting
+    /// a grouped handoff. Providers with unrestricted phase pricing need no check.
+    fn validate_decode_prefill_timing(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Validate actual (new tokens, cached prefix) pairs before a scheduler
     /// reduces them to means. Providers with nonlinear per-request execution
     /// policies may reject batches that their aggregate API cannot represent.
@@ -1604,6 +1610,10 @@ pub(crate) fn built_in_timing_model(config: &TimingModelConfig) -> Result<Arc<dy
             bail!("timing provider '{provider}' requires EngineFactory::with_timing_model")
         }
     }
+}
+
+fn empty_timing_config() -> Value {
+    Value::Object(Default::default())
 }
 
 pub(crate) fn modeled_duration_ms(raw_ms: f64, speedup_ratio: f64) -> Result<f64> {

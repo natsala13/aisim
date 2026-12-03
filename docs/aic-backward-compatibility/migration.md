@@ -700,9 +700,13 @@ explains the retained workload routing and feature mathematics.
   review and accept the new draft. The new draft has a new request identity, so
   `aisim onboard finalize` refuses the existing collection directory. Plan and
   collect again into a new output directory. That costs a new formal
-  collection. Sizing and cold replay do not read the field. Grouped prefix
-  caching reads it, so such a session needs the new import to plan prefix
-  caching on. Without it the plan stays cold.
+  collection. Aggregated cold replay does not read the field. Grouped prefix caching
+  reads it, so such a session needs the new import to plan prefix caching on.
+  Without it the plan stays cold. The peak bound of the cache budget
+  (`request_peak_cache_bytes`) reads the field too. Without it each `state`
+  group counts `blocks_per_request` blocks in that bound. For a Mamba group
+  that is below vLLM's startup count in `align` mode, and with the field the
+  bound equals that count. See [memory accounting](../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets).
 - A vLLM 0.33.0 runtime probe import now also writes
   `runtime_memory.runtime_framework_version`, the version of the runtime that
   observed the cache groups. A session whose probe was imported before this
@@ -770,9 +774,15 @@ explains the retained workload routing and feature mathematics.
   evidence of that version then plans prefix caching on. `aisim onboard
   finalize` plans the resolved profile with the current rule.
 - `FpmRuntimeMemoryConfig` literals must supply `enable_prefix_caching`,
-  `mamba_cache_mode`, `hash_block_size_tokens` and `runtime_framework_version`
-  as `None`. Serialized records that omit these fields still deserialize, and
+  `mamba_cache_mode`, `hash_block_size_tokens`, `runtime_framework_version` and
+  `model_dtype` as `None`. Serialized records that omit these fields still deserialize, and
   `None` is not serialized.
+
+### Rust P/D reservation events
+
+Forward `transferable_prompt_tokens` unchanged from `LifecycleEvent::DestinationReserved` to `HandoffFact::DestinationReserved`. A linear cache reports prompt-token slots. A grouped cache reports the bytes it will read, including the required window and state blocks. A grouped destination that needs no remote read reports zero. The grouped source reports its total bytes with `kv_bytes_per_token: Some(1)` and `state_bytes: 0`. Both public variants retain the existing Rust fields and serialized reservation shape.
+
+`aisim_core::engine::Metrics` gained `g1_destination_lookup: Option<PrefixCacheLookupCounts>`. Rust struct literals can set it to `None` or use `..Default::default()`. A grouped destination prefix lookup sets it to `Some` with the query and match counts.
 
 ### Rust AgentX snapshot options
 

@@ -1,0 +1,41 @@
+{
+  "trainer": {
+    "source_repository": "https://github.com/ai-dynamo/aisim",
+    "matching_source_revision": "f85518b36f5488a4c8f6c9553a85d523f173bbb6",
+    "source_path": "python/aisim/src/aisim_core/sdk/fpm_learned.py",
+    "source_blob": "72c3ccdac3c7e524f840faf3d8202ece72617284",
+    "sha256": "653ea3b2f07385b0d576c75d53cf84787d75f6b209d54e9dd109ca4026b79e52",
+    "source_url": "https://github.com/ai-dynamo/aisim/blob/f85518b36f5488a4c8f6c9553a85d523f173bbb6/python/aisim/src/aisim_core/sdk/fpm_learned.py"
+  },
+  "scoring_tools": {
+    "path": "receipts/scoring-tools.json",
+    "sha256": "482fb631da263cb963e75ba11e52f22b2ef7eeb2e0ecd3957b5c59657105633a"
+  },
+  "score_receipts": [
+    {
+      "path": "receipts/6762899/aggregated.selfservice.json",
+      "sha256": "3f63ecf95f4adb831d822fad0e2a2c0b808b36ef19af4b746969df0aa3475427",
+      "sections": [
+        "b_only",
+        "b_plus_c"
+      ]
+    },
+    {
+      "path": "receipts/6762900/decode.selfservice.json",
+      "sha256": "84aa3bfe99cfac93d8d54bc50f4c87031c4f827601981b52df3b4e007da8d977",
+      "sections": [
+        "b_only",
+        "b_plus_c"
+      ]
+    },
+    {
+      "path": "receipts/6762900/prefill.selfservice.json",
+      "sha256": "7d5fb47a1243833234cc1b85afba0d5de544e209de2a549e16ee659e3161e453",
+      "sections": [
+        "b_only",
+        "b_plus_c"
+      ]
+    }
+  ],
+  "scope": "Byte identity of the trainer recorded by scoring-tools.json for the iteration-timer scoring receipts. The historical working-tree revision is unknown; this is a matching published source snapshot, not a claim that the run checked out that revision. This record recomputes no score; receipts/rescore.json records the second scoring, with the committed trainer."
+}

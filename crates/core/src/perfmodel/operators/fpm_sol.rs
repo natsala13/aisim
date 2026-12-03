@@ -119,6 +119,7 @@ pub(crate) fn op_sol_latency_ms(
         Op::Elementwise(o) => Ok(elementwise_sol(o, spec, x)),
         Op::ContextAttention(o) => Ok(context_attention_sol(o, spec, batch, s, prefix)),
         Op::GenerationAttention(o) => Ok(generation_attention_sol(o, spec, batch, s)),
+        Op::Kda(o) => o.fpm_sol_latency_ms(db, batch, s),
         Op::Dsv41Attention(o) => Ok(o.sol(spec, batch, s, prefix)?.latency_ms),
         Op::Glm53Primitive(o) => {
             o.validate()?;
@@ -481,7 +482,7 @@ fn dsa_generation_module_sol(
     op.validate_kimi_geometry()?;
     op.validate_kimi_backend()?;
     let spec = &db.system_spec;
-    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
+    let dims = dsa_dims_for_backend(&op.architecture, op.generation_table_backend());
     let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
     // Decode CP geometry mirrors `DsaModuleOp::query_generation`: gathered
     // heads over this rank's KV stripe, sparse attention over the rank's
@@ -748,6 +749,7 @@ fn moe_dispatch_sol(op: &MoEDispatchOp, spec: &SystemSpec, x: f64) -> Result<f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::perf_database::dsa::dsa_dims;
 
     use crate::common::enums::{
@@ -771,6 +773,67 @@ mod tests {
             (got - expected).abs() <= 1e-9 * expected.abs().max(1e-12),
             "got {got}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn kda_fpm_sol_preserves_fractional_prefill_coordinates() {
+        let db = db();
+        let op = Op::Kda(crate::operators::KdaOp {
+            name: "context_kda".into(),
+            scale_factor: 69.0,
+            kernel_source: "flashkda_fwd".into(),
+            phase: "context".into(),
+            d_model: 7168,
+            d_conv: 4,
+            num_k_heads: 96,
+            head_k_dim: 128,
+            num_v_heads: 96,
+            head_v_dim: 128,
+            draft_tokens: 0,
+            recurrent_state_dtype: Some("float32".into()),
+        });
+        // 129 tokens over two requests => s=64.5, one 64-token state chunk.
+        // KDA's documented byte model reads/writes 15,851,520 token bytes,
+        // 25,165,824 recurrent-state bytes and 25,165,824 chunk-state bytes:
+        // 66,183,168 bytes / 7.7 TB/s, repeated over the 69 KDA layers.
+        approx(
+            op_sol_latency_ms(&op, &db, 129.0, 2.0, 64.5, 8192.0).unwrap(),
+            0.008_595_216_623_376_624 * 69.0,
+        );
+    }
+
+    #[test]
+    fn kda_fpm_sol_decode_ignores_kv_length_and_rejects_verify() {
+        let db = db();
+        let mut kda = crate::operators::KdaOp {
+            name: "generation_kda".into(),
+            scale_factor: 1.0,
+            kernel_source: "kda_fused_decode".into(),
+            phase: "generation".into(),
+            d_model: 7168,
+            d_conv: 4,
+            num_k_heads: 12,
+            head_k_dim: 128,
+            num_v_heads: 12,
+            head_v_dim: 128,
+            draft_tokens: 0,
+            recurrent_state_dtype: Some("float32".into()),
+        };
+        // TP8, batch=3: fused conv moves 165,888 bytes; recurrent tokens
+        // move 46,080 bytes and fp32 state moves 4,718,592 bytes.
+        // The total 4,930,560 bytes is independent of past KV length.
+        for kv in [128.0, 1_048_575.0] {
+            approx(
+                op_sol_latency_ms(&Op::Kda(kda.clone()), &db, 3.0, 3.0, kv, 0.0).unwrap(),
+                0.000_640_332_467_532_467_6,
+            );
+        }
+        kda.phase = "verify".into();
+        kda.draft_tokens = 4;
+        assert!(matches!(
+            op_sol_latency_ms(&Op::Kda(kda), &db, 12.0, 12.0, 1.0, 0.0),
+            Err(AicError::SolNotImplemented(_))
+        ));
     }
 
     #[test]
@@ -1354,6 +1417,90 @@ mod tests {
                     (common_bytes + 2048.0 * entry_bytes) / d.system_spec.gpu.mem_bw * 1000.0,
                 );
             }
+        }
+    }
+
+    /// One full-indexer decode layer on B200: batch 1, KV 4096, BF16 weights,
+    /// FP8 KV. Each row reads 4096 * 132 index bytes and 2048 latent entries.
+    /// Weight elements are 49,709,056 (Kimi), 159,711,232 (GLM), and 48,496,640
+    /// (DeepSeek). Only Kimi adds 9,216 gate IO bytes. All rows are memory-bound.
+    #[test]
+    fn dsa_generation_sol_before_and_after_decode_backend_selection() {
+        let db = db();
+        let spec = &db.system_spec;
+        let flops = dsa_generation_sol_flops(spec, GemmQuantMode::Bfloat16).unwrap();
+        let kimi = "KimiK31ForConditionalGeneration";
+        // Kimi uses the explicit cache layout for both phases. Context CP on
+        // existing architectures selects a different table but shares dimensions.
+        for (arch, heads, cp, backend, context_key, decode_key, expected_bytes) in [
+            (
+                kimi,
+                12,
+                1,
+                Some("flashmla"),
+                "flashmla_kv",
+                "flashmla_kv",
+                101_311_488,
+            ),
+            (
+                kimi,
+                12,
+                1,
+                Some("trtllm_mla"),
+                "trtllm",
+                "trtllm",
+                101_147_648,
+            ),
+            (
+                "GlmMoeDsaForCausalLM",
+                64,
+                2,
+                None,
+                "flashmla_kv",
+                "trtllm",
+                321_142_784,
+            ),
+            (
+                "DeepseekV32ForCausalLM",
+                16,
+                2,
+                None,
+                "flashmla_kv",
+                "trtllm",
+                98_713_600,
+            ),
+        ] {
+            let mut op = DsaModuleOp::new(
+                "generation_attention",
+                heads,
+                KvCacheQuantMode::Fp8,
+                FmhaQuantMode::Bfloat16,
+                GemmQuantMode::Bfloat16,
+                arch,
+                2048,
+            );
+            op.cp_size = cp;
+            op.attention_backend = backend.map(String::from);
+            assert_eq!(op.context_table_backend(), context_key);
+            assert_eq!(op.generation_table_backend(), decode_key);
+            let before = dsa_generation_sol_ms(
+                spec,
+                dsa_dims_for_backend(arch, op.context_table_backend()),
+                op.kv_cache_dtype,
+                op.gemm_quant_mode,
+                1,
+                4096,
+                heads as i64,
+                1,
+                false,
+                db.dsa.reuse_sol_policy,
+                flops,
+            );
+            let after =
+                op_sol_latency_ms(&Op::DsaGeneration(op), &db, 1.0, 1.0, 4096.0, 0.0).unwrap();
+            let expected_ms = f64::from(expected_bytes) / 7.7e12 * 1000.0;
+            approx(before, expected_ms);
+            approx(after, expected_ms);
         }
     }
 

@@ -129,6 +129,7 @@ export DYN_FPM_MAX_SEGMENTS=64  # size retention for your full run
 | --- | --- | --- |
 | vLLM | Verify its native instrumented scheduler is active. Keep the role `aggregated` for prefill, decode and mixed batches. | Enable capture on both roles, with separate output prefixes and worker identities. Use real KV transfer. |
 | SGLang | Verify forward-pass metrics are enabled and scheduled-prefill counters are correct. The qualified recipe uses serial scheduling with overlap disabled. | Apply those producer checks to both roles, with separate GPUs and reachable KV-transfer addresses. |
+| TRT-LLM | Keep serial scheduling on the PyTorch worker (overlap off) and verify its seconds-valued labels against raw engine stats. | Use separate native trace prefixes and verify a completed request's NIXL transfer. See the [TRT-LLM setup](native-trtllm-setup.md). |
 
 For separate roles, the optional [P/D setup reference](native-pd-setup.md) gives
 tested runtime pins and launch settings; use [P/D troubleshooting](native-pd-troubleshooting.md)
@@ -144,7 +145,9 @@ prefill counters describe the tokens scheduled in each pass, including partial
 chunks.
 
 Native labels are forward-pass durations in **seconds**. Keep them unchanged:
-vLLM and SGLang have different timer and decode-context conventions. Keep all
+vLLM and SGLang have different timer and decode-context conventions. TRT-LLM's
+label is the whole iteration, not the forward alone; see
+[TRT-LLM iteration timing](#trt-llm-iteration-timing). Keep all
 five `scheduled_requests` counters and the complete raw envelope. Request
 latency, TTFT and KV-transfer time are separate measurements.
 
@@ -164,6 +167,63 @@ name does not mean the fitted vector has exactly five entries. It requires no
 per-request length lists or variance estimates. The trainer converts the
 seconds-valued `wall_time` to a millisecond target internally. Keep the raw
 label in seconds when supplying feedback through the API too.
+
+### TRT-LLM iteration timing
+
+Dynamo 1.7.0 publishes TRT-LLM's iteration timer as the label:
+`wall_time = iterLatencyMS / 1000`. No worker setting selects it. The
+baseline pairs Dynamo 1.7.0 with TRT-LLM 1.4.0rc2's PyTorch backend, both as
+released. The setup page links the capture checks and the scores made with
+this label. Pin
+`deepseek-ai/DeepSeek-V4.1-Flash` and its tokenizer at revision
+`fb2764a5cf321eaa5070ca8f9e892818f477c16d` for both deployments. Run the
+capture checks in the setup page before measuring a new deployment.
+[TRT-LLM setup and capture checks](native-trtllm-setup.md) ·
+[Model revision](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/fb2764a5cf321eaa5070ca8f9e892818f477c16d)
+
+| Deployment | Worker configuration |
+| --- | --- |
+| Aggregated | One four-B200 worker. Set `tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`, `pipeline_parallel_size: 1`, `enable_attention_dp: false`, `disable_overlap_scheduler: true` and `iter_perf_stats_interval: 1` in its `--extra-engine-args` YAML. Disable speculation. |
+| P/D | Use the same checkpoint and parallelism per role on disjoint sets of four B200s. Set `--disaggregation-mode prefill` and `--disaggregation-mode decode` on the respective workers, with a NIXL cache transceiver on both. Save each role's resolved engine configuration, including its actual cache format and limits. |
+
+Use the full trace settings above on every measured worker, with separate
+output prefixes for the aggregated, prefill and decode roles.
+
+The timer covers one turn of the worker's main loop, so every label is longer
+than the GPU forward alone. Keep `disable_overlap_scheduler: true`; with the
+overlap scheduler on, the timer spans about two loops.
+
+The timer has a known limit in TRT-LLM 1.4.0rc2. On aggregated and prefill
+workers the first pass after an idle period also carries the wait for the
+request in its label. This walkthrough keeps those passes as published. A
+model trained on these labels can be far off on a few passes, and those few
+can dominate a mean error, so report the median beside the mean.
+
+A later TRT-LLM or Dynamo release may change what the timer measures without
+renaming the field. So record both versions with every capture, repeat the
+pilot after an upgrade, and train and update one model only with captures
+from one version pair. The
+[timer report](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/iteration-timer.md)
+has the source lines, the effect measured on one deployment and how to tell
+that the timer has changed.
+
+In the pilot, compare raw engine stats with the exported counters and
+`wall_time = iterLatencyMS / 1000` for the same pass. Include a request
+after idle and one spanning multiple prefill chunks. Retain transfer evidence
+from a completed multi-token P/D request and busy rows from each worker.
+
+Then follow steps 2, 3 and 5, with `backend: trtllm` in each role identity.
+Keep two things in mind:
+
+- **Mixed passes.** An aggregated TRT-LLM worker schedules prefill and decode
+  in the same pass, so its model needs a mixed store. Check the capture report
+  for mixed passes before training. Claim mixed batches only when both the
+  training and the test half contain them.
+- **Online labels.** In step 5 pass `--admission planner-tick`, so the online
+  model approximates the planner's latest-record sampling from busy records.
+
+Keep the native scheduled counters, the label and the TRT-LLM and Dynamo
+versions the same in the capture and in any later feedback.
 
 ### Smoke, then run your workload
 
@@ -397,10 +457,18 @@ and role-matching artifacts. Set each role's resources and
 transfer settings models zero transfer delay. Choose a supported
 [request trace format](../../replay/workloads.md) that preserves your workload.
 
-**Check coverage first.** Aggregated vLLM learned Replay needs prefill, decode and
+**Check coverage first.** Aggregated vLLM or TRT-LLM learned Replay needs prefill, decode and
 mixed stores; dedicated roles need their corresponding stores. Attention DP>1
 adds cross-rank requirements. This recipe does not qualify speculative decoding,
 vision or bounded decoder replay; keep decode speedup at one.
+
+**TRT-LLM limitation:** native collection, training and frozen evaluation have
+been run on one deployment, with one capture per role. TRT-LLM's label has a
+known limit; see [TRT-LLM iteration timing](#trt-llm-iteration-timing). Replay
+with a TRT-LLM model has not been run, and
+Replay does not accept agentic traces for this backend. The Replay identity
+also carries the KV block size, so a model trained without `kv_block_size` in
+its identity does not load.
 
 **SGLang limitation:** native collection and training are supported, but the
 Replay consumer's decode-context mapping and mixed scheduling need qualification
@@ -496,6 +564,48 @@ configuration and an adaptation receipt. The public
 [online fitting and persistence APIs](../fpm_ml/learned-forward-pass-model.md#online-tree-adaptation)
 provide these operations; a restore check does not qualify prediction accuracy.
 
+Pass `--record-predictions` to also score a frozen copy of the initial seed
+on each feedback observation. The example writes `predictions.jsonl` after
+it verifies the feedback file and restores the adapted checkpoint. Each row
+contains the zero-based observation index, worker and rank, native counter,
+workload class, measured `wall_time` in seconds and the two pre-update
+predictions in milliseconds. The receipt binds the prediction file and the
+ordered feedback input by SHA256. It also reports the frozen and adaptive
+MAPE, median and 95th-percentile error per workload class. Use the source
+index to inspect the original measurement. A failed attempt can leave a
+`.partial` file.
+
+By default the example admits every row. Pass `--admission planner-tick` to
+approximate the labels a Dynamo planner would read from a live worker. The
+planner keeps each worker's latest record and reads it once per load-adjustment
+interval, five seconds by default (`--tick-seconds`, at least one second
+and a whole number of milliseconds). This busy-only replay admits the last
+pass the worker published, or nothing when that record is a second old or
+more. A tick on the final timestamp is settled at EOF, using the last record
+in that millisecond; no ticks after the capture are invented. Every row is
+still predicted before its label can reach the model. The rows must come
+from one worker and rank and carry `observed_at_unix_ms`, the time the
+record was published, as native capture writes it.
+
+**Heartbeat expiry is an approximation.** Selection removes idle heartbeats,
+so this replay cannot know whether an actual heartbeat replaced the latest
+busy record. Dynamo 1.7.0 starts its one-second idle timer when the per-rank
+task receives a snapshot, while a separate task timestamps publication when
+it drains the queue. A busy snapshot received at 3.8 s can be published at
+4.5 s and followed by a heartbeat at 4.8 s. At the 5 s tick the real latest
+record is idle, but the replay admits the 4.5 s label. Replaying the recorded
+heartbeats is required for exact latest-record admission. On three TRT-LLM
+captures a read of the raw records, heartbeats included, picked the same
+labels as this replay
+([Limits](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/README.md#limits)).
+A vLLM worker holds an empty heartbeat back while requests are running, so
+during a pass longer than one second a planner still reads the earlier pass
+and this replay admits nothing. The receipt marks `heartbeat_replay` as
+`approximated_from_busy_publication_age`, and records the labels admitted per
+workload class and the idle ticks, and each recorded prediction carries an
+`admitted` flag. The receipt's `last_admitted_observation_index` is null
+when no label was admitted.
+
 Saving retains pending fitting rows. Add `--flush-updates` only when you intend
 to fit a partial update batch. Preserve the model trained offline for comparison.
 For continued online operation, your application owns feedback delivery and the
@@ -533,10 +643,18 @@ $$
 successful fitting update. `estimator_config.fpm_learned.update_every` counts
 admitted observations, while
 your application controls how often feedback is sampled. The example admits
-every supplied row. A five-second feedback interval requires the caller to
-select at most one observation every five seconds after initialization;
-`update_every` does not establish a wall-clock sampling interval. The standalone
-default fits after each admission; larger batches can reduce update frequency.
+every supplied row unless you pass `--admission planner-tick`. A five-second
+feedback interval requires the caller to select at most one observation every
+five seconds after initialization; `update_every` does not establish a
+wall-clock sampling interval. A timed schedule must also say which pass it
+takes. The first pass to complete after a tick was already running when the
+tick fell, and a tick falls inside a long pass more often than a short one, so
+that choice favors slow passes. Taking the latest published pass at each tick
+avoids this. It is still not an even sample when a worker publishes its records
+in bursts; the
+[earlier TRT-LLM results, made with the forward-only GPU label](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/README.md),
+show both effects. The standalone default fits after each admission; larger
+batches can reduce update frequency.
 
 Online fitting retains the seed history and a bounded recent window. It can
 change leaf values and eligible splits, while preserving the seed's feature

@@ -1,0 +1,145 @@
+{
+  "what": "A second scoring of the captures behind the score receipts of this folder, run on 3 December 2026 (UTC) with the scoring tools as committed. Each run compares every field of the published receipt except tools_sha256 with the second scoring's receipt, and the bytes of the files both scorings wrote: the selected halves, the trained models and the per-pass predictions. A trained model with other bytes is compared value by value.",
+  "second_scoring": {
+    "repository_files_sha256": {
+      "scripts/fpm_self_service/adapt_gbdt.py": "f343c78ac2216d4fee9b6c723720591629bbed777175eef15644aeb0198ee387",
+      "scripts/fpm_accuracy/prepare_native_training.py": "95a6193fa2db54d18bc667ca26a414dd89c9d25a0df709be263b027aa09f2597",
+      "scripts/fpm_accuracy/validate_native_capture.py": "19d79debd74bf7dcad8ce3b83932f7c859c7924c2c74be3c8d848af986f07982",
+      "python/aisim/src/aisim_core/sdk/fpm_learned.py": "db2038c96ae8e089376b13965f9d066007301a580e17fabbd80d85866fc52a84"
+    },
+    "model_runtime": {
+      "sha256": "00fa61ba2eeba28f78bb8e986d0a67620a88084b14ee4dbda209ee714e24e2f3",
+      "built_from": "release build of the Rust sources of commit f4cd5d9cd374bc3dfcc3be0ab57f3b5a6be9ef66"
+    },
+    "rerun_package_scripts_sha256": {
+      "stage_windows.py": "bf5f3f98f51a40690bf0d326074b213df8b577e381980767f285841793471c2e",
+      "select_after_smoke.py": "7c4a1db523399f218222464b42a52011af4d0b86789033889ec573bbaa9a4f96",
+      "score_selfservice.py": "0e9cb01e643de049b2d2cdbe36945b910176f62ec74a2b6045ef856ed78e14ae"
+    }
+  },
+  "runs": [
+    {
+      "job": "6762899",
+      "role": "aggregated",
+      "receipt": "receipts/6762899/aggregated.selfservice.json",
+      "receipt_sha256": "3f63ecf95f4adb831d822fad0e2a2c0b808b36ef19af4b746969df0aa3475427",
+      "receipt_tools_sha256": {
+        "adapt_gbdt.py": "64db0bdc26214cf4dd1ca91678aa6a13f672f9620dd60e111855d71232db621f",
+        "prepare_native_training.py": "95a6193fa2db54d18bc667ca26a414dd89c9d25a0df709be263b027aa09f2597",
+        "validate_native_capture.py": "19d79debd74bf7dcad8ce3b83932f7c859c7924c2c74be3c8d848af986f07982",
+        "_runtime.abi3.so": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+      },
+      "fields_compared": 90,
+      "fields_that_differ": [],
+      "fields_only_in_the_second_receipt": [
+        "b_plus_c.admission.heartbeat_replay"
+      ],
+      "files_compared": 7,
+      "files_with_other_bytes": [
+        "bc/models/aggregated.learned.json",
+        "models/aggregated.learned.json"
+      ],
+      "model_values": {
+        "bc/models/aggregated.learned.json": {
+          "values_compared": 658871,
+          "only_in_first": [],
+          "only_in_second": [
+            "metadata.nextn"
+          ],
+          "changed": []
+        },
+        "models/aggregated.learned.json": {
+          "values_compared": 658871,
+          "only_in_first": [],
+          "only_in_second": [
+            "metadata.nextn"
+          ],
+          "changed": []
+        }
+      },
+      "scores_and_predictions_identical": true
+    },
+    {
+      "job": "6762900",
+      "role": "prefill",
+      "receipt": "receipts/6762900/prefill.selfservice.json",
+      "receipt_sha256": "7d5fb47a1243833234cc1b85afba0d5de544e209de2a549e16ee659e3161e453",
+      "receipt_tools_sha256": {
+        "adapt_gbdt.py": "64db0bdc26214cf4dd1ca91678aa6a13f672f9620dd60e111855d71232db621f",
+        "prepare_native_training.py": "95a6193fa2db54d18bc667ca26a414dd89c9d25a0df709be263b027aa09f2597",
+        "validate_native_capture.py": "19d79debd74bf7dcad8ce3b83932f7c859c7924c2c74be3c8d848af986f07982",
+        "_runtime.abi3.so": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+      },
+      "fields_compared": 56,
+      "fields_that_differ": [],
+      "fields_only_in_the_second_receipt": [
+        "b_plus_c.admission.heartbeat_replay"
+      ],
+      "files_compared": 7,
+      "files_with_other_bytes": [
+        "bc/models/prefill.learned.json",
+        "models/prefill.learned.json"
+      ],
+      "model_values": {
+        "bc/models/prefill.learned.json": {
+          "values_compared": 219665,
+          "only_in_first": [],
+          "only_in_second": [
+            "metadata.nextn"
+          ],
+          "changed": []
+        },
+        "models/prefill.learned.json": {
+          "values_compared": 219665,
+          "only_in_first": [],
+          "only_in_second": [
+            "metadata.nextn"
+          ],
+          "changed": []
+        }
+      },
+      "scores_and_predictions_identical": true
+    },
+    {
+      "job": "6762900",
+      "role": "decode",
+      "receipt": "receipts/6762900/decode.selfservice.json",
+      "receipt_sha256": "84aa3bfe99cfac93d8d54bc50f4c87031c4f827601981b52df3b4e007da8d977",
+      "receipt_tools_sha256": {
+        "adapt_gbdt.py": "64db0bdc26214cf4dd1ca91678aa6a13f672f9620dd60e111855d71232db621f",
+        "prepare_native_training.py": "95a6193fa2db54d18bc667ca26a414dd89c9d25a0df709be263b027aa09f2597",
+        "validate_native_capture.py": "19d79debd74bf7dcad8ce3b83932f7c859c7924c2c74be3c8d848af986f07982",
+        "_runtime.abi3.so": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+      },
+      "fields_compared": 56,
+      "fields_that_differ": [],
+      "fields_only_in_the_second_receipt": [
+        "b_plus_c.admission.heartbeat_replay"
+      ],
+      "files_compared": 7,
+      "files_with_other_bytes": [
+        "bc/models/decode.learned.json",
+        "models/decode.learned.json"
+      ],
+      "model_values": {
+        "bc/models/decode.learned.json": {
+          "values_compared": 219665,
+          "only_in_first": [],
+          "only_in_second": [
+            "metadata.nextn"
+          ],
+          "changed": []
+        },
+        "models/decode.learned.json": {
+          "values_compared": 219665,
+          "only_in_first": [],
+          "only_in_second": [
+            "metadata.nextn"
+          ],
+          "changed": []
+        }
+      },
+      "scores_and_predictions_identical": true
+    }
+  ]
+}

@@ -99,8 +99,9 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     }
     reasons = set(row["point"].get("sample_reasons") or [])
     observed_stamps = reasons.intersection(stamps.values())
+    mismatch = KvWarmProtocolError if row["point"]["point_type"] == "decode" else ValueError
     if regime in stamps and observed_stamps != {stamps[regime]}:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     if regime in {"real_prefix", "fake_prefix"} and row["point"]["point_type"] != "prefill":
         raise ValueError(f"native prefix seed regime requires prefill: {path}")
     # Real-seed staging stamps the path before checking whether any KV needs
@@ -109,8 +110,12 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     if regime == "fake_prefix" and row["point"]["total_kv_read_tokens"] <= 0:
         raise ValueError(f"native fake prefix seed regime requires cached prefill: {path}")
     if regime not in stamps and observed_stamps:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     return regime
+
+
+class KvWarmProtocolError(ValueError):
+    """The native decode receipt contradicts its required warm-up protocol."""
 
 
 def _validate_kvwarm_contract(cell: FPMCell, kvwarm: object, path: Path) -> dict[str, Any] | None:
@@ -123,26 +128,26 @@ def _validate_kvwarm_contract(cell: FPMCell, kvwarm: object, path: Path) -> dict
     requires_warm = cell.parallel_strategy in KVWARM_STRATEGIES
     if kvwarm is None:
         if requires_warm:
-            raise ValueError(
+            raise KvWarmProtocolError(
                 f"native decode result lacks required KV warm-up metadata for strategy "
                 f"{cell.parallel_strategy!r}: {path}"
             )
         return None
     if not isinstance(kvwarm, dict):
-        raise TypeError(f"native kvwarm block is not a mapping: {path}")
+        raise KvWarmProtocolError(f"native kvwarm block is not a mapping: {path}")
     enabled = kvwarm.get("enabled")
     warm_eligible = kvwarm.get("warm_eligible")
     skip_reason = kvwarm.get("skip_reason")
     if not isinstance(enabled, bool):
-        raise TypeError(f"native kvwarm.enabled must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.enabled must be a boolean: {path}")
     if not isinstance(warm_eligible, bool):
-        raise TypeError(f"native kvwarm.warm_eligible must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.warm_eligible must be a boolean: {path}")
     if warm_eligible and skip_reason is not None:
-        raise ValueError(f"native warm-eligible result must not declare kvwarm.skip_reason: {path}")
+        raise KvWarmProtocolError(f"native warm-eligible result must not declare kvwarm.skip_reason: {path}")
     if not warm_eligible and (not isinstance(skip_reason, str) or not skip_reason):
-        raise ValueError(f"native warm-ineligible result must declare a non-empty kvwarm.skip_reason: {path}")
+        raise KvWarmProtocolError(f"native warm-ineligible result must declare a non-empty kvwarm.skip_reason: {path}")
     if requires_warm and (not enabled or not warm_eligible):
-        raise ValueError(
+        raise KvWarmProtocolError(
             f"native KV warm-up protocol mismatch for strategy {cell.parallel_strategy!r}: "
             f"enabled={enabled!r}, skip_reason={skip_reason!r}: {path}"
         )
@@ -161,6 +166,8 @@ class NativeCollection:
     # None only for artifacts predating the kvwarm-enabled runtime.
     kvwarm_meta: dict[str, Any] | None = None
     input_provenance: dict[str, Any] | None = None
+    # Retain every rank's strategy: the first envelope cannot attest its peers.
+    kvwarm_initialization_strategies: tuple[str | None, ...] = ()
     # Envelope schema shared by every rank artifact; 3 carries power blocks.
     artifact_schema_version: int = FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION
     # The execution mode of the producer contract that the frozen cell selected: "eager" for DeepSeek V4.1,
@@ -429,7 +436,9 @@ def _glm_contract(cell: FPMCell) -> bool:
     return dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))["engram_residency"] == "none"
 
 
-def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str) -> Path | None:
+def write_producer_receipt(
+    cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str, update=None
+) -> Path | None:
     """Write the producer receipt of a cell whose rank artifacts passed the strict comparison of this checkout.
 
     A new or recovered attempt without a receipt must match the running producer. Its digests must also match the
@@ -450,16 +459,24 @@ def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, a
         "schema_version": 1,
     }
     path = cell_dir / PRODUCER_RECEIPT_FILENAME
-    temporary = cell_dir / f".{path.name}.{secrets.token_hex(16)}"
+    content = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+    if update is not None:
+        update(path, content)
+        return path
+    _replace_producer_receipt(path, content, staging_dir=cell_dir)
+    return path
+
+
+def _replace_producer_receipt(path: Path, content: bytes, *, staging_dir: Path) -> None:
+    temporary = staging_dir / f".{path.name}.{secrets.token_hex(16)}"
     # Shared campaigns use the umask to grant read and group write access to these provenance identifiers and digests.
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 & ~stat.S_IWOTH)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return path
 
 
 def _producer_receipt(cell: FPMCell, raw_root: Path, *, plan_sha256: str, attempt_id: str) -> dict[str, str] | None:
@@ -4296,6 +4313,7 @@ def validate_native_collection(
     run_identity: tuple[str, str] | None = None
     kvwarm_meta: dict[str, Any] | None = None
     kvwarm_seen: object = _KVWARM_UNSEEN
+    initialization_strategies = []
     checkpoint_evidence: list[object] = []
     input_provenance: dict[str, Any] | None = None
     execution_mode: str | None = None
@@ -4415,6 +4433,7 @@ def validate_native_collection(
         # (warm_eligible/skip_reason) must agree across DP ranks -- they
         # describe one shared measurement protocol, not per-rank state.
         kvwarm = _validate_kvwarm_contract(cell, payload.get("kvwarm"), path)
+        initialization_strategies.append(kvwarm.get("initialization_strategy") if kvwarm else None)
         kvwarm_regime = (
             None if kvwarm is None else (kvwarm.get("enabled"), kvwarm.get("warm_eligible"), kvwarm.get("skip_reason"))
         )
@@ -4469,7 +4488,7 @@ def validate_native_collection(
                 and kvwarm is not None
                 and (not kvwarm["enabled"] or not kvwarm["warm_eligible"])
             ):
-                raise ValueError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
+                raise KvWarmProtocolError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
             if benchmark_id in seed_regimes and seed_regimes[benchmark_id] != seed_regime:
                 raise ValueError(f"native DP ranks disagree on per-point KV seed regime: {path}")
             seed_regimes[benchmark_id] = seed_regime
@@ -4589,6 +4608,7 @@ def validate_native_collection(
         runtime_grid_digest=run_identity[1],
         kvwarm_meta=kvwarm_meta,
         input_provenance=input_provenance,
+        kvwarm_initialization_strategies=tuple(initialization_strategies),
         artifact_schema_version=schema_version,
         execution_mode=execution_mode,
     )

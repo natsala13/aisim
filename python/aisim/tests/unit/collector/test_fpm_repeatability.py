@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
+import shutil
+import stat
 import statistics
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -299,6 +304,7 @@ def _fake_collector(monkeypatch, *, factors=None, fail_at=None, duplicate=False,
     def collect(plan, **kwargs):
         calls.append((plan, kwargs))
         assert kwargs["publish_database"] is False
+        assert Path(kwargs["artifact_root"]).is_relative_to(kwargs["diagnostic_publication_root"] / "samples")
         assert kwargs["resume"] is False and kwargs["retry_failed"] is False
         index = len(calls)
         root = Path(kwargs["artifact_root"]) / plan.sha256[:16]
@@ -507,8 +513,8 @@ def test_full_grid_repeat_of_a_glm_smoke_source_is_refused_before_a_launch(monke
 
 @pytest.mark.parametrize("mode", ["full_grid", "bounded"])
 def test_formal_glm_source_freezes_in_both_modes(monkeypatch, tmp_path, mode):
-    plan, _overrides = _probe_backed_glm_plan(tmp_path)
-    _staged, _receipts, saved = _staged_run(monkeypatch, tmp_path / "run", plan, smoke=False)
+    plan, overrides = _probe_backed_glm_plan(tmp_path)
+    _staged, _receipts, saved = _staged_run(monkeypatch, tmp_path / "run", plan, smoke=False, overrides=overrides)
     source = tmp_path / "run" / "artifacts" / plan.sha256[:16]
     checkpoint = tmp_path / "run" / "checkpoints" / "fpm_forward.json"
     assert all("smoke_manifest" not in entry for entry in saved["cells"].values())
@@ -1185,17 +1191,41 @@ def test_execution_observer_owns_worker_class(campaign):
         runner._cell_generator_overrides(campaign[0], replace(cell, backend_policy=policy), {})
 
 
+def test_execution_sidecar_digest_describes_the_validated_bytes(campaign, monkeypatch):
+    plan, source, _ = campaign
+    cell = plan.cells[0]
+    raw = source / "cells" / cell.cell_id / "raw"
+    collection = validate_native_collection(cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id="source")
+    sidecar = next(raw.rglob("fpm-execution-worker-*.json"))
+    original = sidecar.read_bytes()
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(path):
+        contents = read_bytes(path)
+        if path == sidecar:
+            path.write_bytes(b"{}")
+        return contents
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    result = execution_evidence.inspect_execution_evidence(cell, raw, collection, plan=plan)
+    worker = next(item for item in result["observed_workers"] if item["source"]["path"] == str(sidecar))
+    assert sidecar.read_bytes() == b"{}"
+    assert worker["source"]["sha256"] == hashlib.sha256(original).hexdigest()
+
+
 def test_unstable_points_fail_and_can_be_reassessed_without_new_launches(campaign, tmp_path, monkeypatch):
     calls = _fake_collector(monkeypatch, factors=[0.5, 1.5])
     args = _args(campaign, tmp_path)
     report = repeatability.run_repeatability(**args)
     assert report["status"] == "failed" and report["repeatability"]["status"] == "unstable"
     frozen = json.loads((args["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+    original_sha = repeatability._canonical_hash(report)
     reassessed = repeatability.assess_repeatability(frozen, report, cv_threshold=0.75)
     assert reassessed["status"] == "failed"  # Source agreement remains a separate criterion.
     reassessed = repeatability.assess_repeatability(frozen, report, cv_threshold=0.75, source_agreement_threshold=0.75)
     assert reassessed["status"] == "passed" and len(calls) == 5
     assert report["status"] == "failed"
+    assert repeatability._canonical_hash(report) == reassessed["assessment"]["source_report_sha256"] == original_sha
     assert reassessed["assessment"]["cv_threshold"] == 0.75
 
 
@@ -1790,8 +1820,9 @@ def test_complete_measurement_survives_later_collection_error_and_is_not_replace
     ("collector_status", "cleanup_error"),
     [("failed", False), ("interrupted", False), ("running", False), ("failed", True)],
 )
+@pytest.mark.parametrize("archived_auth", [False, True])
 def test_complete_failed_native_observation_requires_cpu_recovery_without_replacement(
-    campaign, tmp_path, monkeypatch, collector_status, cleanup_error
+    campaign, tmp_path, monkeypatch, collector_status, cleanup_error, archived_auth
 ):
     calls = _fake_collector(monkeypatch, factors=[3, 1, 1, 1, 1])
     collect = repeatability.run_collection
@@ -1804,6 +1835,9 @@ def test_complete_failed_native_observation_requires_cpu_recovery_without_replac
             path = Path(kwargs["checkpoint_dir"]) / "fpm_forward.json"
             checkpoint = json.loads(path.read_text())
             entry = checkpoint["cells"][cell_id]
+            if archived_auth:
+                raw = Path(kwargs["artifact_root"]) / plan.sha256[:16] / "cells" / cell_id / "raw"
+                (raw / "recovery-config.json").write_text(json.dumps({"value": token}))
             entry.update(status=collector_status, error_type="RuntimeError", error="log retrieval failed")
             if cleanup_error:
                 entry["cleanup_error"] = "teardown timed out"
@@ -1815,6 +1849,23 @@ def test_complete_failed_native_observation_requires_cpu_recovery_without_replac
 
     monkeypatch.setattr(repeatability, "run_collection", fail_after_native_collection)
     args = _args(campaign, tmp_path)
+    if archived_auth:
+        from collector.fpm_forward.config import archive_generator_overrides, semantic_generator_overrides
+
+        token = 'synthetic-"recovery"-credential'
+        original_plan, source, checkpoint = campaign
+        deployment = {"K8sConfig": {"extra_env": [{"name": "HF_TOKEN", "value": token}]}}
+        original_plan = replace(
+            original_plan,
+            generator_config_sha256=repeatability._canonical_hash(semantic_generator_overrides(deployment)),
+        )
+        original_plan = repeatability._subset_plan(
+            original_plan,
+            {"cell_id": cell_id, "benchmark_points": json.loads(original_plan.options.benchmark_points_json)},
+        )
+        _write_campaign(source, checkpoint, original_plan, generator_overrides=deployment)
+        args.update(source_plan=original_plan, generator_overrides=archive_generator_overrides(deployment))
+        monkeypatch.setenv("HF_TOKEN", token)
     if collector_status == "interrupted":
         with pytest.raises(KeyboardInterrupt, match="artifacts were copied"):
             repeatability.run_repeatability(**args)
@@ -1829,26 +1880,167 @@ def test_complete_failed_native_observation_requires_cpu_recovery_without_replac
     checkpoint_path = Path(calls[0][1]["checkpoint_dir"]) / "fpm_forward.json"
     original_checkpoint = checkpoint_path.read_bytes()
 
+    if archived_auth:
+        monkeypatch.delenv("HF_TOKEN")
     recover = repeatability._recover_completed_attempt
-    monkeypatch.setattr(repeatability, "_recover_completed_attempt", lambda *_args: None)
+    monkeypatch.setattr(repeatability, "_recover_completed_attempt", lambda *_args, **_kwargs: None)
     result = repeatability.run_repeatability(**args, resume=True, retry_failed=True)
     attempt = result["samples"][cell_id][0]["attempts"][0]
     assert len(calls) == 1 and result["status"] == "incomplete"
     assert attempt["postprocessing_attempts"][-1]["status"] == "failed"
     assert "cannot be replaced" in attempt["postprocessing_attempts"][-1]["error"]
 
-    monkeypatch.setattr(repeatability, "_recover_completed_attempt", recover)
+    def recover_with_context(*positional, generator_overrides, **kwargs):
+        assert generator_overrides == args["generator_overrides"]
+        return recover(*positional, generator_overrides=generator_overrides, **kwargs)
+
+    monkeypatch.setattr(repeatability, "_recover_completed_attempt", recover_with_context)
+    retry_slurm = collector_status == "running"
+    if retry_slurm:
+        from collector.fpm_forward.slurm import SlurmCellRunner
+
+        def slurm_runner(_plan, _cell, manifest, cell_dir):
+            return SlurmCellRunner(manifest, cell_dir, image="test-image", mounts=(), total_gpus=1)
+
+        with monkeypatch.context() as scoped:
+            scoped.setenv("SLURM_JOB_ID", "12345")
+            scoped.setattr(runner, "_cell_runner", slurm_runner)
+            scoped.setattr(runner, "_expected_nodes", lambda _: 1)
+
+            def unavailable(args, **_kwargs):
+                assert args[0] == "squeue"
+                raise subprocess.CalledProcessError(1, args, stderr="scheduler unavailable")
+
+            scoped.setattr(runner, "_run_command", unavailable)
+            failed = repeatability.run_repeatability(**args, resume=True, retry_failed=True)
+            assert failed["samples"][cell_id][0]["attempts"][0]["status"] != "passed"
+            failure = next(args["output_dir"].rglob("transport-failures/*/failure.json"))
+            assert json.loads(failure.read_text())["executable"] == "squeue"
+            assert (failure.parent / "stderr.log").is_file() == (not archived_auth)
+            native = next(args["output_dir"].rglob("benchmark-*.json"))
+            original = native.read_bytes()
+            native.write_bytes(original + b" ")
+            with pytest.raises(ValueError, match="attempt files changed"):
+                repeatability.run_repeatability(**args, resume=True, retry_failed=True)
+            native.write_bytes(original)
+            assert len(calls) == 1
+        monkeypatch.setattr(runner, "_cell_runner", slurm_runner)
+        monkeypatch.setattr(runner, "_expected_nodes", lambda _: 1)
+        monkeypatch.setenv("SLURM_JOB_ID", "12345")
+        monkeypatch.setattr(runner, "_run_command", lambda *_a, **_k: SimpleNamespace(stdout=""))
+    interrupt_recovery = archived_auth and collector_status == "interrupted"
+    if interrupt_recovery:
+        report_path = args["output_dir"] / repeatability.REPORT_FILENAME
+        durable_reports = []
+        reconcile = repeatability._reconcile_diagnostic
+
+        def interrupt_after_unlink(attempt, files, cell_path):
+            intent = attempt.get("pending_diagnostic") or {}
+            if intent.get("path", "").endswith("recovery-config.json"):
+                durable_reports.append(report_path.read_bytes())
+                raise KeyboardInterrupt("interrupted after sanitization")
+            return reconcile(attempt, files, cell_path)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(repeatability, "_reconcile_diagnostic", interrupt_after_unlink)
+            with pytest.raises(KeyboardInterrupt, match="after sanitization"):
+                repeatability.run_repeatability(**args, resume=True, retry_failed=True)
+        # Emulate process loss before the outer finally can publish its report.
+        report_path.write_bytes(durable_reports[0])
+        native = next(args["output_dir"].rglob("benchmark-*.json"))
+        original_native = native.read_bytes()
+        native.write_bytes(original_native + b" ")
+        with pytest.raises(ValueError, match="attempt files changed"):
+            repeatability.run_repeatability(**args, resume=True, retry_failed=True)
+        native.write_bytes(original_native)
+    if archived_auth:
+        # Recovery completes with no token. Only the following new sample
+        # needs auth, and fails before allocating a replacement attempt.
+        with pytest.raises(ValueError, match="requires the original value"):
+            repeatability.run_repeatability(**args, resume=True, retry_failed=True)
+        saved = json.loads((args["output_dir"] / repeatability.REPORT_FILENAME).read_text())
+        assert saved["samples"][cell_id][0]["attempts"][0]["status"] == "passed"
+        assert not list(args["output_dir"].rglob("recovery-config.json"))
+        assert len(calls) == 1
+        monkeypatch.setenv("HF_TOKEN", token)
     result = repeatability.run_repeatability(**args, resume=True, retry_failed=True)
     assert len(calls) == 5 and result["new_population"]["status"] == "unstable"
     assert all(point["raw_samples_seconds"][0] == 3 * point["source_wall_time_seconds"] for point in result["points"])
     assert all(point["sample_count"] == 5 and point["sample_cv"] > 0.05 for point in result["points"])
     attempt = result["samples"][cell_id][0]["attempts"][0]
-    assert [item["status"] for item in attempt["postprocessing_attempts"]] == ["failed", "passed"]
+    expected_retries = ["failed", "interrupted", "passed"] if interrupt_recovery else ["failed", "passed"]
+    if retry_slurm:
+        expected_retries.insert(1, "failed")
+    assert [item["status"] for item in attempt["postprocessing_attempts"]] == expected_retries
     assert attempt["postprocessing_attempts"][-1]["artifact_recovery"]["original_status"] == collector_status
     assert all(len(sample["attempts"]) == 1 for sample in result["samples"][cell_id])
     assert checkpoint_path.read_bytes() == original_checkpoint
     assert repeatability.run_repeatability(**args, resume=True, retry_failed=True) == result
     assert len(calls) == 5
+
+
+@pytest.mark.parametrize("interruption", [None, "before-replace", "after-replace"])
+def test_glm_recovery_accounts_for_a_new_producer_receipt(tmp_path, monkeypatch, request, interruption):
+    from .test_fpm_runner import _glm_cell_to_recover
+
+    plan, cell, cell_dir, _, checkpoint_dir = _glm_cell_to_recover(tmp_path / "setup", status="failed")
+    directory = tmp_path / "sample"
+    target = directory / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
+    target.parent.mkdir(parents=True)
+    shutil.move(cell_dir, target)
+    (directory / "checkpoint").mkdir()
+    shutil.copy2(checkpoint_dir / "fpm_forward_smoke.json", directory / "checkpoint/fpm_forward.json")
+    # This test exercises the real native recovery/receipt writer and the
+    # immutable directory accounting. Measurement extraction is covered by
+    # the end-to-end sample recovery cases above.
+    evidence = {"raw_files": repeatability._file_manifest(target / "raw")}
+    monkeypatch.setattr(repeatability, "_sample_evidence", lambda *_: copy.deepcopy(evidence))
+    attempt = {"status": "failed", "files": repeatability._file_manifest(directory), "evidence": evidence}
+    before = copy.deepcopy(attempt["files"])
+    root = tmp_path / "validation"
+    root.mkdir()
+    report = {"attempt": attempt}
+    selected = {"cell_id": cell.cell_id}
+    receipt = target / "producer-receipt.json"
+
+    old_umask = os.umask(0o002)
+    request.addfinalizer(lambda: os.umask(old_umask))
+    replace_file = repeatability.os.replace
+
+    def interrupted_replace(source, destination):
+        if Path(destination) == receipt:
+            if interruption == "after-replace":
+                replace_file(source, destination)
+            raise KeyboardInterrupt("receipt publication interrupted")
+        return replace_file(source, destination)
+
+    if interruption:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(repeatability.os, "replace", interrupted_replace)
+            with pytest.raises(KeyboardInterrupt, match="receipt publication interrupted"):
+                repeatability._retry_sample_postprocessing(plan, selected, directory, attempt, {}, root, report)
+        # Model host loss: only the intent saved before replacement survives.
+        report = json.loads((root / repeatability.REPORT_FILENAME).read_text())
+        attempt = report["attempt"]
+        files = repeatability._file_manifest(directory)
+        cell_path = target.relative_to(directory)
+        if receipt.exists():
+            original = receipt.read_bytes()
+            receipt.write_bytes(original + b"\n")
+            with pytest.raises(ValueError, match="changed outside recovery"):
+                repeatability._reconcile_diagnostic(attempt, repeatability._file_manifest(directory), cell_path)
+            receipt.write_bytes(original)
+        repeatability._reconcile_diagnostic(attempt, files, cell_path)
+        assert files == attempt["files"]
+    repeatability._retry_sample_postprocessing(plan, selected, directory, attempt, {}, root, report)
+    assert attempt["status"] == "passed", attempt["postprocessing_attempts"]
+    assert attempt["postprocessing_attempts"][-1]["status"] == "passed"
+    assert repeatability._file_manifest(directory) == attempt["files"]
+    name = str(receipt.relative_to(directory))
+    assert {key: value for key, value in attempt["files"].items() if key != name} == before
+    assert json.loads(receipt.read_bytes())["attempt_id"] == "attempt-1"
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o664
+    assert attempt["evidence"] == evidence
 
 
 @pytest.mark.parametrize("defect", ["missing_rank", "partial_point", "wrong_attempt"])
@@ -1923,10 +2115,204 @@ def test_failed_checkpoint_never_recovers_a_wrong_runtime_configuration(campaign
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("reclaimed", ["all", "directory", "contents"])
+def test_repeatability_recovers_private_slurm_results_after_host_loss(campaign, tmp_path, monkeypatch, reclaimed):
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
+
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    calls = _fake_collector(monkeypatch)
+    collect = repeatability.run_collection
+    cell_id = campaign[0].cells[0].cell_id
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: SimpleNamespace(cleanup=lambda: None))
+    private = []
+    initial_report = []
+
+    def interrupt_first_sample(plan, **kwargs):
+        result = collect(plan, **kwargs)
+        if len(calls) == 1:
+            cell_dir = Path(kwargs["artifact_root"]) / plan.sha256[:16] / "cells" / cell_id
+            delivery = Path(SlurmDelivery(kwargs["artifact_root"], cell_dir).name)
+            (delivery / "diagnostics").mkdir()
+            (cell_dir / "raw").rename(delivery / "diagnostics" / "raw")
+            private.append(delivery)
+            initial_report.append(report_path.read_bytes())
+            raise SystemExit("stopped before the first public measurement copy")
+        return result
+
+    monkeypatch.setattr(repeatability, "run_collection", interrupt_first_sample)
+    args = _args(campaign, tmp_path)
+    report_path = args["output_dir"] / repeatability.REPORT_FILENAME
+    with pytest.raises(SystemExit):
+        repeatability.run_repeatability(**args)
+    initial_attempt = json.loads(initial_report[0])["samples"][cell_id][0]["attempts"][0]
+    assert initial_attempt["status"] == "running" and "files" not in initial_attempt
+    report_path.write_bytes(initial_report[0])
+    expected = {p.name: p.read_bytes() for p in private[0].glob("diagnostics/raw/pod/benchmark*.json")}
+    assert expected and private[0].is_dir()
+    # Capture the last durable journal while cleanup removes the receipt.
+    # Restore that durable report to model loss before Python's finally saved it.
+    durable = []
+    reclaim = runner.reclaim_delivery
+
+    def stop_during_reclaim(directory):
+        durable.append(report_path.read_bytes())
+        if reclaimed == "all":
+            reclaim(directory)
+        elif reclaimed == "directory":
+            shutil.rmtree(private[0])
+        else:
+            for path in private[0].iterdir():
+                shutil.rmtree(path)
+        raise SystemExit("host stopped during reclamation")
+
+    monkeypatch.setattr(runner, "reclaim_delivery", stop_during_reclaim)
+    with pytest.raises(SystemExit, match="during reclamation"):
+        repeatability.run_repeatability(**args, resume=True)
+    assert b'"pending_sweep"' in durable[0]
+    report_path.write_bytes(durable[0])
+    frozen = json.loads((args["output_dir"] / repeatability.PLAN_FILENAME).read_bytes())
+    before_assessment = repeatability._file_manifest(args["output_dir"])
+    repeatability.assess_repeatability(frozen, json.loads(durable[0]), cv_threshold=0.05)
+    assert repeatability._file_manifest(args["output_dir"]) == before_assessment
+    for filename in ("collection-plan.json", next(iter(expected))):
+        unrelated = next((args["output_dir"] / "samples").rglob(filename))
+        original = unrelated.read_bytes()
+        unrelated.write_bytes(original + b" ")
+        with pytest.raises(ValueError, match="files changed"):
+            repeatability.run_repeatability(**args, resume=True)
+        unrelated.write_bytes(original)
+    retained = next((args["output_dir"] / "samples").rglob(next(iter(expected))))
+    original = retained.read_bytes()
+    retained.unlink()
+    with pytest.raises(ValueError, match="journaled results"):
+        repeatability.run_repeatability(**args, resume=True)
+    retained.write_bytes(original)
+    monkeypatch.setattr(runner, "reclaim_delivery", reclaim)
+    resumed = repeatability.run_repeatability(**args, resume=True)
+    first = resumed["samples"][cell_id][0]["attempts"][0]
+    assert first["status"] == "passed" and first["evidence"]["attempt_id"] == "independent-1"
+    assert all(len(sample["attempts"]) == 1 for sample in resumed["samples"][cell_id])
+    assert len(calls) == len(resumed["samples"][cell_id]) and not private[0].exists()
+    root = args["output_dir"] / first["directory"]
+    assert not list(root.rglob(RECEIPT))
+    for name, data in expected.items():
+        assert next(root.rglob(name)).read_bytes() == data
+
+
+@pytest.mark.parametrize("existing_conflict", [False, True])
+def test_initial_native_publication_recovers_from_interrupted_copy(campaign, tmp_path, monkeypatch, existing_conflict):
+    from collector.fpm_forward.private_inputs import SlurmDelivery
+
+    plan, _, _ = campaign
+    cell = plan.cells[0]
+    root = tmp_path / "validation"
+    directory = root / "samples/attempt"
+    cell_root = directory / "cells" / cell.cell_id
+    cell_root.mkdir(parents=True)
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    delivery = Path(SlurmDelivery(root, cell_root).name)
+    native = delivery / "diagnostics/raw/pod/benchmark.json"
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b'{"latency":17}')
+    destination = cell_root / "raw/pod/benchmark.json"
+    if existing_conflict:
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b'{"latency":21}')
+    before = repeatability._file_manifest(directory)
+    copy = shutil.copy2
+
+    def lose_host_while_copying(source, target, *args, **kwargs):
+        if Path(source).name == native.name and not Path(source).is_relative_to(delivery):
+            assert Path(target).is_relative_to(root) and not Path(target).is_relative_to(directory)
+            Path(target).write_bytes(native.read_bytes()[:4])
+            raise SystemExit("interrupted copy")
+        return copy(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(shutil, "copy2", lose_host_while_copying)
+        with pytest.raises(SystemExit, match="interrupted copy"):
+            runner._publish_slurm_results(delivery, cell_root, cell, {}, root)
+    assert repeatability._file_manifest(directory) == before
+    assert native.read_bytes() == b'{"latency":17}'
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: SimpleNamespace(cleanup=lambda: None))
+    monkeypatch.setattr(repeatability, "_save_report", lambda *_: None)
+    attempt = {"files": before}
+    args = (plan, cell, directory, cell_root, {}, root, {"attempt": attempt}, attempt)
+    if existing_conflict:
+        with pytest.raises(ValueError, match="changed outside the journaled Slurm sweep"):
+            repeatability._sweep_sample(*args)
+        assert destination.read_bytes() == b'{"latency":21}'
+        assert native.exists()
+    else:
+        repeatability._sweep_sample(*args)
+        assert destination.read_bytes() == b'{"latency":17}'
+        assert not delivery.exists()
+
+
+def test_journaled_sweep_replays_sanitized_diagnostics_after_credential_loss(campaign, tmp_path, monkeypatch):
+    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.private_inputs import SlurmDelivery
+
+    plan, _, _ = campaign
+    cell = plan.cells[0]
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: SimpleNamespace(cleanup=lambda: None))
+    name, value = "CAMPAIGN_SETTING", "synthetic-private-value"
+    overrides = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": name, "value": value}]}})
+    monkeypatch.setenv(name, value)
+    root = tmp_path / "validation"
+    directory = root / "samples/attempt"
+    cell_root = directory / "cells" / cell.cell_id
+    cell_root.mkdir(parents=True)
+    delivery = Path(SlurmDelivery(root, cell_root).name)
+    raw = delivery / "diagnostics/raw/pod"
+    raw.mkdir(parents=True)
+    (raw / "benchmark.json").write_text('{"latency":17}')
+    (raw / "resolved-config.json").write_text(json.dumps({"note": value, "ordinary": "preserved"}))
+    attempt = {"files": repeatability._file_manifest(directory)}
+    report = {"attempt": attempt}
+    monkeypatch.setattr(
+        repeatability, "_save_report", lambda folder, data: repeatability._atomic_json(folder / "report.json", data)
+    )
+    replace = repeatability.os.replace
+
+    def interrupt_before_copy(source, target):
+        if target.name == "benchmark.json":
+            raise SystemExit("host stopped before first copy")
+        replace(source, target)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(repeatability.os, "replace", interrupt_before_copy)
+        with pytest.raises(SystemExit, match="first copy"):
+            repeatability._sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt)
+    # Simulate the durable journal without allowing Python finally to invent
+    # any new public result. The original private credentials are now unavailable.
+    report = json.loads((root / repeatability.REPORT_FILENAME).read_bytes())
+    attempt = report["attempt"]
+    saved = delivery / attempt["sweep_snapshot"]
+    expected = (saved / "raw/pod/resolved-config.json").read_bytes()
+    assert value.encode() not in expected and b"preserved" in expected
+    monkeypatch.delenv(name)
+    native = saved / "raw/pod/benchmark.json"
+    original = native.read_bytes()
+    native.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="changed after their sweep"):
+        repeatability._sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt)
+    native.write_bytes(original)
+    repeatability._sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt)
+    assert (cell_root / "raw/pod/resolved-config.json").read_bytes() == expected
+    assert (cell_root / "raw/pod/benchmark.json").read_bytes() == original
+    assert not delivery.exists() and "pending_sweep" not in attempt
+
+
 @pytest.mark.parametrize("interrupted_cleanup", [False, True])
 def test_cleanup_failed_checkpoint_retains_slow_measurement_and_retries_only_cleanup(
     campaign, tmp_path, monkeypatch, interrupted_cleanup
 ):
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
+
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    private_directories = []
     calls = _fake_collector(monkeypatch, factors=[3, 1, 1, 1, 1])
     collect = repeatability.run_collection
     cell_id = campaign[0].cells[0].cell_id
@@ -1934,6 +2320,10 @@ def test_cleanup_failed_checkpoint_retains_slow_measurement_and_retries_only_cle
     def fail_cleanup(plan, **kwargs):
         result = collect(plan, **kwargs)
         if len(calls) == 1:
+            cell_dir = Path(kwargs["artifact_root"]) / plan.sha256[:16] / "cells" / cell_id
+            delivery = Path(SlurmDelivery(kwargs["artifact_root"], cell_dir).name)
+            (delivery / "diagnostics").mkdir()
+            private_directories.append(delivery)
             path = Path(kwargs["checkpoint_dir"]) / "fpm_forward.json"
             checkpoint = json.loads(path.read_text())
             checkpoint["cells"][cell_id].update(status="cleanup_failed", cleanup_error="transport timeout")
@@ -1977,6 +2367,8 @@ def test_cleanup_failed_checkpoint_retains_slow_measurement_and_retries_only_cle
     assert all(point["sample_count"] == 5 and point["sample_cv"] > 0.05 for point in result["points"])
     assert all(point["raw_samples_seconds"][0] == 3 * point["source_wall_time_seconds"] for point in result["points"])
     attempt = result["samples"][cell_id][0]["attempts"][0]
+    assert not private_directories[0].exists()
+    assert any(Path(path).name == RECEIPT for path in attempt["files"])
     assert [item["status"] for item in attempt["cleanup_attempts"]] == [failed_status, "passed"]
     assert attempt["errors"][0]["classification"] == "resource_cleanup_failed"
     assert checkpoint_path.read_bytes() == original_checkpoint
@@ -2560,3 +2952,149 @@ def test_measurement_evidence_refuses_a_producer_artifact_that_reports_less_evid
     if change is not _drop_protocol:
         with pytest.raises(ValueError, match=r"^measurement_protocol\.producer must be absent"):
             extract_measurement_evidence(root, replace(collection, execution_mode=None))
+
+
+@pytest.mark.parametrize("model_config", [None, []])
+def test_instrumented_execution_rejects_non_object_model_config(campaign, monkeypatch, model_config):
+    plan, source, _ = campaign
+    monkeypatch.setattr(type(plan), "runtime_instrumentation", property(lambda _plan: object()))
+    cell = plan.cells[0]
+    raw = source / "cells" / cell.cell_id / "raw"
+    workers = [json.loads(path.read_text()) for path in raw.glob("**/fpm-execution-worker-*.json")]
+    snapshot = {tuple(worker[key] for key in ("dp_rank", "tp_rank", "pp_rank")): worker for worker in workers}
+    monkeypatch.setattr(execution_evidence, "_runtime_worker_evidence", lambda *a, **kw: (snapshot, {}))
+    _mutate_workers(source, lambda payload: payload["resolved_config"].update(model_config=model_config))
+    collection = validate_native_collection(cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id="source")
+
+    result = execution_evidence.inspect_execution_evidence(cell, raw, collection, plan=plan)
+
+    assert result["status"] == "incomplete"
+    assert "runtime model_config is unreported" in result["missing_evidence"]
+    assert not result["failures"]
+
+
+@pytest.mark.parametrize("needs_native", [False, True])
+def test_instrumentation_bundle_errors_are_scoped_to_workers_needing_evidence(campaign, monkeypatch, needs_native):
+    plan, source, _ = campaign
+
+    def changed_bundle(_plan):
+        raise ValueError("instrumentation changed after planning")
+
+    monkeypatch.setattr(type(plan), "runtime_instrumentation", property(changed_bundle))
+    if needs_native:
+        _mutate_workers(source, lambda payload: payload["resolved_config"]["model_config"].update(quantization="mxfp4"))
+    cell = plan.cells[0]
+    raw = source / "cells" / cell.cell_id / "raw"
+    collection = validate_native_collection(cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id="source")
+    result = execution_evidence.inspect_execution_evidence(cell, raw, collection, plan=plan)
+    assert result["status"] == ("failed" if needs_native else "qualified")
+    assert any("instrumentation changed after planning" in failure for failure in result["failures"]) == needs_native
+
+
+def test_repeatability_preserves_frozen_public_control_reference_at_launch(campaign, tmp_path, monkeypatch):
+    from collector.fpm_forward.config import semantic_generator_overrides
+
+    plan, source, checkpoint = campaign
+    name, value = "DYN_BENCH_PREFILL_CONTENT", "sharegpt"
+    reference = {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(value.encode()).hexdigest()}
+    deployment = {"K8sConfig": {"extra_env": [reference]}}
+    monkeypatch.setenv(name, value)
+    plan = replace(
+        plan, generator_config_sha256=repeatability._canonical_hash(semantic_generator_overrides(deployment))
+    )
+    plan = repeatability._subset_plan(
+        plan, {"cell_id": plan.cells[0].cell_id, "benchmark_points": json.loads(plan.options.benchmark_points_json)}
+    )
+    _write_campaign(source, checkpoint, plan, generator_overrides=deployment)
+    calls = _fake_collector(monkeypatch)
+    inputs = repeatability.load_repeatability_deployment(source)
+    result = repeatability.run_repeatability(**_args((plan, source, checkpoint), tmp_path, generator_overrides=inputs))
+    assert result["status"] == "passed", result
+    assert len(calls) == 5
+    for sample, kwargs in calls:
+        assert sample.generator_config_sha256 in repeatability._deployment_hashes(kwargs["generator_overrides"])
+
+
+@pytest.mark.parametrize("historical", ["current", "literal", "semantic"])
+def test_archived_environment_resolves_for_replay_and_detects_drift(campaign, tmp_path, monkeypatch, historical):
+    from collector.fpm_forward.config import archive_generator_overrides, semantic_generator_overrides
+
+    from aisim.support.runtime_collection import _collection_controls
+
+    plan, source, checkpoint = campaign
+    token = 'synthetic-private-"credential"-$746'
+    overrides = {
+        "generator_dynamo_version": "1.3.0",
+        "K8sConfig": {
+            "extra_env": [
+                {"name": "CUSTOM_AUTH", "value": token},
+                {"name": "DYN_BENCH_PREFILL_CONTENT", "value": "sharegpt"},
+                {"name": "FPM_FINALIZATION_TIMEOUT_SECONDS", "value": "600"},
+            ]
+        },
+    }
+    if historical == "literal":
+        normalized = with_kv_warmup_defaults(overrides)
+    else:
+        normalized = semantic_generator_overrides(overrides, archive_environment=historical == "current")
+    plan = replace(plan, generator_config_sha256=repeatability._canonical_hash(normalized))
+    plan = repeatability._subset_plan(
+        plan, {"cell_id": plan.cells[0].cell_id, "benchmark_points": json.loads(plan.options.benchmark_points_json)}
+    )
+    _write_campaign(source, checkpoint, plan, generator_overrides=overrides)
+    archive = archive_generator_overrides(overrides)
+    path = source / "generator-overrides.json"
+    path.write_text(json.dumps(archive))
+    entry = next(
+        item for item in json.loads(path.read_text())["K8sConfig"]["extra_env"] if item["name"] == "CUSTOM_AUTH"
+    )
+    assert entry == {
+        "name": "CUSTOM_AUTH",
+        "value_from_env": "CUSTOM_AUTH",
+        "value_sha256": hashlib.sha256(token.encode()).hexdigest(),
+    }
+    assert repeatability._deployment_hashes(archive) & repeatability._deployment_hashes(overrides)
+    monkeypatch.delenv("CUSTOM_AUTH", raising=False)
+    if historical == "current":
+        assert repeatability.load_repeatability_deployment(source) == archive
+        # The binding path inspects public collection controls without auth.
+        _, bound, changes = _collection_controls(plan.cells, repeatability.load_repeatability_deployment(source))
+        assert bound["K8sConfig"]["extra_env"][0]["name"] == "CUSTOM_AUTH"
+        assert any("FPM_FINALIZATION_TIMEOUT_SECONDS" in item["field"] for item in changes)
+        assert any("DYN_BENCH_PREFILL_CONTENT" in item["field"] for item in changes)
+    with pytest.raises(ValueError, match="requires the original value"):
+        repeatability.load_repeatability_deployment(source, resolve_environment=True)
+    monkeypatch.setenv("CUSTOM_AUTH", token + "changed")
+    with pytest.raises(ValueError, match="requires the original value"):
+        repeatability.load_repeatability_deployment(source, resolve_environment=True)
+    monkeypatch.setenv("CUSTOM_AUTH", token)
+    resolved = repeatability.load_repeatability_deployment(source, resolve_environment=True)
+    assert resolved == with_kv_warmup_defaults(overrides)
+    handed_off = repeatability.load_repeatability_deployment(source)
+    assert plan.generator_config_sha256 in repeatability._deployment_hashes(handed_off)
+    if historical != "current":
+        assert handed_off == resolved
+
+    calls = _fake_collector(monkeypatch)
+    report = repeatability.run_repeatability(
+        **_args((plan, source, checkpoint), tmp_path, generator_overrides=handed_off)
+    )
+    assert report["status"] == "passed", report
+    assert calls
+
+    _, compared, _ = _collection_controls(plan.cells, resolved)
+    assert compared["K8sConfig"]["extra_env"][0] == {"name": "CUSTOM_AUTH", "value": token}
+    # Inspection needs no access to the caller's credentials, but still checks
+    # the frozen reference/digest representation against the plan.
+    if historical == "current":
+        monkeypatch.delenv("CUSTOM_AUTH")
+    cell = plan.cells[0]
+    raw = source / "cells" / cell.cell_id / "raw"
+    collection = validate_native_collection(cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id="source")
+    result = execution_evidence.inspect_execution_evidence(cell, raw, collection, plan=plan)
+    assert result["status"] == "qualified", result
+    archive["K8sConfig"]["k8s_image"] = "changed:image"
+    path.write_text(json.dumps(archive))
+    monkeypatch.setenv("CUSTOM_AUTH", token)
+    with pytest.raises(ValueError, match="differ from the source plan"):
+        repeatability.load_repeatability_deployment(source)

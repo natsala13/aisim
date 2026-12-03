@@ -1,0 +1,156 @@
+{
+ "files": [
+  {
+   "path": "receipts/6762899/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6762899/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/aggregated.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.selfservice.json",
+   "bytes": 4552,
+   "sha256": "3f63ecf95f4adb831d822fad0e2a2c0b808b36ef19af4b746969df0aa3475427",
+   "edited": true,
+   "source_sha256": "497e4f46827b536fc16ea336874481e52850005873c61a8819dd836885950679",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.after-idle.json",
+   "bytes": 11847,
+   "sha256": "328ab4e9560328d037568bc4542c70fbbe21c99a4e7f8c2487b9a6bcb08fda9b",
+   "edited": true,
+   "source_sha256": "afb7b424077542822d6229cffe5a649cb36417d9e2465d1a8aad44d204207707",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.after-idle-by-tier.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.after-idle-by-tier.json",
+   "bytes": 1115,
+   "sha256": "d9a8b72fad16b9d497359c5f7a3c47e29ac9834c5fb0f4d523712dfc2d8beedd",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6762900/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.selfservice.json",
+   "bytes": 3132,
+   "sha256": "7d5fb47a1243833234cc1b85afba0d5de544e209de2a549e16ee659e3161e453",
+   "edited": true,
+   "source_sha256": "ab864ba95f0fcd54242cbd7d0ac4fd5169cca4364eadf0bda79200b5a49bada7",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.after-idle.json",
+   "bytes": 8947,
+   "sha256": "91a3d251ae30dc469c324ef157ef7099c3109abcd632ac78158a2d9dc13d8b8d",
+   "edited": true,
+   "source_sha256": "5d574c039f626dffae319b23e926837afc10d6f6f5cb7bbf3c1d7a360f3f7b16",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.after-idle-by-tier.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.after-idle-by-tier.json",
+   "bytes": 3193,
+   "sha256": "5541d109fcd48829b810e247d3b6523216c03e2e8dba34dda68e41ac2302aa64",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.first-chunk-example.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.first-chunk-example.json",
+   "bytes": 1102,
+   "sha256": "5f89466da919dc461118d1edf55d7e7af5c1635cb2c07df9f240d78afcba88e0",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.selfservice.json",
+   "bytes": 3134,
+   "sha256": "84aa3bfe99cfac93d8d54bc50f4c87031c4f827601981b52df3b4e007da8d977",
+   "edited": true,
+   "source_sha256": "78dc22fc2e8a30a1cf6be073a67cee3d25d9bac561bbb76da0c9fdec1a680380",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/decode.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.after-idle.json",
+   "bytes": 8972,
+   "sha256": "53ff900c3cbf92cabbfee19ce682cb7d2771bec9cbf1c2c78add0e98f24a041c",
+   "edited": true,
+   "source_sha256": "88813dcfdeac30a2b2a501f3ab572ff0234424fd798f7d2b1012a402498ba937",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "tables.md",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/tables.md",
+   "bytes": 6366,
+   "sha256": "977e8f7ee26707f0606e7d898b21350ca7f860bec5b4b59fd6aaa36876f18905",
+   "edited": false
+  },
+  {
+   "path": "label-comparison.md",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/label-comparison.md",
+   "bytes": 3599,
+   "sha256": "81e4c1d73519139715a956585c14e6a5d5023b514c26cc0fb745be58c52cec69",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6751332/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/timing-check.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/timing-check.json",
+   "bytes": 474,
+   "sha256": "a13bbdd726d60b855f4f008bea97dfb5b83eac3f4fab0703da096e38465247ee",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/reuse-check.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/reuse-check.json",
+   "bytes": 612,
+   "sha256": "5644273ecdbd476ef8a8164aeb2527f78a61044bdf05cfed3d611814a405cea2",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6751333/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/timing-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/timing-check.json",
+   "bytes": 423,
+   "sha256": "2508cc20d0ca4b19c298cf24717e9acbb47eb57cf0b599501d1665500266b8bd",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/reuse-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/reuse-check.json",
+   "bytes": 609,
+   "sha256": "de98b40fa067f82f33b4ec1701b829a0aeb7975ada21f441390a11fcb780ccee",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/timing-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/timing-check.json",
+   "bytes": 375,
+   "sha256": "17bf012e4b5e04d0e94aa3504ae8dfb4d22477597fa870006c5c7cc1b71b7cfe",
+   "edited": false
+  }
+ ]
+}

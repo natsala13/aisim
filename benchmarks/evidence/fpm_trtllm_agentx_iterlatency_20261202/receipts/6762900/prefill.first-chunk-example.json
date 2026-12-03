@@ -1,0 +1,41 @@
+{
+  "first_chunk": "one prefill request, 4,096 new tokens, no existing context, no decode request",
+  "by_label": {
+    "iterLatencyMS / 1000": {
+      "job": "6762900",
+      "predicted_ms": [
+        786.9
+      ],
+      "training_half": {
+        "first_chunks": 120,
+        "after_idle": 56,
+        "median_label_ms_after_idle": 3379.5201778411865,
+        "other": 64,
+        "median_label_ms_other": 130.25856018066406
+      },
+      "test_half_not_after_idle": {
+        "first_chunks": 75,
+        "median_label_ms": 82.78584480285645,
+        "predicted_over_twice_the_label": 57
+      }
+    },
+    "gpuForwardTimeMS / 1000": {
+      "job": "6418391",
+      "predicted_ms": [
+        72.5
+      ],
+      "training_half": {
+        "first_chunks": 132,
+        "after_idle": 53,
+        "median_label_ms_after_idle": 71.60038757324219,
+        "other": 79,
+        "median_label_ms_other": 71.47443389892578
+      },
+      "test_half_not_after_idle": {
+        "first_chunks": 73,
+        "median_label_ms": 69.92530822753906,
+        "predicted_over_twice_the_label": 0
+      }
+    }
+  }
+}

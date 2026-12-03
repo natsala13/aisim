@@ -21,6 +21,7 @@ from scripts.e2e_accuracy.agentx_contract import (
     detail_path,
     driver_digest,
     score,
+    validate_public,
     validate_result,
 )
 from scripts.e2e_accuracy.agentx_metrics import (
@@ -30,8 +31,16 @@ from scripts.e2e_accuracy.agentx_metrics import (
     request_metrics,
     step_accumulator,
     step_summary,
+    warmup_exclusion,
+    warmup_metrics,
+    warmup_requests,
 )
-from scripts.e2e_accuracy.run_agentx_accuracy import apply_performance_model, cpu_overhead, performance_models
+from scripts.e2e_accuracy.run_agentx_accuracy import (
+    apply_performance_model,
+    cpu_overhead,
+    performance_models,
+    warmup_block,
+)
 
 
 def pair(silicon_tpot, predicted_tpot, silicon_ttft=100.0, predicted_ttft=120.0):
@@ -508,3 +517,202 @@ def test_learned_models_retrain_every_evaluation(tmp_path, monkeypatch):
     agentx_learned.train_artifact(spec, (42,), tmp_path, output)
     agentx_learned.train_artifact(spec, (42,), tmp_path, output)
     assert len(trained) == 2 and json.loads(output.read_text()) == {"wheel": 2}
+
+
+def warmup_observations(count=400, cold_requests=2):
+    """Cold-start requests (TTFT 9 s and 8 s) issued at 0 and 50 ms, then steady requests every second."""
+    rows = []
+    for i in range(count):
+        cold = i < cold_requests
+        rows.append(
+            observation(
+                f"r{i}",
+                start_ms=(0, 50)[i] if cold else 10_000 + 1000 * (i - cold_requests),
+                ttft_ms=(9000.0, 8000.0)[i] if cold else 100.0,
+                tpot_ms=10.0,
+            )
+        )
+    return rows
+
+
+def warmup_predictions(rows, ttft=110.0, skip=()):
+    return [observation(r["key"], ttft_ms=ttft, tpot_ms=11.0) for i, r in enumerate(rows) if i not in skip]
+
+
+def test_warmup_exclusion_is_the_prefix_issued_before_the_first_first_token():
+    selection = warmup_exclusion([("a", 0.0, 9000.0), ("b", 50.0, 8000.0), ("c", 10_000.0, 100.0)])
+    # The earliest first token is b's, at 8050 ms; a and b were issued before it, c after.
+    assert selection["window_start_ms"] == 0.0 and selection["window_end_ms"] == 8050.0
+    assert selection["excluded"] == {"a", "b"}
+    # A request issued exactly at the window end is a warm-up request.
+    assert warmup_exclusion([("a", 0.0, 100.0), ("b", 100.0, 5.0)])["excluded"] == {"a", "b"}
+    # At concurrency 1 the first request alone is the window.
+    assert warmup_exclusion([("a", 0.0, 100.0), ("b", 200.0, 5.0)])["excluded"] == {"a"}
+    assert warmup_exclusion([]) is None
+
+
+def test_warmup_selection_reads_silicon_fields_only():
+    rows = warmup_observations()
+    pairs = score(rows, warmup_predictions(rows), "successful_profile_span")["pairs"]
+    # Other predictions of the same measurement, including missing ones, select the same requests.
+    other = score(rows, warmup_predictions(rows, ttft=9999.0, skip={5, 9}), "successful_profile_span")["pairs"]
+    selection, again = warmup_requests(rows, pairs, 1), warmup_requests(rows, other, 1)
+    assert selection == again == {"window_s": 8.05, "requests": [1, 2]}
+
+
+def test_warmup_metrics_drop_both_sides_and_leave_the_official_metrics_alone():
+    rows = warmup_observations()
+    pairs = score(rows, warmup_predictions(rows), "successful_profile_span")["pairs"]
+    official = request_metrics(pairs)
+    block = warmup_metrics(pairs, warmup_requests(rows, pairs, 1))
+    assert request_metrics(pairs) == official
+    assert block["rule"] == "W1" and block["requests"] == [1, 2] and block["excluded_matched"] == 2
+    assert official["ttft_ms"]["n"] == 400 and block["ttft_ms"]["n"] == 398
+    # The prediction (110 ms) misses the two cold starts (9 s, 8 s); without them it misses only by 10 %.
+    assert official["ttft_ms"]["e2e"] == pytest.approx(100 * (1 - 44_000 / 56_800))
+    assert block["ttft_ms"]["e2e"] == pytest.approx(10.0)
+    assert block["tpot_ms"]["e2e"] == pytest.approx(10.0)
+    assert warmup_metrics(pairs, None) is None
+
+
+def test_warmup_is_unavailable_without_issue_times_or_when_v1_fails():
+    rows = warmup_observations()
+    pairs = score(rows, warmup_predictions(rows), "successful_profile_span")["pairs"]
+    # A completed request with a TTFT but no issue time: stop, never substitute another rule.
+    missing = [{**r, "start_ms": None} if i == 7 else r for i, r in enumerate(rows)]
+    assert warmup_requests(missing, pairs, 1) is None
+    # A request that did not complete is not part of the cohort and needs no issue time.
+    failed = [{**r, "status": "failed", "start_ms": None, "ttft_ms": None} if i == 7 else r for i, r in enumerate(rows)]
+    assert warmup_requests(failed, pairs, 1)["requests"] == [1, 2]
+    # V1: thirty requests issued together exceed max(lanes, 1 % of the matched requests) at one lane, not at 30 lanes.
+    burst = [observation(f"b{i}", start_ms=0, ttft_ms=9000.0 + i) for i in range(30)]
+    burst_pairs = score(burst, warmup_predictions(burst), "successful_profile_span")["pairs"]
+    assert warmup_requests(burst, burst_pairs, 1) is None
+    assert len(warmup_requests(burst, burst_pairs, 30)["requests"]) == 30
+
+
+def test_warmup_v1_compares_matched_exclusions_with_the_larger_of_lanes_and_one_percent():
+    def burst_point(k):
+        rows = [observation(f"b{i}", start_ms=0, ttft_ms=9000.0 + i, tpot_ms=10.0) for i in range(k)]
+        rows += [observation(f"s{i}", start_ms=20_000 + 1000 * i, ttft_ms=100.0) for i in range(400 - k)]
+        return rows
+
+    # 400 matched requests: the 1 % branch allows 4 at one lane, and not 5; five lanes allow 5.
+    four, five = burst_point(4), burst_point(5)
+    four_pairs = score(four, warmup_predictions(four), "successful_profile_span")["pairs"]
+    five_pairs = score(five, warmup_predictions(five), "successful_profile_span")["pairs"]
+    assert warmup_requests(four, four_pairs, 1)["requests"] == [1, 2, 3, 4]
+    assert warmup_requests(five, five_pairs, 1) is None
+    assert warmup_requests(five, five_pairs, 5)["requests"] == [1, 2, 3, 4, 5]
+    # The selection reads silicon only, but V1 counts matched requests: with 100 predictions missing the same
+    # measurement gives 300 matched requests and a limit of 3, so W1 is unavailable; it never selects other requests.
+    fewer = score(four, warmup_predictions(four, skip=set(range(10, 110))), "successful_profile_span")["pairs"]
+    assert warmup_requests(four, fewer, 1) is None
+    assert warmup_block(four, four_pairs, 1, True)["requests"] == [1, 2, 3, 4]
+    assert warmup_block(four, fewer, 1, True) is None
+
+
+def test_warmup_is_unavailable_for_a_negative_ttft_and_needs_one_pair_per_reference():
+    rows = warmup_observations()
+    pairs = score(rows, warmup_predictions(rows), "successful_profile_span")["pairs"]
+    negative = [{**r, "ttft_ms": -5.0} if i == 7 else r for i, r in enumerate(rows)]
+    assert warmup_requests(negative, pairs, 1) is None
+    with pytest.raises(ValueError):
+        warmup_requests(rows[:-1], pairs, 1)
+
+
+def test_the_run_driver_publishes_warmup_metrics_only_for_completed_runs():
+    rows = warmup_observations()
+    pairs = score(rows, warmup_predictions(rows), "successful_profile_span")["pairs"]
+    block = warmup_block(rows, pairs, 1, True)
+    assert block == warmup_metrics(pairs, warmup_requests(rows, pairs, 1))
+    assert block["excluded"] == 2 and block["excluded_matched"] == 2
+    assert warmup_block(rows, pairs, 1, False) is None
+
+
+def test_warmup_counts_an_unmatched_exclusion_but_not_as_matched():
+    rows = warmup_observations()
+    pairs = score(rows, warmup_predictions(rows, skip={1}), "successful_profile_span")["pairs"]
+    block = warmup_metrics(pairs, warmup_requests(rows, pairs, 1))
+    assert block["requests"] == [1, 2] and block["excluded_matched"] == 1
+    assert block["ttft_ms"]["n"] == 398
+
+
+def warmup_published(cold_requests=2, **changes):
+    rows = warmup_observations(cold_requests=cold_requests)
+    scores = score(rows, warmup_predictions(rows), "successful_profile_span")
+    run = published(**scores, measured_requests=len(rows), **changes)
+    run["accuracy_metrics"]["warmup"] = warmup_metrics(run["pairs"], warmup_requests(rows, run["pairs"], run["lanes"]))
+    return run
+
+
+def test_published_warmup_metrics_reconcile_with_pairs_and_v1():
+    run = warmup_published()
+    validate_result(run)
+    validate_public({"accuracy_metrics": run["accuracy_metrics"]})
+    # W1 is optional (older publications) and may be unavailable (None).
+    older = json.loads(json.dumps(run))
+    del older["accuracy_metrics"]["warmup"]
+    validate_result(older)
+    older["accuracy_metrics"]["warmup"] = None
+    validate_result(older)
+    for change in (
+        lambda r: r["accuracy_metrics"]["warmup"].update(rule="W2"),
+        lambda r: r["accuracy_metrics"]["warmup"].update(window_s=-1.0),
+        lambda r: r["accuracy_metrics"]["warmup"].update(requests=[1, 3]),
+        lambda r: r["accuracy_metrics"]["warmup"].update(requests=[2, 1]),
+        lambda r: r["accuracy_metrics"]["warmup"].update(requests=[1, 401]),
+        lambda r: r["accuracy_metrics"]["warmup"].update(excluded_matched=1),
+        lambda r: r["accuracy_metrics"]["warmup"].update(excluded=3),
+        # Counters are exact integers: 2.0 equals 2 but is refused.
+        lambda r: r["accuracy_metrics"]["warmup"].update(excluded=2.0),
+        lambda r: r["accuracy_metrics"]["warmup"].update(excluded_matched=2.0),
+        lambda r: r["accuracy_metrics"]["warmup"]["ttft_ms"].update(
+            n=r["accuracy_metrics"]["warmup"]["ttft_ms"]["n"] * 1.0
+        ),
+        lambda r: r["accuracy_metrics"]["warmup"]["tpot_ms"].update(excluded=0.0),
+        lambda r: r["accuracy_metrics"]["warmup"]["tpot_ms"].update(excluded=False),
+        lambda r: r["accuracy_metrics"]["warmup"]["ttft_ms"].update(e2e=1.0),
+        lambda r: r["accuracy_metrics"]["warmup"]["tpot_ms"].update(n=5),
+        lambda r: r["accuracy_metrics"]["warmup"].update(extra=1),
+        # V1: ten exclusions at one lane exceed max(1, 1 % of 400 matched requests).
+        lambda r: r["accuracy_metrics"]["warmup"].update(requests=list(range(1, 11)), excluded_matched=10),
+    ):
+        broken = json.loads(json.dumps(run))
+        change(broken)
+        with pytest.raises(ValueError):
+            validate_result(broken)
+
+
+def test_published_warmup_counters_reject_booleans_where_the_expected_count_is_one():
+    run = warmup_published(cold_requests=1)
+    assert (
+        run["accuracy_metrics"]["warmup"]["excluded"] == 1
+        and run["accuracy_metrics"]["warmup"]["excluded_matched"] == 1
+    )
+    validate_result(run)
+    for key in ("excluded", "excluded_matched"):
+        for bad in (True, 1.0):
+            broken = json.loads(json.dumps(run))
+            broken["accuracy_metrics"]["warmup"][key] = bad
+            with pytest.raises(ValueError):
+                validate_result(broken)
+
+
+def test_unavailable_runs_cannot_publish_warmup_metrics():
+    run = warmup_published()
+    unavailable = score(warmup_observations(), [], run["boundary"])
+    run.update(
+        outcome="failed",
+        reason="replay_process_failed",
+        prediction=unavailable["prediction"],
+        point_errors=unavailable["point_errors"],
+        request_errors=unavailable["request_errors"],
+        pairs=unavailable["pairs"],
+        coverage=unavailable["coverage"],
+    )
+    run["accuracy_metrics"].update(tpot_ms=None, ttft_ms=None)
+    with pytest.raises(ValueError):
+        validate_result(run)
+    run["accuracy_metrics"]["warmup"] = None
+    validate_result(run)

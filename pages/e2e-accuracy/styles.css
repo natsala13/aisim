@@ -771,6 +771,12 @@ dialog::backdrop { background: #0009; }
 .agentx-table { width:100%; min-width:1000px; }
 .agentx-table small { display:block; margin-top:4px; font-weight:normal; color:var(--muted); font-size:11px; }
 .agentx-table td { font-variant-numeric:tabular-nums; }
+.agentx-w1-title { margin:32px 0 8px; font-size:20px; }
+.agentx-w1-note { max-width:80ch; margin:0 0 12px; color:var(--muted); font-size:13px; }
+.agentx-w1-table { width:100%; min-width:1000px; }
+.agentx-w1-table small { display:block; margin-top:4px; font-weight:normal; color:var(--muted); font-size:11px; }
+.agentx-w1-table td { font-variant-numeric:tabular-nums; }
+.agentx-w1-table tbody th { background:transparent; }
 .agentx-table tbody th { background:transparent; }
 .agentx-model button { border:0; background:transparent; color:inherit; text-align:left; font:inherit; font-weight:650; cursor:pointer; }
 [data-agentx-parent] th { padding-left:28px; }

@@ -205,6 +205,19 @@ replicas keep their domain. A width a [regression or learned snapshot](../perf-m
 records as `"unknown"` must be one explicit value, and its recorded `deployment_limits` fix the
 role's KV capacity and cap its scheduler domains.
 
+Grouped FPM scheduler domains stay attached to each selected topology through
+sampling and deployment. Measured memory requires the recorded token and sequence
+limits. An explicit GPU memory fraction domain must include the recorded
+`gpu_memory_utilization`, which the selected topology uses. Declared resources
+permit choices within their bounds. For a declared window cache, search checks
+startup capacity at the largest allowed GPU memory fraction and retains smaller
+fitting chunks. When the memory fraction varies, search checks startup capacity
+again for each sampled fraction. For full-attention and state groups without a
+sliding window, startup capacity at a fixed context is independent of prefill
+chunk size. An unpinned P/D pair missing transfer evidence can be skipped while a
+valid aggregated branch remains available. Conflicting or corrupt evidence still
+fails validation, as does missing transfer evidence for a P/D-only search.
+
 <a id="optimizer-controls"></a>
 
 ## Optimizer Controls
@@ -319,9 +332,12 @@ integers. Each role's KV-feasibility check uses its override, then shared
 `context_length`, then the resolved model maximum. Heterogeneous P/D workers
 and AFD companions use their own role's limit.
 
+An unpinned grouped search excludes incompatible prefill and decode pairs, such as workers that select different attention backends. Other compatible pairs or an aggregated deployment can still run. A capture whose own initialized settings contradict its selected deployment fails validation.
+
 Candidate serialization and generated worker payloads preserve explicit role
-or shared limits. When neither is set, the payload leaves `max_model_len`
-unset even though feasibility filtering used the model maximum. See
+or shared limits. When both are omitted, grouped FPM prefill and decode workers use the profile’s
+`context_length` for `max_model_len`, including when prefix caching is disabled. Other
+workers retain their runtime default where the payload omits the field. See
 [worker context limits](../replay/engine/workers.md#context-limits) for public
 configuration and synthetic workload validation.
 
@@ -386,7 +402,9 @@ Every resulting candidate records `kv_load_ratio`, the derived `concurrency`,
 `kv_load_capacity_tokens` and per-role `*_kv_capacity_tokens`. These token fields
 are absent for grouped caches, which instead record `kv_load_capacity_bytes`,
 `kv_load_request_cache_bytes`. Consumers must treat token-capacity fields as optional
-and use the byte-based fields for grouped layouts.
+and use the byte-based fields for grouped layouts. Grouped prefill sizing uses
+`isl` occupied tokens per request. Grouped decode and aggregated sizing use
+`isl + floor(osl / 2)`.
 
 ## `num_request_ratio` (synthetic length scales with the load)
 

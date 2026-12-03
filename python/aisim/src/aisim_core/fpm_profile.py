@@ -11,6 +11,7 @@ bytes or a runtime cache allocation. Provenance records how values were obtained
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -21,6 +22,21 @@ from . import quantization
 _PositiveInt = Annotated[int, Field(gt=0)]
 _Bytes = Annotated[int, Field(ge=0, le=2**53)]
 _Nonempty = Annotated[str, Field(min_length=1, pattern=r"\S")]
+# Unicode White_Space used by Rust str::trim (Python str.strip also accepts U+001C through U+001F).
+_DTYPE_SPACE = "\t\n\v\f\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
+_DTYPE_NAMES = ("float16", "half", "fp16", "bfloat16", "bf16", "float32", "float", "fp32", "float64", "double", "fp64")
+
+
+def _dtype_schema_pattern() -> str:
+    # JSON Schema patterns must express the case alternatives without Python's inline regex flags.
+    def ascii_name(name: str) -> str:
+        return "".join(f"[{c}{c.upper()}]" if c.isalpha() else re.escape(c) for c in name)
+
+    padding = "[" + "".join(rf"\u{ord(c):04x}" for c in _DTYPE_SPACE) + "]*"
+    names = "|".join(map(ascii_name, _DTYPE_NAMES))
+    return f"^{padding}(?:{ascii_name('torch.')})?(?:{names}){padding}$"
+
+
 _MUTABLE_REFERENCES = {"main", "master", "head", "latest", "current", "unknown", "tbd", "unpinned"}
 
 
@@ -112,6 +128,10 @@ class FpmCacheGroup(_ProfileModel):
     block for one or two steps. vLLM's startup sizing in that mode counts
     ``2 + k + c`` blocks for a Mamba group, where ``c`` is the spec's
     ``num_prefill_checkpoint_blocks``. It counts 1 block for a ring group.
+    The peak bound of the cache budget (``request_peak_cache_bytes``) counts
+    those ``2 + k + c`` blocks for a prefix-cacheable state group of a
+    profile that records ``mamba_cache_mode: align``. ``blocks_per_request``
+    stays the steady count.
 
     Four optional fields describe the group beyond its geometry.
     ``prefix_cacheable`` says whether vLLM's manager for the group takes part in
@@ -192,7 +212,9 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
     This capacity already accounts for runtime graph and workspace reservations.
     It is not a non-KV memory limit and must not be rescaled to another setting.
     The three optional prefix-caching fields record the settings that the probe
-    ran with. Selection and sizing do not read them. Grouped prefix caching
+    ran with. Selection does not read them. Sizing reads only
+    ``mamba_cache_mode``, and only for the peak bound of a state group
+    (``request_peak_cache_bytes``). Grouped prefix caching
     needs ``enable_prefix_caching`` true and ``hash_block_size_tokens``, and
     replay then hashes prompts in blocks of ``hash_block_size_tokens``. Replay models grouped prefix
     caching for vLLM 0.31.0, 0.32.0 and 0.33.0 only. For a linear profile, the
@@ -211,6 +233,30 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
     # backend_version, which is a dataset label.
     # _prefix_caching owns the validation order and error text shared with Rust; export its nonblank rule too.
     runtime_framework_version: Annotated[str, Field(json_schema_extra={"minLength": 1, "pattern": r"\S"})] | None = None
+
+    # The initialized vLLM ModelConfig.dtype, separate from the KV cache and FMHA precision.
+    model_dtype: Annotated[str, Field(min_length=1, json_schema_extra={"pattern": _dtype_schema_pattern()})] | None = (
+        Field(
+            default=None,
+            description=(
+                "The loader validates the initialized model dtype as float16, half, fp16, bfloat16, bf16, "
+                "float32, float, fp32, float64, double or fp64, case-insensitively with an optional torch. prefix."
+            ),
+        )
+    )
+
+    @field_validator("model_dtype")
+    @classmethod
+    def _model_dtype(cls, value: str | None) -> str | None:
+        if value is not None:
+            dtype = value.strip(_DTYPE_SPACE).lower().removeprefix("torch.")
+            if not dtype:
+                raise ValueError("model_dtype must be nonempty")
+            if dtype in ("auto", "unknown"):
+                raise ValueError("initialized model_dtype must be a concrete dtype")
+            if dtype not in _DTYPE_NAMES:
+                raise ValueError("unsupported initialized model_dtype")
+        return value
 
     @model_validator(mode="after")
     def _prefix_caching(self) -> FpmRuntimeMemoryProfile:
@@ -232,6 +278,7 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
             "mamba_cache_mode",
             "hash_block_size_tokens",
             "runtime_framework_version",
+            "model_dtype",
         ):
             if getattr(self, name) is None:
                 result.pop(name, None)

@@ -2624,6 +2624,318 @@ fn state_cache_handoff_adds_one_state_copy_to_transfer_time() {
     assert!((delta - 8.0).abs() < 1e-6, "delta={delta}");
 }
 
+/// One grouped prefill and one grouped decode worker for vLLM `version`, with
+/// the six GLM-5.3-Flash groups at TP 4 and an fp8 cache: the attention
+/// group, the tail ring and four KDA states. Each group carries the bytes
+/// that vLLM's NIXL connector reads for one of its blocks on one rank on
+/// `version`. A live run measured the attention value and the sum of the
+/// other five groups (`benchmarks/evidence/nixl-pd-transfer-bytes-20261115/`).
+/// The split of that sum among the groups is a reading of the connector
+/// code. On vLLM 0.33.0 a log of each group measured the six values, and the
+/// run moved the rows of vLLM 0.32.0
+/// ([0.33.0 measurements](https://github.com/ai-dynamo/aisim/blob/e347f817d4921f99010298cd9a0a63a4d395c092/benchmarks/evidence/nixl-pd-transfer-bytes-20261117/README.md)). Every page is
+/// 13,045,120 bytes, and the pool holds 128 pages. Prefix caching is off.
+fn grouped_glm_disagg_config(version: &str, checkpoint: bool) -> TestDisaggConfig {
+    use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
+    const GLM_PAGE: u64 = 13_045_120;
+    let transfer_bytes: [u64; 6] = match version {
+        "0.31.0" => [
+            13_045_120, 13_045_120, 9_768_960, 9_768_960, 9_768_960, 9_768_960,
+        ],
+        "0.32.0" | "0.33.0" => [
+            21_978_496, 92_288, 9_768_960, 9_768_960, 9_768_960, 9_768_960,
+        ],
+        _ => unreachable!("no measured GLM-5.3-Flash transfer bytes"),
+    };
+    // Name, kind, layers, block, prefix_cacheable.
+    let groups = [
+        ("mla", FpmCacheKind::Attention, 22, 2176, true),
+        ("kpool_tail", FpmCacheKind::State, 11, 4, false),
+        ("kda_0", FpmCacheKind::State, 9, 2176, true),
+        ("kda_1", FpmCacheKind::State, 9, 2176, true),
+        ("kda_2", FpmCacheKind::State, 8, 2176, true),
+        ("kda_3", FpmCacheKind::State, 8, 2176, true),
+    ]
+    .into_iter()
+    .zip(transfer_bytes)
+    .map(|((name, kind, num_layers, block, cacheable), bytes)| {
+        let state = kind == FpmCacheKind::State;
+        FpmCacheGroup {
+            name: name.into(),
+            kind,
+            num_layers,
+            block_size_tokens: block,
+            page_size_bytes: GLM_PAGE,
+            sliding_window: None,
+            blocks_per_request: state.then_some(1),
+            prefix_cacheable: Some(cacheable),
+            transfer_bytes_per_block: Some(bytes),
+            // Prefix caching on vLLM 0.32.0 needs the count. The count is the
+            // fixture's choice: with `checkpoint`, each KDA group has one
+            // FlashKDA checkpoint block at alignment 16, and without it none.
+            prefill_checkpoint_blocks: (state && cacheable).then_some(u32::from(checkpoint)),
+            prefill_checkpoint_alignment: (state && cacheable && checkpoint).then_some(16),
+        }
+    })
+    .collect::<Vec<_>>();
+    let mut config = disagg_config();
+    config.num_prefill_workers = 1;
+    config.num_decode_workers = 1;
+    for args in [&mut config.prefill_args, &mut config.decode_args] {
+        args.enable_prefix_caching = false;
+        args.vllm_version = Some(version.into());
+        args.kv_cache_groups = groups.clone();
+        args.kv_cache_capacity_bytes = Some(128 * GLM_PAGE);
+        args.max_num_batched_tokens = 8192;
+        args.max_model_len = Some(200_000);
+    }
+    config
+}
+
+/// The handoff time of each request less the one without a transfer delay,
+/// in ms, at 1 GB/s: the bytes of one rank over 10^6.
+fn grouped_glm_transfer_ms(config: &TestDisaggConfig, requests: &[DirectRequest]) -> Vec<f64> {
+    let handoff_ms = |bandwidth: Option<f64>| {
+        let mut config = config.clone();
+        config.prefill_args.kv_transfer_bandwidth = bandwidth;
+        let (collector, stats) = run_trace_collect(&config, requests.to_vec(), None, 1.0);
+        assert_eq!(
+            collector.finish().request_counts.completed_requests,
+            requests.len()
+        );
+        requests
+            .iter()
+            .map(|request| stats.handoff_ms[&request.uuid.unwrap()])
+            .collect::<Vec<_>>()
+    };
+    let (timed, untimed) = (handoff_ms(Some(1.0)), handoff_ms(None));
+    timed.iter().zip(&untimed).map(|(t, u)| t - u).collect()
+}
+
+#[test]
+fn grouped_glm_shaped_handoff_moves_the_measured_bytes() {
+    // Each case is a measured row of
+    // `benchmarks/evidence/nixl-pd-transfer-bytes-20261115/` or, for vLLM
+    // 0.33.0, of the 0.33.0 connector measurements cited above with a
+    // cold decode rank: the bytes that the connector reads on one rank for a
+    // prompt of N tokens. The prefill rank computes N - 1 tokens, every
+    // attention block of them moves whole, and each state group moves one
+    // block.
+    for (version, rows) in [
+        (
+            "0.31.0",
+            [
+                (1_000, 65_166_080),
+                (2_176, 65_166_080),
+                (2_177, 65_166_080),
+                (5_000, 91_256_320),
+                (30_000, 234_752_640),
+                (130_000, 834_828_160),
+            ],
+        ),
+        (
+            "0.32.0",
+            [
+                (1_000, 61_146_624),
+                (2_176, 61_146_624),
+                (2_177, 61_146_624),
+                (5_000, 105_103_616),
+                (30_000, 346_867_072),
+                (130_000, 1_357_877_888),
+            ],
+        ),
+        (
+            "0.33.0",
+            [
+                (1_000, 61_146_624),
+                (2_176, 61_146_624),
+                (2_177, 61_146_624),
+                (5_000, 105_103_616),
+                (30_000, 346_867_072),
+                (130_000, 1_357_877_888),
+            ],
+        ),
+    ] {
+        let mut config = grouped_glm_disagg_config(version, false);
+        config.prefill_args.kv_transfer_timing_mode = KvTransferTimingMode::FullPrompt;
+        for (prompt, bytes) in rows {
+            let [delta] = grouped_glm_transfer_ms(&config, &[request(1, prompt, 2, 0.0)])[..]
+            else {
+                unreachable!("one request");
+            };
+            assert!(
+                (delta - bytes as f64 / 1e6).abs() < 1e-6,
+                "{version} N {prompt}: delta={delta}"
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_destination_missing_mode_moves_the_missing_blocks_and_the_state() {
+    // Every prompt is a run of the same token, so each shares the prefix of
+    // the one before it. Each arrives after the one before it completes. The
+    // first is the measured new prompt of 5,000 tokens, and the second the
+    // measured same prompt again, for which the decode rank holds 2 of the 3
+    // attention blocks of the 4,999 transferred tokens. The third, of 2,177
+    // tokens, transfers 2,176 tokens, whose one block the decode rank holds.
+    let requests = [
+        request(1, 5_000, 2, 0.0),
+        request(2, 5_000, 2, 1_000.0),
+        request(3, 2_177, 2, 2_000.0),
+    ];
+    // vLLM 0.31.0, then vLLM 0.32.0 and vLLM 0.33.0, each without and with
+    // FlashKDA checkpoint blocks. A state group moves its running block only,
+    // and the decode rank reserves no checkpoint block, so the two rows of a
+    // version expect the same times.
+    for (version, checkpoint, new_bytes, again_bytes) in [
+        ("0.31.0", false, 91_256_320, 65_166_080),
+        ("0.32.0", false, 105_103_616, 61_146_624),
+        ("0.32.0", true, 105_103_616, 61_146_624),
+        ("0.33.0", false, 105_103_616, 61_146_624),
+        ("0.33.0", true, 105_103_616, 61_146_624),
+    ] {
+        let mut config = grouped_glm_disagg_config(version, checkpoint);
+        for args in [&mut config.prefill_args, &mut config.decode_args] {
+            args.enable_prefix_caching = true;
+            args.prefix_match_unit = Some(2176);
+            args.kv_transfer_timing_mode = KvTransferTimingMode::DestinationMissing;
+        }
+        let [new_ms, again_ms, full_hit_ms] = grouped_glm_transfer_ms(&config, &requests)[..]
+        else {
+            unreachable!("three requests");
+        };
+        // The cold decode rank lacks the 3 attention blocks: the measured row
+        // of the new prompt.
+        assert!(
+            (new_ms - new_bytes as f64 / 1e6).abs() < 1e-6,
+            "{version} checkpoint={checkpoint}: new={new_ms}"
+        );
+        // The decode rank holds 2 blocks, so 1 block and the fixed bytes
+        // move: the measured row of the same prompt again.
+        assert!(
+            (again_ms - again_bytes as f64 / 1e6).abs() < 1e-6,
+            "{version} checkpoint={checkpoint}: again={again_ms}"
+        );
+        // No remote blocks are read for the last prompt (pull_scheduler.py:149-156).
+        // Its notification still reaches the source and the request completes.
+        assert!(
+            full_hit_ms.abs() < 1e-6,
+            "{version} checkpoint={checkpoint}: {full_hit_ms}"
+        );
+    }
+}
+
+#[rstest::rstest]
+fn grouped_destination_prices_each_full_attention_groups_missing_pages(
+    #[values("0.31.0", "0.32.0", "0.33.0")] version: &str,
+    #[values(0, 1)] cached_group: usize,
+) {
+    let mut config = grouped_glm_disagg_config(version, false);
+    let groups = [64 * 1024, 128 * 1024]
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| crate::perfmodel::FpmCacheGroup {
+            name: format!("full_{index}"),
+            kind: crate::perfmodel::FpmCacheKind::Attention,
+            num_layers: 1,
+            block_size_tokens: 16,
+            // Prefix caching uses equal allocator pages; the connector's
+            // transfer widths can differ from those pages and from each other.
+            page_size_bytes: 128 * 1024,
+            sliding_window: None,
+            blocks_per_request: None,
+            prefix_cacheable: Some(index == cached_group),
+            transfer_bytes_per_block: Some(bytes),
+            prefill_checkpoint_blocks: None,
+            prefill_checkpoint_alignment: None,
+        })
+        .collect::<Vec<_>>();
+    for args in [&mut config.prefill_args, &mut config.decode_args] {
+        args.kv_cache_groups = groups.clone();
+        args.kv_transfer_timing_mode = KvTransferTimingMode::DestinationMissing;
+        args.kv_cache_capacity_bytes = Some(32 * 128 * 1024);
+        args.max_model_len = Some(128);
+        args.max_num_batched_tokens = 128;
+    }
+    // Only decode caches prefixes: the source always reports the full payload.
+    config.decode_args.enable_prefix_caching = true;
+    config.decode_args.prefix_match_unit = Some(16);
+    let requests = vec![request(1, 33, 2, 0.0), request(2, 33, 2, 1_000.0)];
+    let (untimed, _) = run_trace_collect(&config, requests.clone(), None, 1.0);
+    config.prefill_args.kv_transfer_bandwidth = Some(1.0);
+    let (timed, stats) = run_trace_collect(&config, requests.clone(), None, 1.0);
+    // Cold: 3 * (64 + 128) = 576 KiB. On the repeat the cached group
+    // retains 2 pages: 1 * 64 + 3 * 128 = 448 KiB, or, with the wider
+    // group cached, 3 * 64 + 1 * 128 = 320 KiB. This is a synthetic oracle.
+    let expected_bytes = [576 * 1024, if cached_group == 0 { 448 } else { 320 } * 1024];
+    for (request, bytes) in requests.iter().zip(expected_bytes) {
+        let uuid = request.uuid.unwrap();
+        assert_eq!(stats.destination_transfer_units[&uuid], bytes);
+        let baseline = untimed.snapshot(uuid).unwrap();
+        let delayed = timed.snapshot(uuid).unwrap();
+        let delay = delayed.first_token_ms.unwrap() - baseline.first_token_ms.unwrap();
+        assert!(
+            (delay - bytes as f64 / 1e6).abs() < 1e-6,
+            "{version}: {delay}"
+        );
+    }
+    assert_eq!(timed.finish().request_counts.completed_requests, 2);
+
+    // FullPrompt still prices the cold source payload on the repeat, even
+    // though the destination reservation reports its own smaller payload.
+    config.prefill_args.kv_transfer_timing_mode = KvTransferTimingMode::FullPrompt;
+    for delay in grouped_glm_transfer_ms(&config, &requests) {
+        assert!((delay - (576 * 1024) as f64 / 1e6).abs() < 1e-6);
+    }
+}
+
+#[rstest::rstest]
+fn grouped_decode_only_cache_reports_the_destination_hit(#[values(false, true)] capture: bool) {
+    let mut config = grouped_glm_disagg_config("0.33.0", false);
+    config.decode_args.enable_prefix_caching = true;
+    config.decode_args.prefix_match_unit = Some(2176);
+    let requests = VecDeque::from([
+        request(1, 5_000, 2, 0.0),
+        request(2, 5_000, 2, 1_000.0),
+        request(3, 2_177, 2, 2_000.0),
+    ]);
+    let (collector, _) =
+        DisaggRuntime::from_requests(&config, None, None, requests, ReplayMode::Trace)
+            .unwrap()
+            .with_per_request_records(capture)
+            .run()
+            .unwrap();
+    let report = collector.finish();
+    // The repeat keeps two full blocks. For the shorter prompt, attention reaches
+    // 2,176 but there is no state checkpoint there, so decode computes from zero.
+    // All three prefill admissions computed cold.
+    assert_eq!(report.request_counts.completed_requests, 3);
+    if capture {
+        assert_eq!(report.per_request.len(), 3);
+        for (record, decode) in report.per_request.iter().zip([0, 4_352, 0]) {
+            assert_eq!(record.reused_input_tokens, 0);
+            assert_eq!(record.first_admission_reused_input_tokens, 0);
+            assert_eq!(record.decode_reused_input_tokens, Some(decode));
+            assert_eq!(record.admission_history[1].reused_input_tokens, decode);
+        }
+    }
+    assert_eq!(report.prefix_cache_reused_ratio, 0.0);
+    assert_eq!(report.first_admission_prefix_cache_reused_ratio, 0.0);
+}
+
+#[test]
+fn grouped_destination_missing_charges_state_with_no_full_attention_units() {
+    let mut config = grouped_glm_disagg_config("0.33.0", false);
+    for rank in [&mut config.prefill_args, &mut config.decode_args] {
+        rank.kv_cache_groups.retain(|group| group.name != "mla");
+        rank.kv_transfer_timing_mode = KvTransferTimingMode::DestinationMissing;
+    }
+    let bytes = 92_288 + 4 * 9_768_960;
+    let deltas = grouped_glm_transfer_ms(&config, &[request(1, 2177, 2, 0.0)]);
+    assert!((deltas[0] - f64::from(bytes) / 1e6).abs() < 1e-6);
+}
+
 #[test]
 fn pp_prefill_fill_delays_linked_handoffs_without_holding_the_links() {
     // Two prompts finish in one PP4 prefill forward and share one sending and one

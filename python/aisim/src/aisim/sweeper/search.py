@@ -50,7 +50,7 @@ from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
 from .forward_pass_estimator import ForwardPassEstimatorResolver
 from .kv_estimate import resolve_backend_version
-from .kv_load import InfeasibleKVCapacity, resolve_kv_load
+from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -672,6 +672,7 @@ def _materialize_one(
         # select a different backend version.
         sample["backend_version"] = backend_version
         sample["forward_pass_estimators"] = {role: asdict(value) for role, value in forward_pass_estimators.items()}
+        check_grouped_window_startup(sample, config.search_space, parallel_config, backend_version)
         concurrency = config.workload.concurrency
         workload_payload = config.workload.model_dump(mode="json")
         if "traffic_load" in selection:

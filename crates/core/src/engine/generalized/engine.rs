@@ -473,6 +473,9 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
                 });
             }
         }
+        // A rank holding outputs is not drained, so releasing the last ones
+        // can drain the engine.
+        self.reset_wave_if_drained();
         Ok(EngineEffects { by_rank: effects })
     }
 
@@ -577,6 +580,11 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
             );
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn next_wave_step(&self) -> u64 {
+        self.next_wave_step
     }
 
     fn reset_wave_if_drained(&mut self) {

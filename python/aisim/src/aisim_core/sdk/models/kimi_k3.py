@@ -84,6 +84,10 @@ class KimiK3Model(BaseModel):
 
     @classmethod
     def create(cls, model_info: dict, model_config, backend_name: str) -> BaseModel:
+        if model_info["extra_params"].dsa_config is not None and model_info["n"] % model_config.tp_size:
+            raise ValueError(
+                f"Kimi K3.1 DSA query heads ({model_info['n']}) must divide evenly across TP{model_config.tp_size}"
+            )
         return cls(
             backend_name,
             model_info["model_path"],

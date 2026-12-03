@@ -386,7 +386,23 @@ def _deployment(
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
                 paths = worker.timing.systems_paths
-            root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths))}
+            # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
+            dataset_config = None
+            if worker is not None and worker.timing.type == "default":
+                dataset_config = {
+                    "model": engine.model,
+                    "system": worker.hardware or engine.hardware,
+                    "backend": engine.backend,
+                    "backend_version": engine.backend_version,
+                    "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
+                    "estimator_config": worker.timing.estimator_config
+                    if worker.timing.estimator_config is not None
+                    else engine.estimator_config,
+                }
+                # Dataset selection must honor the same shared-layer choice as construction.
+                if engine.enable_shared_layer is not None:
+                    dataset_config["enable_shared_layer"] = engine.enable_shared_layer
+            root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
             if (
                 worker is not None
                 and worker.hardware is not None
@@ -438,7 +454,11 @@ def _deployment(
     prefill, prefill_state = _resolve_state_cache(engine, prefill, "prefill")
     decode, decode_state = _resolve_state_cache(engine, engine.workers.decode, "decode")
     transfer_bytes_per_token = None
-    if engine.kv_transfer is not None:
+    prefill_deployment = fpm_profile_deployment(engine, prefill, "prefill") if engine.fpm_profile is not None else None
+    # A grouped prefill rank derives its transfer payload from its cache groups.
+    if engine.kv_transfer is not None and (
+        prefill_deployment is None or prefill_deployment.resources.cache_layout != "grouped"
+    ):
         configured = engine.kv_transfer.bytes_per_token
         if configured == "auto" and prefill_state is not None:
             # The state estimate already resolved this role's token KV bytes.
@@ -1060,15 +1080,17 @@ def _worker_engine_args(
         payload["prefix_match_unit"] = cache.prefix_match_unit
     deployment = (
         fpm_profile_deployment(engine, worker, role)
-        if engine.fpm_profile is not None and cache.prefix_caching
+        if engine.fpm_profile is not None and (cache.prefix_caching or role != "aggregated")
         else None
     )
     if deployment is not None and deployment.resources.cache_layout == "grouped":
-        # The rank hashes at the profile's hash_block_size_tokens and follows the grouped rules of the deployment's
-        # backend_version.
-        payload["prefix_match_unit"] = (
-            cache.prefix_match_unit or deployment.resources.runtime_memory.hash_block_size_tokens
-        )
+        if cache.prefix_caching:
+            # The rank hashes at the profile's hash_block_size_tokens.
+            payload["prefix_match_unit"] = (
+                cache.prefix_match_unit or deployment.resources.runtime_memory.hash_block_size_tokens
+            )
+        # The rank follows the grouped rules of the deployment's backend_version: the prefix-caching rules, and on a
+        # prefill or decode rank also the transfer rules.
         payload["vllm_version"] = deployment.backend_version
     if cache.state_cache is not None:
         payload["state_cache"] = {"bytes_per_request": cache.state_cache.bytes_per_request}
@@ -1125,9 +1147,11 @@ def _worker_engine_args(
         ):
             payload.pop(name, None)
     if worker.timing.type == "default" and engine.workers.encoder is None:
+        from aisim_core.data.ensure import pin_from_environment
         from aisim_core.sdk import ForwardPassPerfModelConfig
+        from aisim_core.sdk.rust_engine_step import _ensure_dataset
 
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
         from .sweeper.state_snapshot import saved_snapshot_config, snapshot_pinned_controls, spell_as_saved
 
         timing = worker.timing
@@ -1138,6 +1162,12 @@ def _worker_engine_args(
         # packed data from the snapshot wherever the configuration places it.
         saved = saved_snapshot_config(estimator_config)
         snapshot = snapshot_pinned_controls(saved)
+        # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
+        # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
+        # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
+        # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
+        dataset_pinned = pin_from_environment() is not None
+        roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
             fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
@@ -1171,25 +1201,39 @@ def _worker_engine_args(
             estimator_config=estimator_config,
             database_mode=timing.database_mode or engine.database_mode,
             transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=resolve_systems_paths(
-                timing.systems_paths or engine.systems_paths, require_directories=not snapshot
-            ),
+            systems_paths=roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot),
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict())
+        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.
             timing_config.update(spell_as_saved(saved, timing_config))
         # The unified key may restate what this config already fixes. A value
-        # that says something else would be ignored, so it is an error.
+        # that says something else would be ignored, so it is an error. Compare
+        # the requested identity: dataset selection may resolve a version alias.
         check_entry_identity(engine.ais_perf_model, role, timing_config)
-        if timing.fpm_parquet_path is not None:
-            interpolation = timing_config["estimator_config"].setdefault("fpm_interpolation", {})
-            if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
-                raise ValueError("conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path")
-            interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+
+        # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
+        # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
+        # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
+        def with_fpm_parquet_path(config: dict) -> dict:
+            if timing.fpm_parquet_path is not None:
+                interpolation = config["estimator_config"].setdefault("fpm_interpolation", {})
+                if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
+                    raise ValueError(
+                        "conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path"
+                    )
+                interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+            return config
+
+        timing_config = with_fpm_parquet_path(timing_config)
+        if dataset_pinned:
+            # Selection sees the user's library path, which staging keeps instead of supplying its own.
+            ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
+            if ensured is not None:
+                timing_config = omit_inactive_moe_controls(ensured.config)
         for key in (
             "gpu_memory_utilization",
             "mem_fraction_static",
@@ -1253,10 +1297,16 @@ def _worker_engine_args(
     if cache.hicache is not None:
         payload.setdefault("sglang", {})["hicache"] = cache.hicache.model_dump(mode="json")
     if worker.scheduler.load_balance_method != "round_robin":
-        if role != "decode":
-            raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for the decode role")
-        # Replay-only: the runner moves it to the decode pool's placement.
+        if role not in ("aggregated", "decode"):
+            raise ValueError(
+                f"workers.{role}.scheduler.load_balance_method is supported only for the aggregated and decode roles"
+            )
+        # Replay-only: the runner moves it to the aggregated or decode pool's placement.
         payload["load_balance_method"] = worker.scheduler.load_balance_method
+    if worker.scheduler.session_affinity:
+        if role != "aggregated":
+            raise ValueError(f"workers.{role}.scheduler.session_affinity is supported only for the aggregated role")
+        payload["session_affinity"] = True
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
             payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms

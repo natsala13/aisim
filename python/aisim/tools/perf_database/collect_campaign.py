@@ -135,10 +135,15 @@ def pinned_image(backend: str, op: str, model_path: str | None = None) -> str:
     return runtime.image()
 
 
-def collect_image_tag(base_image: str) -> str:
+def collect_image_tag(base_image: str, model_path: str | None = None) -> str:
     """Deterministic local tag for <base image> + finalize deps."""
     name = base_image.split("@", 1)[0].replace("/", "-").replace(":", "-")
-    if "@" in base_image:
+    recipe = dockerfile(base_image, model_path)
+    if model_path and recipe != dockerfile(base_image):
+        # The rendered recipe binds the base, model, pinned revision and exact offline files.
+        digest = hashlib.sha256(recipe.encode()).hexdigest()
+        name = f"{name[:50]}-model-{digest}"
+    elif "@" in base_image:
         # Bind the immutable base, including its digest. Bound the readable
         # prefix so the Docker tag remains within its 128-character limit.
         name = f"{name[:50]}-{hashlib.sha256(base_image.encode()).hexdigest()}"
@@ -167,7 +172,7 @@ def dockerfile(base_image: str, model_path: str | None = None) -> str:
 def build_image(
     base_image: str, *, model_path: str | None = None, network: str = "host", extra_build_args: list[str] | None = None
 ) -> str:
-    tag = collect_image_tag(base_image)
+    tag = collect_image_tag(base_image, model_path)
     cmd = ["docker", "build", "--network", network, "-t", tag, "-f", "-", "."] + (extra_build_args or [])
     subprocess.run(cmd, input=dockerfile(base_image, model_path), text=True, check=True)
     return tag
@@ -302,10 +307,20 @@ def _native_phase_table(op: str) -> str:
     return f"dsa_{phase}_module_perf.parquet"
 
 
-def _native_committed_table(directory: Path, shard: Shard, backend: str) -> bool:
-    """Require the phase's pinned runtime, committed record and Parquet row count."""
+def _read_native_checkpoint(path: Path) -> dict:
+    """Inspect the effective checkpoint without repairing interrupted atomic writes."""
+    from collector.collect import _effective_checkpoint_state_at, _locked_checkpoint_directory
+
+    with _locked_checkpoint_directory(path) as locked:
+        state = _effective_checkpoint_state_at(locked.file_descriptor, path, context_path=path, kind="checkpoint")
+        return json.loads(state.snapshot.contents)
+
+
+def _native_committed_table(directory: Path, shard: Shard, backend: str, sm: int) -> bool:
+    """Verify the pinned runtime, committed rows and coverage of the current phase selection."""
     from collector.framework_manifest import _model_pinned_runtime, load_manifest
-    from collector.provenance import validate_collection_meta_for_update
+    from collector.helper import create_test_case_id
+    from collector.provenance import STATUS_COMPLETE, case_plan_hash, validate_collection_meta_for_update
 
     table = Path(_native_phase_table(shard.op)).stem
     sidecar = directory / "collection_meta.yaml"
@@ -315,7 +330,7 @@ def _native_committed_table(directory: Path, shard: Shard, backend: str) -> bool
     validate_collection_meta_for_update(document, tables_to_update={table})
     entry = document["tables"].get(table)
     expected_runtime = _model_pinned_runtime(load_manifest(), backend, shard.model_path)
-    if entry is None or expected_runtime is None:
+    if entry is None or entry["status"] != STATUS_COMPLETE or expected_runtime is None:
         return False
     runtimes = [document["runtime"]]
     runtimes.extend(event["runtime"] for event in entry.get("collections", []) if "runtime" in event)
@@ -327,7 +342,35 @@ def _native_committed_table(directory: Path, shard: Shard, backend: str) -> bool
         return False
     import pyarrow.parquet as pq
 
-    return entry["rows"] > 0 and pq.read_metadata(directory / f"{table}.parquet").num_rows == entry["rows"]
+    if entry["rows"] <= 0 or pq.read_metadata(directory / f"{table}.parquet").num_rows != entry["rows"]:
+        return False
+
+    registry_entry, cases = _selected_native_cases(backend, sm, shard)
+    full_name = f"{backend}.{shard.op}"
+    requested = {create_test_case_id(case, registry_entry.run_func, full_name) for case in cases}
+    if not requested:
+        return False
+    events = entry.get("collections", [entry])
+    if len(events) == 1:
+        return events[0]["case_plan_hash"] == case_plan_hash(sorted(requested))
+
+    # Per-event hashes cannot be added together. After publication, the bound
+    # producer checkpoint retains cumulative passes and classified failures.
+    from collector.collect import ResumeCheckpoint, _checkpoint_case_ids
+    from collector.fullnode import bind_native_checkpoint
+
+    tracker = ResumeCheckpoint(
+        backend, full_name, registry_entry.run_func, str(directory / ".ckpt"), expected_runtime.version, sm
+    )
+    if not ResumeCheckpoint.has_recoverable_checkpoint(tracker._path):
+        return False
+    bind_native_checkpoint(tracker._path, directory)
+    ledger = _read_native_checkpoint(tracker._path)
+    return (
+        all(ledger.get(key) == value for key, value in tracker._metadata.items())
+        and not _checkpoint_case_ids(ledger, "attempted")
+        and requested == _checkpoint_case_ids(ledger, "done") | _checkpoint_case_ids(ledger, "failed")
+    )
 
 
 def _native_plan_identity(plan: Plan, shard: Shard) -> dict:
@@ -405,21 +448,25 @@ def shard_state(root: Path, shard: Shard, backend: str | None = None, *, sm: int
         if any((d / name).exists() for name in pending_files):
             return "pending-publication"
         if (d / perf_filename).is_file():
-            from collector.collect import ResumeCheckpoint, _checkpoint_case_ids, _checkpoint_snapshot
+            from collector.collect import ResumeCheckpoint, _checkpoint_case_ids
 
             checkpoint = d / ".ckpt" / backend / f"{backend}.{shard.op}.json"
             if ResumeCheckpoint.has_recoverable_checkpoint(checkpoint):
                 # The per-case receipt is removed before common finalization.
                 # Only passes in the still-open provenance event own staged
                 # rows; cumulative passes in a closed checkpoint do not.
-                snapshot = _checkpoint_snapshot(checkpoint, None, context_path=checkpoint, capture_contents=True)
-                state = json.loads(snapshot.contents)
+                state = _read_native_checkpoint(checkpoint)
                 if _checkpoint_case_ids(state, "done") & _checkpoint_case_ids(state, "attempted"):
                     return "pending-publication"
-    if published and (not native or _native_committed_table(d, shard, backend)):
-        return "finalized" if not native or _native_plan_matches(d, shard, backend, sm) else "plan-mismatch"
-    if native and published:
-        return "incomplete-provenance"
+    if published:
+        if not native:
+            return "finalized"
+        plan_path = d / NATIVE_PLAN_FILENAME
+        if not plan_path.is_file():
+            return "plan-mismatch"
+        if sm is None:
+            sm = json.loads(plan_path.read_text())["sm"]
+        return "finalized" if _native_committed_table(d, shard, backend, sm) else "incomplete-provenance"
     if (d / "DONE").exists():
         return "done-no-parquet"
     if (d / ".ckpt").exists():
@@ -504,24 +551,16 @@ def _free_gpu(busy: dict[int, subprocess.Popen | None], gpus: list[int]) -> int 
     return None
 
 
-def _validate_shard_allocation(plan: Plan, shard: Shard, *, finalize_checkpoint: Path | None = None) -> bool:
-    """Refuse a native TP group, or require checkpoint-only recovery (True)."""
-    if not _native_k31(plan.backend, shard.op):
-        return False
-    from collector.collect import ResumeCheckpoint
+def _selected_native_cases(backend: str, sm: int, shard: Shard):
     from collector.op_plans import plan as plan_cases
-    from collector.sglang.collect_kimi_k31_dsa_v1 import validate_case
     from collector.sglang.registry import REGISTRY
 
-    _require_native_model(shard.key, shard.model_path)
     entry = next(entry for entry in REGISTRY if entry.op == shard.op)
-    if entry.unverified or plan.sm in entry.unverified_sms:
-        raise SystemExit(f"{shard.key}: registry marks the native op unverified on SM{plan.sm}")
     # Match collect.py's --model-path selection, independent of the host shell.
     previous_model = os.environ.get("COLLECTOR_MODEL_PATH")
     try:
         os.environ["COLLECTOR_MODEL_PATH"] = shard.model_path
-        cases = plan_cases(shard.op, plan.backend, plan.sm, include_long_context=shard.include_long_context).cases
+        cases = plan_cases(shard.op, backend, sm, include_long_context=shard.include_long_context).cases
     finally:
         if previous_model is None:
             os.environ.pop("COLLECTOR_MODEL_PATH", None)
@@ -533,6 +572,20 @@ def _validate_shard_allocation(plan: Plan, shard: Shard, *, finalize_checkpoint:
         if (not shard.model_path or case.model_path == shard.model_path)
         and (not shard.case_filter or shard.case_filter in str(case))
     ]
+    return entry, cases
+
+
+def _validate_shard_allocation(plan: Plan, shard: Shard, *, finalize_checkpoint: Path | None = None) -> bool:
+    """Refuse a native TP group, or require checkpoint-only recovery (True)."""
+    if not _native_k31(plan.backend, shard.op):
+        return False
+    from collector.collect import ResumeCheckpoint
+    from collector.sglang.collect_kimi_k31_dsa_v1 import validate_case
+
+    _require_native_model(shard.key, shard.model_path)
+    entry, cases = _selected_native_cases(plan.backend, plan.sm, shard)
+    if entry.unverified or plan.sm in entry.unverified_sms:
+        raise SystemExit(f"{shard.key}: registry marks the native op unverified on SM{plan.sm}")
     if not cases:
         raise SystemExit(f"{shard.key}: no qualified native cases on SM{plan.sm}")
     required_gpus = max(validate_case(case) for case in cases)
@@ -589,7 +642,8 @@ def run_campaign(
     print(f"{mode}: {len(todo)}/{len(plan.shards)} shards on gpus {gpus}")
     ref = collector_ref(checkout)  # once, before any shard starts: every shard records the same commit
     images = {
-        s.key: (image_override or collect_image_tag(pinned_image(plan.backend, s.op, s.model_path))) for s in todo
+        s.key: (image_override or collect_image_tag(pinned_image(plan.backend, s.op, s.model_path), s.model_path))
+        for s in todo
     }
     for img in sorted(set(images.values())):
         if image_digest(img) is None:
@@ -659,13 +713,14 @@ def main() -> int:
     b.add_argument("--op", required=True, help="any op of the backend; family pins may select a different image")
     b.add_argument("--model-path", default=None, help="model identity for model-scoped runtime pins")
     b.add_argument("--build-arg", action="append", default=[], help="extra docker build args, e.g. http_proxy=...")
+    b.add_argument("--checkout", type=Path, default=PKG_ROOT, help="python/aisim checkout providing the image pins")
     for name in ("run", "finalize", "status"):
         p = sub.add_parser(name)
         p.add_argument("--plan", required=True, type=Path)
         p.add_argument("--root", required=True, type=Path, help="campaign root: one <op>/<shard>/ namespace per shard")
+        p.add_argument("--checkout", type=Path, default=PKG_ROOT, help="python/aisim checkout used by the worker")
         if name != "status":
             p.add_argument("--gpus", required=True, help="comma list of GPU indices for the pool")
-            p.add_argument("--checkout", type=Path, default=PKG_ROOT, help="python/aisim checkout to mount")
             p.add_argument("--image", default=None, help="override the manifest-derived collect image (A/B only)")
     h = sub.add_parser("_shard")  # internal: one shard in one container (spawned by run/finalize)
     h.add_argument("--backend", required=True)
@@ -678,6 +733,16 @@ def main() -> int:
     h.add_argument("--collector-ref", required=True)
     h.add_argument("--mode", required=True)
     args = ap.parse_args()
+    args.checkout = args.checkout.resolve()
+    # Bind imports before looking up a runtime pin, expanding cases, or checking a completed shard.
+    # Both the campaign and its fresh _shard process must use the collector that Docker will mount.
+    if not (args.checkout / "collector" / "__init__.py").is_file():
+        ap.error(f"{args.checkout} is not a python/aisim collector checkout")
+    sys.path.insert(0, str(args.checkout))
+    import collector
+
+    if Path(collector.__file__).resolve().parent != (args.checkout / "collector").resolve():
+        ap.error(f"the loaded collector does not belong to {args.checkout}")
     if args.cmd == "_shard":
         shard = Shard(**json.loads(args.shard))
         plan = Plan(backend=args.backend, sm=args.sm, shards=(shard,))
@@ -709,7 +774,7 @@ def main() -> int:
         plan,
         root=args.root.resolve(),
         gpus=gpus,
-        checkout=args.checkout.resolve(),
+        checkout=args.checkout,
         image_override=args.image,
         mode=args.cmd,
     )

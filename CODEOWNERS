@@ -95,6 +95,7 @@
 /tests/golden/replay-v1-contracts.json                 @ai-dynamo/aisim-replay-codeowners
 /tests/test_unified_traffic_runtime.py                 @ai-dynamo/aisim-replay-codeowners
 /tests/test_output_adapter_discovery.py                @ai-dynamo/aisim-replay-codeowners
+/tests/test_grouped_replay_benchmark_evidence.py       @ai-dynamo/aisim-replay-codeowners
 /tests/fixtures/aiperf_0.13.0_request_metrics.json     @ai-dynamo/aisim-replay-codeowners
 
 # === mocker  (@ai-dynamo/aisim-mocker-codeowners) ===
@@ -122,6 +123,7 @@
 /tests/e2e_accuracy_source/                            @ai-dynamo/aisim-infra-codeowners
 /tests/test_agentx_curves.py                           @ai-dynamo/aisim-infra-codeowners
 /tests/test_agentx_inputs.py                           @ai-dynamo/aisim-infra-codeowners
+/tests/fixtures/agentx_cache/                          @ai-dynamo/aisim-infra-codeowners
 /tests/test_agentx_metrics.py                          @ai-dynamo/aisim-infra-codeowners
 /tests/test_fast_ci_policy.py                          @ai-dynamo/aisim-infra-codeowners
 /tests/test_agentx_accuracy.py                         @ai-dynamo/aisim-infra-codeowners
@@ -134,6 +136,7 @@
 /tests/test_source_compliance.py                       @ai-dynamo/aisim-infra-codeowners
 /tests/test_benchmark_features.py                      @ai-dynamo/aisim-infra-codeowners
 /tests/test_e2e_accuracy_trust.py                      @ai-dynamo/aisim-infra-codeowners
+/tests/test_agentx_cache_points.py                     @ai-dynamo/aisim-infra-codeowners
 /tests/test_cloud_agent_install.py                     @ai-dynamo/aisim-infra-codeowners
 /tests/test_e2e_hf_measurements.py                     @ai-dynamo/aisim-infra-codeowners
 /tests/test_simulation_features.py                     @ai-dynamo/aisim-infra-codeowners
@@ -230,6 +233,7 @@
 /tests/test_agentx_inputs.py                           @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_shared_g2_cli.py                           @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
 /crates/core/tests/perfmodel/                          @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
+/tests/fixtures/agentx_cache/                          @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_agentx_metrics.py                          @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_aiperf_metrics.py                          @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_g3_offload_cli.py                          @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
@@ -265,6 +269,7 @@
 /tests/test_state_cache_config.py                      @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/access-aisim-maintain
 /docs/reference/local-resources.md                     @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/src/aisim/traffic.py                     @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
+/tests/test_agentx_cache_points.py                     @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_e2e_hf_measurements.py                     @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_simulation_features.py                     @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_weka_host_resources.py                     @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
@@ -316,5 +321,6 @@
 /.agents/skills/aisim-cpu-overhead-collect/            @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/src/aisim/resource_scheduler.py          @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/.github/workflows/codeowners.yml         @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
+/tests/test_grouped_replay_benchmark_evidence.py       @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
 /tests/fixtures/aiperf_0.13.0_request_metrics.json     @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /docs/perf-model/schemas/power-metrics-v1.schema.json  @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain

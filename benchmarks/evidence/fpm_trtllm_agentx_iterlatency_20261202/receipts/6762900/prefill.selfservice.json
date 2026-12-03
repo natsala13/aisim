@@ -1,0 +1,110 @@
+{
+  "role": "prefill",
+  "capture": "evidence/6762900/seed",
+  "client_seed": 42,
+  "label": "iterLatencyMS / 1000",
+  "tools_sha256": {
+    "adapt_gbdt.py": "64db0bdc26214cf4dd1ca91678aa6a13f672f9620dd60e111855d71232db621f",
+    "prepare_native_training.py": "95a6193fa2db54d18bc667ca26a414dd89c9d25a0df709be263b027aa09f2597",
+    "validate_native_capture.py": "19d79debd74bf7dcad8ce3b83932f7c859c7924c2c74be3c8d848af986f07982",
+    "_runtime.abi3.so": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+  },
+  "b_only": {
+    "split": "alternating_per_work_kind",
+    "train": {
+      "passes": 26434,
+      "by_kind": {
+        "prefill": 26434
+      },
+      "first_observed_at_unix_ms": 1796205598878,
+      "last_observed_at_unix_ms": 1796211336465
+    },
+    "test": {
+      "passes": 26433,
+      "by_kind": {
+        "prefill": 26433
+      },
+      "first_observed_at_unix_ms": 1796205599236,
+      "last_observed_at_unix_ms": 1796211336327
+    },
+    "scores": {
+      "pure_prefill": {
+        "n": 26433.0,
+        "mape_pct": 6.26739893840112,
+        "median_ape_pct": 1.881936029906749,
+        "p95_ape_pct": 6.965914614278272
+      },
+      "_all": {
+        "n": 26433.0,
+        "mape_pct": 6.26739893840112,
+        "median_ape_pct": 1.881936029906749,
+        "p95_ape_pct": 6.965914614278272
+      }
+    }
+  },
+  "b_plus_c": {
+    "train_percent": 50,
+    "seed": {
+      "passes": 26433,
+      "by_kind": {
+        "prefill": 26433
+      },
+      "first_observed_at_unix_ms": 1796205598878,
+      "last_observed_at_unix_ms": 1796209183125
+    },
+    "replay": {
+      "passes": 26434,
+      "by_kind": {
+        "prefill": 26434
+      },
+      "first_observed_at_unix_ms": 1796209183125,
+      "last_observed_at_unix_ms": 1796211336465
+    },
+    "feedback_sha256": "5aaa949e81b9c8425ea444e82d8191d2b17a5d6ea890fdc127bf325b00936cdd",
+    "scored_observations": 26434,
+    "admitted_observations": 418,
+    "admission": {
+      "rule": "planner-tick",
+      "tick_seconds": 5.0,
+      "heartbeat_seconds": 1.0,
+      "admitted_by_store": {
+        "pure_prefill": 418
+      },
+      "idle_ticks": 12
+    },
+    "scores": {
+      "frozen": {
+        "_all": {
+          "n": 26434.0,
+          "mape_pct": 3.7776249171200624,
+          "median_ape_pct": 1.7420000018038684,
+          "p95_ape_pct": 7.302655873214562
+        },
+        "pure_prefill": {
+          "n": 26434.0,
+          "mape_pct": 3.7776249171200624,
+          "median_ape_pct": 1.7420000018038684,
+          "p95_ape_pct": 7.302655873214562
+        }
+      },
+      "adaptive": {
+        "_all": {
+          "n": 26434.0,
+          "mape_pct": 3.5684293006721393,
+          "median_ape_pct": 1.8156953817855561,
+          "p95_ape_pct": 7.437831132200621
+        },
+        "pure_prefill": {
+          "n": 26434.0,
+          "mape_pct": 3.5684293006721393,
+          "median_ape_pct": 1.8156953817855561,
+          "p95_ape_pct": 7.437831132200621
+        }
+      }
+    },
+    "predictions": {
+      "file": "predictions.jsonl",
+      "sha256": "c68e93997b3f42496c8d1eaaeb3dd06fad05ad0de0577dba37249405b8230c72"
+    }
+  }
+}

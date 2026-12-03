@@ -27,10 +27,14 @@ def _publish_native_table(directory, phase, plan, shard):
     """Synthetic committed publication; no GPU measurement evidence."""
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from collector.provenance import render_collection_meta
+    from collector.helper import create_test_case_id
+    from collector.provenance import case_plan_hash, render_collection_meta
     from collector.sglang.collect_kimi_k31_dsa_v1 import RUNTIME_VERSION
 
-    (directory / "native-shard-plan.json").write_text(json.dumps(_load()._native_plan_identity(plan, shard)))
+    c = _load()
+    (directory / "native-shard-plan.json").write_text(json.dumps(c._native_plan_identity(plan, shard)))
+    _, cases = c._selected_native_cases(plan.backend, plan.sm, shard)
+    case_ids = [create_test_case_id(case, "run_kimi_k31_dsa_fullnode", f"sglang.{shard.op}") for case in cases]
     table = f"dsa_{phase}_module_perf"
     pq.write_table(pa.table({"latency": [1.0]}), directory / f"{table}.parquet")
     (directory / "collection_meta.yaml").write_bytes(
@@ -40,7 +44,7 @@ def _publish_native_table(directory, phase, plan, shard):
                 table: {
                     "collector_ref": "0" * 40,
                     "collector_hash": "sha256:" + "1" * 64,
-                    "case_plan_hash": "sha256:" + "2" * 64,
+                    "case_plan_hash": case_plan_hash(case_ids),
                     "collected_at": "2026-11-24",
                     "rows": 1,
                     "status": "complete",
@@ -216,7 +220,7 @@ def test_campaign_images_are_keyed_by_shard_model(monkeypatch, tmp_path):
     plan = c.Plan("sglang", 103, shards)
     monkeypatch.setattr(c, "collector_ref", lambda _checkout: "0" * 40)
     monkeypatch.setattr(c, "pinned_image", lambda _backend, _op, model: model)
-    monkeypatch.setattr(c, "collect_image_tag", lambda base: "image-" + base)
+    monkeypatch.setattr(c, "collect_image_tag", lambda base, model: "image-" + base)
     monkeypatch.setattr(c, "image_digest", lambda _image: "sha256:test")
     commands = []
 
@@ -230,7 +234,7 @@ def test_campaign_images_are_keyed_by_shard_model(monkeypatch, tmp_path):
             plan,
             root=tmp_path / "out",
             gpus=[0],
-            checkout=tmp_path,
+            checkout=c.PKG_ROOT,
             image_override=None,
             mode="run",
         )
@@ -805,7 +809,10 @@ def test_native_publication_requires_exact_model_runtime(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("phase", ["context", "generation"])
 @pytest.mark.parametrize("checkpoint_state", ["absent", "closed"])
-@pytest.mark.parametrize("publication", ["valid", "missing-meta", "other-phase-meta", "wrong-rows", "wrong-runtime"])
+@pytest.mark.parametrize(
+    "publication",
+    ["valid", "complete-with-failures", "partial", "missing-meta", "other-phase-meta", "wrong-rows", "wrong-runtime"],
+)
 def test_finalize_reports_unrecoverable_native_provenance(
     tmp_path, monkeypatch, capsys, phase, checkpoint_state, publication
 ):
@@ -836,6 +843,8 @@ def test_finalize_reports_unrecoverable_native_provenance(
     _publish_native_table(out, phase, plan, shard)
     (out / "DONE").touch()
     sidecar = out / "collection_meta.yaml"
+    if publication == "partial":
+        (out / "DONE").unlink()
     if publication == "missing-meta":
         sidecar.unlink()
     elif publication != "valid":
@@ -846,6 +855,10 @@ def test_finalize_reports_unrecoverable_native_provenance(
             document["tables"][f"dsa_{other_phase}_module_perf"] = document["tables"].pop(table)
         elif publication == "wrong-rows":
             document["tables"][table]["rows"] = 2
+        elif publication == "partial":
+            document["tables"][table]["status"] = "partial"
+        elif publication == "complete-with-failures":
+            document["tables"][table]["classified_failures"] = 1
         else:
             document["runtime"]["version"] = "0.0.0.dev1+other"
         sidecar.write_text(yaml.safe_dump(document))
@@ -857,7 +870,7 @@ def test_finalize_reports_unrecoverable_native_provenance(
     def finalize():
         return c.run_campaign(plan, root=tmp_path, gpus=[0], checkout=tmp_path, image_override="test", mode="finalize")
 
-    if publication == "valid":
+    if publication in ("valid", "complete-with-failures"):
         assert finalize() == 0
     else:
         with pytest.raises(SystemExit, match=rf"{shard.key}: incomplete-provenance.*no recoverable publication"):
@@ -1005,3 +1018,158 @@ def test_native_worker_records_plan_before_collection(tmp_path, monkeypatch, pha
     assert c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40) == 0
     assert (out / "DONE").exists()
     assert c.shard_state(tmp_path, shard, plan.backend, sm=103) == "finalized"
+
+
+def test_k31_image_recipe_identity_reaches_build_and_launch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from collector.sglang import collect_kimi_k31_dsa_v1 as native
+
+    c = _load()
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", case_filter=", 96, 'fp8',", model_path=native.MODEL)
+    plan = c.Plan("sglang", 103, (shard,))
+    base = c.pinned_image(plan.backend, shard.op, native.MODEL)
+    built = []
+    monkeypatch.setattr(c.subprocess, "run", lambda argv, **kwargs: built.append(argv[argv.index("-t") + 1]))
+    base_only = c.build_image(base)
+    assert c.build_image(base, model_path="other/model") == base_only
+    native_tag = c.build_image(base, model_path=native.MODEL)
+    assert native_tag != base_only
+    monkeypatch.setattr(native, "MODEL_REVISION", "e" * 40)
+    revision_tag = c.build_image(base, model_path=native.MODEL)
+    assert revision_tag != native_tag
+    monkeypatch.setattr(native, "TOKENIZER_FILES", (*native.TOKENIZER_FILES, "another.file"))
+    files_tag = c.build_image(base, model_path=native.MODEL)
+    assert files_tag not in (native_tag, revision_tag)
+    assert built == [base_only, base_only, native_tag, revision_tag, files_tag]
+    monkeypatch.setattr(c, "collector_ref", lambda _: "0" * 40)
+    inspected = []
+    monkeypatch.setattr(c, "image_digest", lambda image: inspected.append(image) or "present")
+    monkeypatch.setattr(c.subprocess, "Popen", lambda argv: SimpleNamespace(wait=lambda: 0))
+    assert c.run_campaign(plan, root=tmp_path, gpus=[0], checkout=tmp_path, image_override=None, mode="run") == 0
+    assert inspected == [files_tag]
+
+
+def test_completed_native_shard_rechecks_current_case_yaml(tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+
+    from collector import case_generator
+    from collector.sglang.collect_kimi_k31_dsa_v1 import MODEL
+
+    c = _load()
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", case_filter=", 96, 'fp8',", model_path=MODEL)
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    out.mkdir(parents=True)
+    base_cases = tmp_path / "base_ops"
+    shutil.copytree(case_generator.BASE_OP_CASES_DIR, base_cases)
+    monkeypatch.setattr(case_generator, "BASE_OP_CASES_DIR", base_cases)
+    # Bypass the process cache to model distinct campaign invocations.
+    monkeypatch.setattr(case_generator, "_load_base_cases_data", case_generator._load_base_cases_data.__wrapped__)
+    _publish_native_table(out, "generation", plan, shard)
+    (out / "DONE").touch()
+    assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "finalized"
+    recipe = base_cases / "mla_module.yaml"
+    config = yaml.safe_load(recipe.read_text())
+    config["common_case_values"]["mla_module_plan"]["generation_sequence_lengths"].append(4097)
+    recipe.write_text(yaml.safe_dump(config))
+    assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "incomplete-provenance"
+    launches = []
+    monkeypatch.setattr(c, "collector_ref", lambda _: "0" * 40)
+    monkeypatch.setattr(c, "image_digest", lambda _: "present")
+    monkeypatch.setattr(c.subprocess, "Popen", lambda argv: launches.append(argv) or SimpleNamespace(wait=lambda: 1))
+    assert c.run_campaign(plan, root=tmp_path, gpus=[0], checkout=tmp_path, image_override="test", mode="run") == 1
+    assert len(launches) == 1
+
+
+def test_native_multi_event_coverage_uses_closed_producer_ledger(tmp_path):
+    from collector.collect import ResumeCheckpoint, _atomic_write_previous_path
+    from collector.fullnode import bind_native_checkpoint
+    from collector.helper import atomic_write_reservation_path, create_test_case_id
+    from collector.provenance import case_plan_hash
+    from collector.sglang.collect_kimi_k31_dsa_v1 import MODEL, RUNTIME_VERSION
+
+    c = _load()
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", case_filter=", 96, 'fp8',", model_path=MODEL)
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    out.mkdir(parents=True)
+    _publish_native_table(out, "generation", plan, shard)
+    entry, cases = c._selected_native_cases(plan.backend, plan.sm, shard)
+    full_name = f"sglang.{shard.op}"
+    ids = sorted({create_test_case_id(case, entry.run_func, full_name) for case in cases})
+    table = "dsa_generation_module_perf"
+    sidecar = out / "collection_meta.yaml"
+    document = yaml.safe_load(sidecar.read_text())
+    original = document["tables"][table]
+    document["schema_version"] = 2
+    document["tables"][table] = {
+        "rows": 1,
+        "status": "complete",
+        "collections": [
+            {**original, "case_plan_hash": case_plan_hash(ids[:-1])},
+            {**original, "case_plan_hash": case_plan_hash(ids[-1:]), "rows": 0, "classified_failures": 1},
+        ],
+    }
+    sidecar.write_text(yaml.safe_dump(document))
+    tracker = ResumeCheckpoint(plan.backend, full_name, entry.run_func, str(out / ".ckpt"), RUNTIME_VERSION, plan.sm)
+    bind_native_checkpoint(tracker._path, out, create=True)
+    for case_id in ids[:-1]:
+        tracker.mark_passed(case_id)
+    tracker.flush(force=True)
+    assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "incomplete-provenance"
+    tracker.mark_failed(ids[-1])
+    tracker.flush(force=True)
+    tracker._path.rename(_atomic_write_previous_path(tracker._path))
+    atomic_write_reservation_path(tracker._path).write_bytes(b"incomplete replacement")
+    assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "finalized"
+    assert not tracker._path.exists()  # Status leaves recovery to the collector.
+
+
+def test_campaign_uses_mounted_checkout_for_native_case_coverage(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    from collector import case_generator
+    from collector.sglang.collect_kimi_k31_dsa_v1 import MODEL
+
+    c = _load()
+    worker = tmp_path / "worker"
+    shutil.copytree(c.PKG_ROOT / "collector", worker / "collector", ignore=shutil.ignore_patterns("__pycache__"))
+    (worker / "src").symlink_to(c.PKG_ROOT / "src", target_is_directory=True)
+    cases = worker / "collector/cases/base_ops"
+    recipe = cases / "mla_module.yaml"
+    config = yaml.safe_load(recipe.read_text())
+    config["common_case_values"]["mla_module_plan"]["generation_sequence_lengths"].append(4097)
+    recipe.write_text(yaml.safe_dump(config))
+    subprocess.run(["git", "init", "-q", worker], check=True)
+    subprocess.run(["git", "add", "collector", "src"], cwd=worker, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-qm", "cases"],
+        cwd=worker,
+        check=True,
+    )
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", case_filter=", 96, 'fp8',", model_path=MODEL)
+    plan = c.Plan("sglang", 103, (shard,))
+    plan_path = tmp_path / "plan.yaml"
+    plan_path.write_text(yaml.safe_dump(c.asdict(plan)))
+    root = tmp_path / "campaign"
+    out = c.shard_dir(root, shard)
+    out.mkdir(parents=True)
+    monkeypatch.setattr(case_generator, "BASE_OP_CASES_DIR", cases)
+    monkeypatch.setattr(case_generator, "_load_base_cases_data", case_generator._load_base_cases_data.__wrapped__)
+    _publish_native_table(out, "generation", plan, shard)
+    (out / "DONE").touch()
+
+    def invoke(command, *options):
+        return subprocess.run(
+            [sys.executable, str(_TOOL), command, "--plan", str(plan_path), "--root", str(root), *options],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    assert "incomplete-provenance" in invoke("status")
+    assert "finalized" in invoke("status", "--checkout", str(worker))
+    assert "run: 0/1 shards" in invoke("run", "--checkout", str(worker), "--gpus", "0")

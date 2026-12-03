@@ -1,5 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // SPDX-License-Identifier: Apache-2.0
+// Modified grouped handoff validation follows vLLM's NIXL handshake at v0.31.0, v0.32.0 and v0.33.0.
+// https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
+// https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
+// https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
 
 //! Default generalized-engine construction for offline replay.
 //!
@@ -14,7 +19,7 @@ use crate::engine::belady::BeladyOracle;
 use crate::engine::generalized::EngineIdentity;
 use crate::engine::{
     Backend, Engine, EngineConfig, EngineFactory, G2Binding, G2Registry, G2Scope, KvEvictionPolicy,
-    TimingModel, WorkerType,
+    TimingModel, TimingModelConfig, WorkerType,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -109,6 +114,345 @@ impl Default for ReplayRoleConfig {
             num_gpu_blocks_is_explicit: None,
             rank: EngineConfig::default(),
         }
+    }
+}
+
+/// An injected timing model can carry either spelling from the canonical timing schema.
+fn timing_alias<'a>(
+    config: &'a Value,
+    name: &str,
+    legacy: &str,
+) -> anyhow::Result<Option<&'a Value>> {
+    let value = config.get(name).filter(|v| !v.is_null());
+    let fallback = config.get(legacy).filter(|v| !v.is_null());
+    if name.ends_with("_quant_mode") {
+        anyhow::ensure!(
+            value.into_iter().chain(fallback).all(Value::is_string),
+            "grouped timing {name} and {legacy} must be strings"
+        );
+    }
+    if let (Some(a), Some(b)) = (value, fallback) {
+        let equal = a == b
+            || name.ends_with("_quant_mode")
+                && a.as_str().zip(b.as_str()).is_some_and(|(x, y)| {
+                    x.eq_ignore_ascii_case(y)
+                        || name == "kvcache_quant_mode"
+                            && crate::perfmodel::fpm::canonical_cache_dtype(x)
+                                .zip(crate::perfmodel::fpm::canonical_cache_dtype(y))
+                                .is_some_and(|(a, b)| a == b)
+                });
+        anyhow::ensure!(equal, "conflicting timing aliases {name} and {legacy}");
+    }
+    Ok(value.or(fallback))
+}
+
+fn identity_string<'a>(value: Option<&'a Value>, field: &str) -> anyhow::Result<Option<&'a str>> {
+    value
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| anyhow::anyhow!("grouped {field} must be a string"))
+        })
+        .transpose()
+}
+
+impl ReplayRoleConfig {
+    /// Match the rank, estimator, and selected deployment before comparing NIXL's
+    /// model ID, KV dtype, attention backend and model dtype across the pair.
+    fn grouped_transfer_identity(
+        &self,
+    ) -> anyhow::Result<[crate::perfmodel::fpm::NixlIdentity; 2]> {
+        use crate::perfmodel::fpm::{NixlIdentity, canonical_cache_dtype};
+        use crate::perfmodel::{ForwardPassPerfModelConfig, FpmCacheGroup, FpmRuntimeMemoryConfig};
+        use anyhow::{Context, bail, ensure};
+
+        let empty = || {
+            let identity = || NixlIdentity {
+                phase_width: Some(u64::from(self.tensor_parallel_size) * u64::from(self.dp_size)),
+                tp_size: Some(u64::from(self.tensor_parallel_size)),
+                modeled_version: self.rank.vllm_version.clone(),
+                ..Default::default()
+            };
+            Ok([identity(), identity()])
+        };
+        let TimingModelConfig::External { provider, config } = &self.rank.timing_model else {
+            return empty();
+        };
+        if !matches!(provider.as_str(), "aic" | "ais") {
+            return empty();
+        }
+        ensure!(
+            config.is_object(),
+            "grouped timing config must be an object"
+        );
+        // Duration may be supplied by the caller, bypassing the ordinary timing descriptor reader.
+        for (name, legacy) in [
+            ("gemm_quant_mode", "gemm_dtype"),
+            ("moe_quant_mode", "moe_dtype"),
+            ("fmha_quant_mode", "fmha_dtype"),
+            ("fpm_fmha_quant_mode", "fpm_fmha_dtype"),
+            ("comm_quant_mode", "comm_dtype"),
+            ("enable_shared_layer", "shared_layer"),
+        ] {
+            timing_alias(config, name, legacy)?;
+        }
+        let known = |value: &&str| {
+            !value.eq_ignore_ascii_case("auto") && !value.eq_ignore_ascii_case("unknown")
+        };
+        let role = serde_json::json!(self.rank.worker_type);
+        ensure!(
+            config["worker_type"].is_null() || config["worker_type"] == role,
+            "estimator worker_type does not match replay role"
+        );
+        // Injected providers may omit identity fields. Use the rank's geometry for
+        // those defaults; parse recorded sizes and their aliases with the FPM types.
+        let model = timing_alias(config, "model", "model_path")?
+            .map(|value| {
+                value
+                    .as_str()
+                    .context("grouped timing model must be a string")
+            })
+            .transpose()?;
+        let mut selector = serde_json::json!({
+            "model": model.unwrap_or_default(), "system": identity_string(config.get("system"), "timing system")?.unwrap_or_default(),
+            "backend": config.get("backend").cloned().unwrap_or_else(|| "vllm".into()), "worker_type": role,
+            "backend_version": config["backend_version"], "tp": self.tensor_parallel_size,
+            "attention_dp": self.dp_size, "cp_size": config["cp_size"], "dcp": config["dcp"],
+            "moe_tp_size": config["moe_tp_size"], "moe_ep_size": config["moe_ep_size"]
+        });
+        for (key, legacy) in [
+            ("tp", "tp_size"),
+            ("pp", "pp_size"),
+            ("attention_dp", "attention_dp_size"),
+        ] {
+            if let Some(value) = timing_alias(config, key, legacy)? {
+                selector[key] = value.clone();
+            }
+        }
+        let timing: ForwardPassPerfModelConfig =
+            serde_json::from_value(selector).context("invalid grouped timing identity")?;
+        ensure!(
+            timing.backend == crate::BackendKind::Vllm,
+            "grouped rank requires timing backend=vllm"
+        );
+        for (field, recorded, rank) in [
+            ("tp", timing.tp, self.tensor_parallel_size),
+            ("pp", timing.pp, 1),
+            ("attention_dp", timing.attention_dp, self.dp_size),
+            (
+                "cp_size",
+                timing.cp_size.unwrap_or(1),
+                self.prefill_context_parallel_size,
+            ),
+        ] {
+            let unknown = field != "cp_size" && recorded == crate::UNKNOWN_SIZE;
+            ensure!(
+                unknown || recorded == rank,
+                "grouped timing {field} ({recorded}) must match the replay rank ({rank})"
+            );
+        }
+        let profile = config.get("fpm_profile").filter(|v| !v.is_null());
+        ensure!(
+            timing.dcp.is_none_or(|size| size == 1 && profile.is_none()),
+            "grouped replay does not model timing dcp for an FPM profile or a striped cache"
+        );
+        let deployment = match profile {
+            Some(value) => Some(timing.matching_fpm_deployment(
+                value.as_object().context("fpm_profile must be an object")?,
+            )?),
+            None => None,
+        };
+        let memory = deployment
+            .and_then(|d| d.pointer("/resources/runtime_memory"))
+            .filter(|v| !v.is_null());
+        for (field, version) in [
+            ("timing backend_version", timing.backend_version.as_deref()),
+            (
+                "runtime_memory.runtime_framework_version",
+                identity_string(
+                    memory.and_then(|m| m.get("runtime_framework_version")),
+                    "runtime_framework_version",
+                )?,
+            ),
+        ] {
+            if let Some(version) = version.filter(known)
+                && let Some(rank_version) = &self.rank.vllm_version
+                && !FpmRuntimeMemoryConfig::matches_grouped_version(
+                    version,
+                    rank_version,
+                    self.rank.enable_prefix_caching || field == "timing backend_version",
+                )
+            {
+                bail!("grouped rank vllm_version ({rank_version}) must match {field} ({version})");
+            }
+        }
+        if let Some(resources) = deployment.and_then(|d| d.get("resources")) {
+            ensure!(
+                identity_string(resources.get("cache_layout"), "cache_layout")?
+                    .is_none_or(|layout| layout == "grouped"),
+                "grouped rank requires a grouped selected deployment"
+            );
+            if let Some(groups) = resources.get("cache_groups") {
+                let measured: Vec<FpmCacheGroup> = serde_json::from_value(groups.clone())
+                    .context("invalid selected cache groups")?;
+                ensure!(
+                    measured == self.rank.kv_cache_groups,
+                    "grouped rank kv_cache_groups must match the selected deployment"
+                );
+            }
+        }
+        let source = |field, declared: Option<&str>, observed: Option<&str>| -> anyhow::Result<_> {
+            let declared = declared.filter(known);
+            let observed = observed.filter(known);
+            if let (Some(a), Some(b)) = (declared, observed)
+                && !a.eq_ignore_ascii_case(b)
+            {
+                bail!("grouped timing {field} ({a}) must match the selected deployment ({b})");
+            }
+            Ok(declared.or(observed).map(str::to_owned))
+        };
+        let model_dtype = FpmRuntimeMemoryConfig::observed_model_dtype(identity_string(
+            config.get("model_dtype"),
+            "timing model_dtype",
+        )?)?;
+        let mut observed = NixlIdentity::observed_for_phase(
+            identity_string(
+                memory.and_then(|m| m.get("model_dtype")),
+                "runtime memory model_dtype",
+            )?,
+            identity_string(
+                memory.and_then(|m| m.get("provenance")),
+                "runtime memory provenance",
+            )?
+            .unwrap_or_default(),
+            Some(u64::from(self.tensor_parallel_size) * u64::from(self.dp_size)),
+            Some(u64::from(self.tensor_parallel_size)),
+            identity_string(
+                profile.and_then(|p| p.get("architecture")),
+                "profile architecture",
+            )?,
+            role.as_str(),
+        )?;
+        if let Some(resources) = deployment.and_then(|d| d.get("resources")) {
+            for (key, rank) in [
+                ("max_num_tokens", self.rank.max_num_batched_tokens),
+                ("max_batch_size", self.rank.max_num_seqs),
+            ] {
+                if let Some(value) = resources.get(key) {
+                    let recorded = value
+                        .as_u64()
+                        .filter(|n| (1..=u64::from(u32::MAX)).contains(n))
+                        .with_context(|| {
+                            format!("selected deployment {key} must be a positive integer")
+                        })?;
+                    if memory.is_some() {
+                        ensure!(
+                            rank as u64 == recorded,
+                            "grouped runtime memory requires the exact recorded rank-local {key}={recorded}, replay rank has {rank}"
+                        );
+                    } else {
+                        ensure!(
+                            rank as u64 <= recorded,
+                            "grouped replay rank exceeds declared {key}={recorded}, replay rank has {rank}"
+                        );
+                    }
+                }
+            }
+        }
+        if let (Some(memory), Some(resources)) =
+            (memory, deployment.and_then(|d| d.get("resources")))
+        {
+            if let Some(value) = memory.get("max_model_len") {
+                let limit = value
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .context("runtime memory max_model_len must be a positive integer")?;
+                ensure!(
+                    self.rank
+                        .max_model_len
+                        .is_some_and(|context| context as u64 <= limit),
+                    "grouped replay rank max_model_len exceeds runtime memory max_model_len={limit}"
+                );
+            }
+            if let Some(value) = memory.get("kv_cache_bytes") {
+                let recorded = value
+                    .as_u64()
+                    .filter(|bytes| FpmRuntimeMemoryConfig::KV_CACHE_BYTE_RANGE.contains(bytes))
+                    .context(
+                        "runtime memory kv_cache_bytes must be a positive integer at most 2**53",
+                    )?;
+                ensure!(
+                    self.rank.kv_cache_capacity_bytes == Some(recorded),
+                    "grouped replay rank kv_cache_capacity_bytes must match runtime memory kv_cache_bytes={recorded}"
+                );
+            }
+            observed.selected_memory(
+                memory,
+                Some((
+                    resources["max_num_tokens"].as_u64(),
+                    resources["max_batch_size"].as_u64(),
+                )),
+            )?;
+        }
+        if profile.is_some() && self.rank.enable_prefix_caching {
+            ensure!(
+                memory.is_some_and(|m| m["enable_prefix_caching"] == true),
+                "warm grouped rank requires prefix caching in the selected runtime memory"
+            );
+            let unit = memory
+                .and_then(|m| m["hash_block_size_tokens"].as_u64())
+                .filter(|n| *n > 0)
+                .context("warm grouped rank requires a measured hash_block_size_tokens")?;
+            ensure!(
+                self.rank.prefix_match_unit.map(|n| n as u64) == Some(unit),
+                "grouped rank prefix_match_unit must match the selected hash_block_size_tokens ({unit})"
+            );
+        }
+        if let Some(groups) = deployment.and_then(|d| d.pointer("/resources/cache_groups")) {
+            observed.selected_groups(groups)?;
+        }
+        let backend = source(
+            "attention_backend",
+            identity_string(config.get("attention_backend"), "timing attention_backend")?,
+            identity_string(
+                deployment.and_then(|d| d.get("attention_backend")),
+                "selected attention_backend",
+            )?,
+        )?;
+        let labels = NixlIdentity {
+            model: model.filter(known).map(str::to_owned),
+            kv_cache_dtype: source(
+                "kv_cache_dtype",
+                timing_alias(config, "kvcache_quant_mode", "kv_cache_dtype")?
+                    .and_then(Value::as_str)
+                    .and_then(canonical_cache_dtype)
+                    .as_deref(),
+                identity_string(
+                    deployment.and_then(|d| d.get("kv_cache_dtype")),
+                    "selected kv_cache_dtype",
+                )?
+                .and_then(canonical_cache_dtype)
+                .as_deref(),
+            )?,
+            attention_backend: backend.map(|s| s.to_ascii_lowercase()),
+            model_dtype,
+            ..NixlIdentity::default()
+        };
+        observed.check_declared_model(model)?;
+        observed.model_dtype = source(
+            "model_dtype",
+            labels.model_dtype.as_deref(),
+            observed.model_dtype.as_deref(),
+        )?;
+        observed.select(
+            role.as_str().unwrap_or_default(),
+            labels.attention_backend.as_deref(),
+            labels.kv_cache_dtype.as_deref(),
+            self.rank.vllm_version.as_deref(),
+            memory.and_then(|m| m["runtime_framework_version"].as_str()),
+            self.rank.enable_prefix_caching,
+        )?;
+        Ok([labels, observed])
     }
 }
 
@@ -217,8 +561,9 @@ impl ReplayEngineConfig {
                 }
             }
             ReplayTopology::Disaggregated { .. } => {
-                let [prefill, decode] =
-                    [WorkerStage::Prefill, WorkerStage::Decode].map(|stage| self.role(stage).rank);
+                let [prefill_role, decode_role] =
+                    [WorkerStage::Prefill, WorkerStage::Decode].map(|stage| self.role(stage));
+                let (prefill, decode) = (&prefill_role.rank, &decode_role.rank);
                 if prefill.g3_offload.is_some() || decode.g3_offload.is_some() {
                     return Err(ReplayError::InvalidSpec(
                         "g3_offload supports only aggregated replay".to_string(),
@@ -229,6 +574,55 @@ impl ReplayEngineConfig {
                     return Err(ReplayError::InvalidSpec(
                         "state_cache must be set on both prefill and decode roles".to_string(),
                     ));
+                }
+                // Both roles must price the same cache representation. Grouped
+                // ranks report payload bytes and linear ranks report tokens.
+                if prefill.kv_cache_groups != decode.kv_cache_groups {
+                    return Err(ReplayError::InvalidSpec(
+                        "kv_cache_groups must be identical on the prefill and decode roles"
+                            .to_string(),
+                    ));
+                }
+                if !prefill.kv_cache_groups.is_empty() {
+                    if prefill_role.prefill_context_parallel_size != 1
+                        || decode_role.prefill_context_parallel_size != 1
+                    {
+                        return Err(ReplayError::InvalidSpec(
+                            "grouped prefill and decode roles require prefill_context_parallel_size=1".into(),
+                        ));
+                    }
+                    // The handoff moves one TP rank's cache with one vLLM rule set.
+                    if prefill_role.tensor_parallel_size != decode_role.tensor_parallel_size {
+                        return Err(ReplayError::InvalidSpec(
+                            "grouped prefill and decode roles require equal tensor_parallel_size"
+                                .into(),
+                        ));
+                    }
+                    if prefill.vllm_version != decode.vllm_version {
+                        return Err(ReplayError::InvalidSpec(
+                            "vllm_version must be identical on the prefill and decode roles".into(),
+                        ));
+                    }
+                    let identity = |role: &ReplayRoleConfig| {
+                        role.grouped_transfer_identity()
+                            .map_err(|e| ReplayError::InvalidSpec(format!("{e:#}")))
+                    };
+                    let prefill_identity = identity(&prefill_role)?;
+                    let decode_identity = identity(&decode_role)?;
+                    for (labels, peer) in [
+                        (&prefill_identity[0], &decode_identity[1]),
+                        (&decode_identity[0], &prefill_identity[1]),
+                    ] {
+                        peer.check_declared_model(labels.model.as_deref())
+                            .map_err(|error| ReplayError::InvalidSpec(error.to_string()))?;
+                    }
+                    for (prefill, decode) in prefill_identity.iter().zip(&decode_identity) {
+                        if let Some((field, p, d)) = prefill.mismatch(decode) {
+                            return Err(ReplayError::InvalidSpec(format!(
+                                "grouped prefill and decode roles require matching {field} ({p} and {d})"
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -692,6 +1086,17 @@ pub fn run_engine_handoff_conformance(
     factory: ReplayEngineFactory,
     request: DirectRequest,
 ) -> ReplayResult<crate::replay::NormalizedHandoffConformance> {
+    if [config.prefill.as_ref(), config.decode.as_ref()]
+        .into_iter()
+        .map(|role| role.map_or(&config.rank, |worker| &worker.rank))
+        .any(|rank| !rank.kv_cache_groups.is_empty())
+    {
+        config.validate_topology(&ReplayTopology::Disaggregated {
+            prefill: Default::default(),
+            decode: Default::default(),
+            handoff_latency_ms: 0.0,
+        })?;
+    }
     let prefill_factory = factory.role_factory(&config, WorkerStage::Prefill, true)?;
     let decode_factory = factory.role_factory(&config, WorkerStage::Decode, true)?;
     let backend = prefill_factory.backend();
@@ -744,11 +1149,20 @@ fn pipeline_parallel_size(timing: &crate::engine::TimingModelConfig) -> Result<u
     if !matches!(provider.as_str(), "aic" | "ais") {
         return Ok(1);
     }
-    let Some((key, value)) = ["pp", "pp_size"]
-        .iter()
-        .find_map(|key| config.get(key).map(|value| (key, value)))
+    let Some(value) = timing_alias(config, "pp", "pp_size")
+        .map_err(|e| ReplayError::InvalidSpec(e.to_string()))?
     else {
+        if config.get("pp").is_some() || config.get("pp_size").is_some() {
+            return Err(ReplayError::InvalidSpec(
+                "timing provider pipeline size must be a positive integer".into(),
+            ));
+        }
         return Ok(1);
+    };
+    let key = if config["pp"].is_null() {
+        "pp_size"
+    } else {
+        "pp"
     };
     if value.as_str() == Some(crate::UNKNOWN_IDENTITY) {
         return Ok(1);
@@ -818,6 +1232,539 @@ mod disaggregated_tests {
             };
             assert!(matches!(error, ReplayError::InvalidSpec(_)), "{error}");
             assert!(error.to_string().contains("sglang.mamba_cache"), "{error}");
+        }
+    }
+
+    #[test]
+    fn grouped_handoff_compares_only_the_known_timing_identity_of_each_role() {
+        let topology: ReplayTopology = serde_json::from_value(serde_json::json!({
+            "kind": "disaggregated", "prefill": {"initial_workers": 1}, "decode": {"initial_workers": 1}
+        })).unwrap();
+        let rank: EngineConfig = serde_json::from_value(serde_json::json!({
+            "vllm_version": "0.32.0", "kv_cache_groups": [{
+                "name": "full", "kind": "attention", "num_layers": 1, "block_size_tokens": 16,
+                "page_size_bytes": 64, "prefix_cacheable": true, "transfer_bytes_per_block": 64
+            }]
+        }))
+        .unwrap();
+        let role = |timing_model| {
+            Some(ReplayRoleConfig {
+                rank: EngineConfig {
+                    timing_model,
+                    ..rank.clone()
+                },
+                ..Default::default()
+            })
+        };
+        let aic = |config| TimingModelConfig::External {
+            provider: "aic".into(),
+            config,
+        };
+        let mut config = ReplayEngineConfig {
+            prefill: role(aic(
+                serde_json::json!({"model_path":"org/Model", "kv_cache_dtype":"fp8", "attention_backend":"FLASHINFER"}),
+            )),
+            ..Default::default()
+        };
+        for timing in [
+            TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            },
+            aic(
+                serde_json::json!({"model":"org/Model", "kvcache_quant_mode":"fp8", "attention_backend":"flashinfer"}),
+            ),
+            aic(serde_json::json!({"model":"org/Model", "attention_backend":"auto"})),
+        ] {
+            config.decode = role(timing);
+            config.validate_topology(&topology).unwrap();
+        }
+        for field in ["model", "model_path"] {
+            for id in [serde_json::json!(123), serde_json::json!([])] {
+                config.decode = role(aic(serde_json::json!({field:id})));
+                assert!(
+                    config
+                        .validate_topology(&topology)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("model must be a string")
+                );
+            }
+            config.decode = role(aic(serde_json::json!({field:null})));
+            config.validate_topology(&topology).unwrap();
+        }
+        config.decode = role(aic(serde_json::json!({"model":"org/model"})));
+        assert!(
+            config
+                .validate_topology(&topology)
+                .unwrap_err()
+                .to_string()
+                .contains("require matching model")
+        );
+        let err = run_engine_handoff_conformance(
+            config.clone(),
+            ReplayEngineFactory::new(),
+            DirectRequest::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("require matching model"));
+        for role in [&mut config.prefill, &mut config.decode] {
+            role.as_mut().unwrap().rank.kv_cache_groups.clear();
+        }
+        config.validate_topology(&topology).unwrap();
+    }
+
+    #[test]
+    fn grouped_injected_replay_checks_each_rank_scheduler_envelope() {
+        use serde_json::json;
+        let groups = json!([{"name":"full","kind":"attention","num_layers":1,"block_size_tokens":4,
+            "page_size_bytes":64,"prefix_cacheable":true,"transfer_bytes_per_block":64}]);
+        let role = |phase| {
+            json!({"rank":{"worker_type":phase,"vllm_version":"0.33.0","enable_prefix_caching":false,
+            "max_num_batched_tokens":128,"max_num_seqs":32,"max_model_len":64,"kv_cache_groups":groups,
+            "kv_cache_capacity_bytes":2048, "timing_model":{"type":"external","provider":"ais","config":{
+                "system":"gpu","backend":"vllm","backend_version":"0.33.0","model":"model",
+                "fpm_profile":{"model":"model","deployments":[{"system":"gpu","backend":"vllm","backend_version":"0.33.0",
+                    "worker_type":phase,"tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                    "resources":{"cache_layout":"grouped","cache_groups":groups,"max_num_tokens":128,"max_batch_size":32,
+                        "runtime_memory":{"max_model_len":128,"kv_cache_bytes":2048}}}]}}}}})
+        };
+        let spec: ReplaySpec = serde_json::from_value(json!({"topology":{"kind":"disaggregated",
+            "prefill":{"initial_workers":1},"decode":{"initial_workers":1}},
+            "engine":{"prefill":role("prefill"),"decode":role("decode")},
+            "requests":[{"id":"one","arrival_time_ms":0.0,"input_tokens":4,"output_tokens":2}]}))
+        .unwrap();
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        assert_eq!(
+            run_engine_replay_with_timing(spec.clone(), timing.clone())
+                .unwrap()
+                .request_counts
+                .completed_requests,
+            1
+        );
+        // An injected timing model may carry only a precision label on one
+        // role and a sparse worker receipt on its peer. Check their wire dtype.
+        for (declared, observed) in [("prefill", "decode"), ("decode", "prefill")] {
+            let mut paired = spec.clone();
+            let config = &mut paired.engine[observed]["rank"]["timing_model"]["config"];
+            let memory =
+                &mut config["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"];
+            memory["provenance"] = json!(json!({"runtime_settings": {
+                "cache_config": {"cache_dtype": "auto"}, "model_config": {"dtype": "torch.bfloat16"}
+            }}).to_string());
+            for (dtype, matches) in [("bfloat16", true), ("fp8", false)] {
+                paired.engine[declared]["rank"]["timing_model"]["config"]["kvcache_quant_mode"] =
+                    json!(dtype);
+                let result = run_engine_replay_with_timing(paired.clone(), timing.clone());
+                if matches {
+                    assert_eq!(result.unwrap().request_counts.completed_requests, 1);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("matching kv_cache_dtype")
+                    );
+                }
+            }
+        }
+        for (field, value, expected) in [
+            ("kv_cache_capacity_bytes", 4096, "kv_cache_bytes"),
+            ("max_num_seqs", 64, "max_batch_size"),
+            ("max_num_batched_tokens", 256, "max_num_tokens"),
+            ("max_model_len", 256, "max_model_len"),
+        ] {
+            for phase in ["prefill", "decode"] {
+                let mut changed = spec.clone();
+                changed.engine[phase]["rank"][field] = json!(value);
+                let err = run_engine_replay_with_timing(changed, timing.clone()).unwrap_err();
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+        }
+        for phase in ["prefill", "decode"] {
+            let mut changed = spec.clone();
+            let memory =
+                "/rank/timing_model/config/fpm_profile/deployments/0/resources/runtime_memory";
+            changed.engine[phase]
+                .pointer_mut(memory)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("kv_cache_bytes");
+            assert_eq!(
+                run_engine_replay_with_timing(changed.clone(), timing.clone())
+                    .unwrap()
+                    .request_counts
+                    .completed_requests,
+                1,
+            );
+            for value in [
+                json!("2048"),
+                json!(2048.0),
+                json!(2048.25),
+                json!(-1),
+                json!(true),
+                json!(null),
+                json!(0),
+                json!((1_u64 << 53) + 1),
+            ] {
+                changed.engine[phase].pointer_mut(memory).unwrap()["kv_cache_bytes"] =
+                    value.clone();
+                let error =
+                    run_engine_replay_with_timing(changed.clone(), timing.clone()).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("kv_cache_bytes must be a positive integer"),
+                    "{phase} {value}: {error}"
+                );
+            }
+            // An exact upper-bound allocation is well typed and reaches the rank comparison.
+            changed.engine[phase].pointer_mut(memory).unwrap()["kv_cache_bytes"] =
+                json!(1_u64 << 53);
+            let error = run_engine_replay_with_timing(changed, timing.clone()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must match runtime memory kv_cache_bytes="),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_grouped_scheduler_limits_apply_without_runtime_memory() {
+        use serde_json::json;
+        let mut role = ReplayRoleConfig::default();
+        role.rank.worker_type = WorkerType::Decode;
+        role.rank.enable_prefix_caching = false;
+        role.rank.max_num_seqs = 32;
+        role.rank.max_num_batched_tokens = 128;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "ais".into(),
+            config: json!({
+                "model":"model","system":"gpu","backend":"vllm","backend_version":"0.33.0",
+                "fpm_profile":{"model":"model","deployments":[{"system":"gpu","backend":"vllm",
+                    "backend_version":"0.33.0","worker_type":"decode","tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                    "resources":{"max_num_tokens":128,"max_batch_size":32}}]}
+            }),
+        };
+        assert!(role.grouped_transfer_identity().is_ok());
+        role.rank.max_num_seqs = 64;
+        assert!(
+            role.grouped_transfer_identity()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("max_batch_size=32")
+        );
+        for field in ["max_num_tokens", "max_batch_size"] {
+            for (value, valid) in [
+                (json!(null), false),
+                (json!(true), false),
+                (json!("32"), false),
+                (json!(-1), false),
+                (json!(0), false),
+                (json!(1.5), false),
+                (json!(u64::from(u32::MAX) + 1), false),
+                (json!(u32::MAX), true),
+            ] {
+                let mut changed = role.clone();
+                changed.rank.max_num_seqs = 32;
+                let TimingModelConfig::External { config, .. } = &mut changed.rank.timing_model
+                else {
+                    unreachable!()
+                };
+                config["fpm_profile"]["deployments"][0]["resources"][field] = value;
+                assert_eq!(
+                    changed.grouped_transfer_identity().is_ok(),
+                    valid,
+                    "{field}"
+                );
+            }
+        }
+        for (config, expected) in [
+            (json!({}), Some(1)),
+            (json!({"pp":null}), None),
+            (json!({"pp":null,"pp_size":null}), None),
+            (json!({"pp":null,"pp_size":2}), Some(2)),
+        ] {
+            let timing = TimingModelConfig::External {
+                provider: "ais".into(),
+                config,
+            };
+            assert_eq!(pipeline_parallel_size(&timing).ok(), expected);
+        }
+    }
+
+    #[test]
+    fn grouped_injected_timing_requires_an_object_when_config_is_present() {
+        use serde_json::json;
+        for provider in ["ais", "aic"] {
+            for (config, valid) in [
+                (None, true),
+                (Some(json!({})), true),
+                (Some(Value::Null), false),
+                (Some(json!([])), false),
+                (Some(json!(42)), false),
+                (Some(json!("test")), false),
+            ] {
+                let mut descriptor = json!({"type":"external","provider":provider});
+                if let Some(value) = config {
+                    descriptor["config"] = value;
+                }
+                let mut role = ReplayRoleConfig::default();
+                role.rank.timing_model = serde_json::from_value(descriptor).unwrap();
+                let result = role.grouped_transfer_identity();
+                if valid {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(
+                        result
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains("timing config must be an object")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_injected_precision_compares_labels_with_the_peer_receipt() {
+        use serde_json::json;
+        let mut declared = ReplayRoleConfig::default();
+        declared.rank.enable_prefix_caching = false;
+        declared.rank.timing_model = TimingModelConfig::External {
+            provider: "ais".into(),
+            config: json!({"kv_cache_dtype":"fp8"}),
+        };
+        let mut observed = ReplayRoleConfig::default();
+        observed.rank.worker_type = WorkerType::Decode;
+        observed.rank.enable_prefix_caching = false;
+        observed.rank.timing_model = TimingModelConfig::External {
+            provider: "ais".into(),
+            config: json!({
+                "model":"model","system":"gpu","backend":"vllm","backend_version":"0.33.0",
+                "fpm_profile":{"model":"model","deployments":[{"system":"gpu","backend":"vllm","backend_version":"0.33.0",
+                    "worker_type":"decode","tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,"resources":{"runtime_memory":{
+                        "provenance":json!({"runtime_settings":{"model_config":{"dtype":"bfloat16"},
+                            "cache_config":{"cache_dtype":"auto"}}}).to_string()}}}]}
+            }),
+        };
+        let a = declared.grouped_transfer_identity().unwrap();
+        let b = observed.grouped_transfer_identity().unwrap();
+        assert_eq!(a[1].mismatch(&b[1]).unwrap().0, "kv_cache_dtype");
+        let TimingModelConfig::External { config, .. } = &mut declared.rank.timing_model else {
+            unreachable!()
+        };
+        config["kv_cache_dtype"] = "bf16".into();
+        assert!(
+            declared.grouped_transfer_identity().unwrap()[1]
+                .mismatch(&b[1])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn grouped_injected_replay_checks_declared_scheduler_limits() {
+        use serde_json::json;
+        let groups = json!([{"name":"full","kind":"attention","num_layers":1,"block_size_tokens":4,
+            "page_size_bytes":64,"prefix_cacheable":true,"transfer_bytes_per_block":64}]);
+        let role = |phase| {
+            json!({"rank":{"worker_type":phase,"vllm_version":"0.33.0",
+            "enable_prefix_caching":false,"max_num_batched_tokens":128,"max_num_seqs":32,
+            "max_model_len":64,"kv_cache_groups":groups,"kv_cache_capacity_bytes":2048,
+            "timing_model":{"type":"external","provider":"ais","config":{
+                "system":"gpu","backend":"vllm","backend_version":"0.33.0","model_path":"org/Model",
+                "fpm_profile":{"model":"org/Model","deployments":[{"system":"gpu","backend":"vllm",
+                    "backend_version":"0.33.0","worker_type":phase,"tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                    "resources":{"cache_layout":"grouped","cache_groups":groups,"max_num_tokens":128,"max_batch_size":32}}]}}}}})
+        };
+        let spec: ReplaySpec = serde_json::from_value(json!({"topology":{"kind":"disaggregated",
+            "prefill":{"initial_workers":1},"decode":{"initial_workers":1}},
+            "engine":{"prefill":role("prefill"),"decode":role("decode")},
+            "requests":[{"id":"one","arrival_time_ms":0.0,"input_tokens":4,"output_tokens":2}]}))
+        .unwrap();
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for phase in ["prefill", "decode"] {
+            for (field, limit, small) in [
+                ("max_num_seqs", 32, 16),
+                ("max_num_batched_tokens", 128, 64),
+            ] {
+                for value in [small, limit, limit * 2] {
+                    let mut changed = spec.clone();
+                    changed.engine[phase]["rank"][field] = json!(value);
+                    let result = run_engine_replay_with_timing(changed, timing.clone());
+                    if value > limit {
+                        assert!(result.is_err(), "accepted {phase} {field}={value}");
+                    } else {
+                        assert_eq!(result.unwrap().request_counts.completed_requests, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_injected_timing_binds_its_model_to_the_local_observation() {
+        use serde_json::json;
+        for stage in ["prefill", "decode"] {
+            let declared = "example/Model";
+            let revision = "a".repeat(40);
+            let snapshot = format!("/models/models--example--Model/snapshots/{revision}");
+            let mounted = json!({"identity":{"model":declared},"deployment":{"executor":"kubernetes","model_cache":"cache:/mnt:models/checkpoint"}});
+            let repository = json!({"identity":{"model":declared,"model_revision":revision}});
+            for (actual, launch, accepted) in [
+                (declared, Value::Null, true),
+                ("example/model", Value::Null, false),
+                ("/mnt/models/checkpoint", mounted.clone(), true),
+                ("/mnt/other", mounted, false),
+                (snapshot.as_str(), repository.clone(), true),
+                (
+                    "/models/models--other--Model/snapshots/bad",
+                    repository,
+                    false,
+                ),
+            ] {
+                let mut role = ReplayRoleConfig::default();
+                role.rank.worker_type = if stage == "prefill" {
+                    WorkerType::Prefill
+                } else {
+                    WorkerType::Decode
+                };
+                role.rank.enable_prefix_caching = false;
+                role.rank.timing_model = TimingModelConfig::External {
+                    provider: "ais".into(),
+                    config: json!({
+                    "model_path":declared,"system":"gpu","backend":"vllm","backend_version":"0.33.0","worker_type":stage,
+                    "fpm_profile":{"model":declared,"deployments":[{"system":"gpu","backend":"vllm","backend_version":"0.33.0",
+                        "worker_type":stage,"tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                        "resources":{"cache_layout":"grouped","runtime_memory":{"provenance":json!({
+                            "launch":launch,"runtime_settings":{"model_config":{"model":actual}}}).to_string()}}}]}}),
+                };
+                let result = role.grouped_transfer_identity();
+                assert_eq!(result.is_ok(), accepted, "{stage}: {actual}");
+            }
+        }
+    }
+
+    #[test]
+    fn warm_native_rank_uses_the_selected_hash_block_size() {
+        let mut role = ReplayRoleConfig::default();
+        role.rank.worker_type = WorkerType::Prefill;
+        role.rank.enable_prefix_caching = true;
+        role.rank.prefix_match_unit = Some(64);
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "ais".into(),
+            config: serde_json::json!({"model":"model","system":"gpu","worker_type":"prefill",
+                "backend":"vllm","backend_version":"0.33.0","fpm_profile":{"model":"model","deployments":[{
+                    "system":"gpu","worker_type":"prefill","backend":"vllm","backend_version":"0.33.0",
+                    "tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                    "resources":{"cache_layout":"grouped","runtime_memory":{
+                        "enable_prefix_caching":true,"hash_block_size_tokens":64}}}]}}),
+        };
+        role.grouped_transfer_identity().map(|_| ()).unwrap();
+        role.rank.prefix_match_unit = Some(32);
+        assert!(
+            role.grouped_transfer_identity()
+                .is_err_and(|error| error.to_string().contains("hash_block_size_tokens"))
+        );
+        role.rank.prefix_match_unit = Some(64);
+        for (memory, reason) in [
+            (
+                Some(serde_json::json!({"hash_block_size_tokens":64})),
+                "prefix caching",
+            ),
+            (
+                Some(serde_json::json!({"enable_prefix_caching":true})),
+                "hash_block_size_tokens",
+            ),
+            (None, "prefix caching"),
+        ] {
+            let TimingModelConfig::External { config, .. } = &mut role.rank.timing_model else {
+                unreachable!()
+            };
+            let resources = config["fpm_profile"]["deployments"][0]["resources"]
+                .as_object_mut()
+                .unwrap();
+            if let Some(memory) = memory {
+                resources.insert("runtime_memory".into(), memory);
+            } else {
+                resources.remove("runtime_memory");
+            }
+            assert!(
+                role.grouped_transfer_identity()
+                    .is_err_and(|e| e.to_string().contains(reason))
+            );
+        }
+        role.rank.enable_prefix_caching = false;
+        role.rank.prefix_match_unit = None;
+        role.grouped_transfer_identity().map(|_| ()).unwrap();
+    }
+
+    #[test]
+    fn grouped_injected_providers_check_timing_aliases_before_selecting_a_spelling() {
+        let cases = [
+            ("tp", "tp_size", serde_json::json!(1), serde_json::json!(4)),
+            ("pp", "pp_size", serde_json::json!(1), serde_json::json!(2)),
+            (
+                "attention_dp",
+                "attention_dp_size",
+                serde_json::json!(1),
+                serde_json::json!(2),
+            ),
+            (
+                "model",
+                "model_path",
+                serde_json::json!("/mnt/M"),
+                serde_json::json!("/mnt/m"),
+            ),
+            (
+                "kvcache_quant_mode",
+                "kv_cache_dtype",
+                serde_json::json!("fp8"),
+                serde_json::json!("bf16"),
+            ),
+            (
+                "fmha_quant_mode",
+                "fmha_dtype",
+                serde_json::json!("fp8"),
+                serde_json::json!("bf16"),
+            ),
+        ];
+        for provider in ["ais", "aic"] {
+            for (name, alias, a, b) in &cases {
+                let read = |first: &Value, second: &Value| {
+                    let role = ReplayRoleConfig {
+                        rank: EngineConfig {
+                            timing_model: TimingModelConfig::External {
+                                provider: provider.to_owned(),
+                                config: serde_json::json!({ *name: first, *alias: second }),
+                            },
+                            ..EngineConfig::default()
+                        },
+                        ..ReplayRoleConfig::default()
+                    };
+                    role.grouped_transfer_identity().map(|_| ())
+                };
+                assert!(
+                    read(a, b)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("conflicting timing aliases")
+                );
+                assert!(
+                    read(b, a)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("conflicting timing aliases")
+                );
+                read(a, a).unwrap();
+                read(a, &Value::Null).unwrap();
+                read(&Value::Null, a).unwrap();
+            }
         }
     }
 
