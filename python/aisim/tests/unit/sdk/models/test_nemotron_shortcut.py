@@ -114,6 +114,12 @@ def test_invalid_config_is_refused(change, message):
         NemotronShortcutConfig.from_text_config({**_text_config(), **change})
 
 
+@pytest.mark.parametrize("value", [0, None, ""])
+def test_unset_index_head_dim_uses_the_vllm_indexer_width(value):
+    # vLLM builds a 128-dim indexer whatever the checkpoint says; an unset width takes it.
+    assert NemotronShortcutConfig.from_text_config({**_text_config(), "index_head_dim": value}).index_head_dim == 128
+
+
 def test_missing_layer_types_without_layer_count_is_refused():
     text_config = _text_config()
     del text_config["layer_types"]
@@ -177,6 +183,16 @@ def test_resident_weights_bytes_bf16_tp1(model_path):
     expected = embeddings + final + sum(layers)
     assert expected == 264_608
     assert _model(model_path).get_resident_weights_bytes() == expected
+
+
+def test_tied_embeddings_store_one_vocabulary_matrix(tmp_path):
+    # Tied embedding and head share one 128 x 64 BF16 matrix instead of two.
+    raw = _raw_config()
+    raw["text_config"]["tie_word_embeddings"] = True
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    expected = 264_608 - 128 * 64 * 2
+    assert expected == 248_224
+    assert _model(str(tmp_path)).get_resident_weights_bytes() == expected
 
 
 def test_tensor_parallel_shards_weights(model_path):
