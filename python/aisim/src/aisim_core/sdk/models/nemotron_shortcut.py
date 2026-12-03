@@ -165,9 +165,10 @@ class NemotronShortcutModel(BaseModel):
             + (2 * max(1, self._num_kv_heads // tp) * self._head_size + 2 * cfg.index_head_dim) * hidden * _BF16
         )
         mlp = 2 * hidden * self._inter_size * _BF16 // tp
-        # An uneven EP split leaves some ranks one expert more; memory feasibility is set by those.
+        # Uneven EP or MoE-TP splits leave some ranks larger; memory feasibility is set by those.
         local_experts = -(-self._num_experts // moe_ep)
-        expert_weights = local_experts * 2 * cfg.moe_latent_size * self._moe_inter_size // moe_tp
+        local_inter = -(-self._moe_inter_size // moe_tp)
+        expert_weights = local_experts * 2 * cfg.moe_latent_size * local_inter
         moe_rest = (
             (2 * cfg.moe_latent_size * hidden + cfg.moe_latent_size + self._num_experts * hidden) * _BF16
             + self._num_experts * _FP32  # router score-correction bias

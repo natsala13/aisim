@@ -194,6 +194,14 @@ def test_uneven_expert_parallelism_sizes_the_busiest_rank(model_path):
     assert _model(model_path, moe_ep_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
 
 
+def test_uneven_moe_tensor_parallelism_sizes_the_busiest_rank(model_path):
+    # MoE TP3 splits the 32 intermediate rows 11/11/10, so the busiest rank holds 11 rows of every expert.
+    bf16, moe_layers = 2, 2
+    expected = 264_608 - moe_layers * 8 * 2 * 16 * (32 - 11) * bf16
+    assert expected == 243_104
+    assert _model(model_path, moe_tp_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
+
+
 # Every non-expert linear stays BF16 in a supported MXFP8 checkpoint; these wildcards exclude them.
 _NON_EXPERT_EXCLUSIONS = ["*mixer*", "*self_attn*", "*.mlp.*", "*latent_proj", "*shared_experts*"]
 
