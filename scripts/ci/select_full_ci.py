@@ -183,15 +183,13 @@ def _is_prediction_path(path: str) -> bool:
             "crates/core/src/engine/",
             "crates/core/src/perfmodel/",
             "crates/core/tests/perfmodel/",
+            "python/aisim/src/aisim/afd_memory.py",
             "python/aisim/src/aisim/sdk/",
             "python/aisim/src/aisim/generator/",
-            "python/aisim/src/aisim/legacy_cli/",
             "python/aisim/src/aisim/fpm_contract.py",
             "python/aisim/src/aisim/logging_utils.py",
             "python/aisim/src/aisim_core/",
             "python/aisim/src/aisim/capacity.py",
-            "python/aisim/tools/accuracy_regression_testing/",
-            "python/aisim/tools/accuracy_tracking/",
             "python/aisim/tools/prediction_regression_gate/",
             "tests/test_aic.py",
         )
@@ -296,6 +294,10 @@ def select_components(
             if _is_collector_path(path):
                 selected.update(COLLECTOR_COMPONENTS)
                 reasons.add("collector or performance data")
+            if path.startswith("python/aisim/src/aisim/kv_connector/"):
+                # A crates/core test runs this package as the worker of the Rust client.
+                selected.update(("rust", "rust_feature_modes"))
+                reasons.add("KV connector worker run by Rust tests")
             continue
 
         if path.startswith("tests/"):

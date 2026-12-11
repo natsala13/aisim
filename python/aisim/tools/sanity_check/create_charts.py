@@ -9,18 +9,34 @@ This script is designed to run in GitHub Actions to visualize new performance da
 
 import argparse
 import functools
+import json
 import logging
 import math
 import os
+import select
+import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
+import threading
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic, sleep
 
+import psutil
 import yaml
 
-from aisim.sdk.perf_database import PerfDataNotAvailableError, get_database
+from aisim.supervision import (
+    CANCELLATION_FILE_ENVIRONMENT,
+    PARENT_PROCESS_ENVIRONMENT,
+    WORKER_REGISTRATION_FD_ENVIRONMENT,
+    OwnedTree,
+    terminate_processes,
+)
+from aisim_core.sdk.perf_database import PerfDataNotAvailableError, get_database
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -196,7 +212,7 @@ def _chart_op_name(create_chart_func) -> str:
 
 def _load_chart_op_data(database, op: str) -> None:
     """Load the lazy op data expected by the legacy notebook visualizers."""
-    from aisim.sdk.operations import (
+    from aisim_core.sdk.operations import (
         GEMM,
         NCCL,
         ContextAttention,
@@ -285,46 +301,483 @@ class SkippedSiliconPoints:
         return wrapped
 
 
-def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[list[str], bool, str, str]:
-    """Run aiconfigurator cli default for the given system/backend/version. Returns (cmd, success, stdout, stderr)."""
-    cmd = [
-        "aiconfigurator",
-        "cli",
-        "default",
-        "--backend",
-        backend,
-        "--backend-version",
-        backend_version,
-        "--system",
-        system,
-        "--model",
-        "Qwen/Qwen3-32B",
-        "--total-gpus",
-        "16",
-    ]
+def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems_root: str | None = None) -> dict:
+    """The smoke search: aggregated deployments of the default model within 16 GPUs, priced
+    from this system/backend/version. Eight seeded trials; success requires recommend to exit zero.
+    A selected configuration alone is insufficient: another candidate can hit a resource limit."""
+    return {
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 1024, "output_tokens": 128},
+            "load": {"type": "concurrency", "concurrency": 10},
+            "stop": {"requests": 100},
+        },
+        "engine": {
+            "mode": "aggregated",
+            "model": "Qwen/Qwen3-32B",
+            "hardware": system,
+            "backend": backend,
+            "backend_version": backend_version,
+            # data may be a symlink to tables on another mount; the specs stay beside the link.
+            "ais_perf_model": {
+                "systems_paths": [
+                    str(Path(systems_root).resolve())
+                    if systems_root is not None
+                    else str(Path(_systems_data_root()).parent.resolve())
+                ],
+                # This validates operation tables; whole-model timing must not
+                # turn missing operation coverage into a successful smoke test.
+                "estimation_mode": "op_level",
+            },
+            "workers": {"aggregated": {"parallelism": {"preset": "default"}}},
+        },
+        "optimization": {"target": "throughput_per_gpu", "constraints": {"max_candidate_gpus": 16}},
+        "optimizer": {"algorithm": "random", "max_trials": 8, "parallelism": 1, "seed": 42},
+    }
+
+
+@contextmanager
+def _smoke_worker_registration(env):
+    env.pop(WORKER_REGISTRATION_FD_ENVIRONMENT, None)
+    if os.name != "posix":
+        yield None, None
+        return
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb", buffering=0) as source, os.fdopen(writer, "wb", buffering=0) as target:
+        env[WORKER_REGISTRATION_FD_ENVIRONMENT] = str(writer)
+        yield source, target
+
+
+def _collect_smoke_workers(registration, descendants, process_groups):
+    def retain_worker(record):
+        pid, created = json.loads(record)
+        try:
+            worker = psutil.Process(pid)
+            if worker.create_time() != created:
+                return
+            descendants.append(worker)
+        except psutil.NoSuchProcess:
+            return
+        process_groups[pid] = {worker}
+
+    # The chart and supervisor have closed their writers. Any remaining writer
+    # belongs to a launching worker, which must register before running work.
+    records = b""
+    received = 0
+    poller = select.poll()
+    poller.register(registration, select.POLLIN | select.POLLHUP)
+    while True:
+        if not poller.poll(4000):
+            raise RuntimeError("smoke worker launch registration did not finish")
+        chunk = os.read(registration.fileno(), 4096)
+        if not chunk:
+            if records:
+                retain_worker(records)
+            break
+        records += chunk
+        received += len(chunk)
+        if received > 4096:
+            raise RuntimeError("smoke worker launch registration exceeded its bound")
+        # Retain each complete identity before polling again: a worker can
+        # pause after writing its record while still holding the pipe open.
+        while b"\n" in records:
+            record, records = records.split(b"\n", 1)
+            retain_worker(record)
+
+
+def _smoke_group_is_owned(pgid, process_groups):
+    """Retire numeric group IDs once no retained process identity proves ownership."""
+    owners = process_groups.get(pgid, set())
+    for owner in list(owners):
+        try:
+            if owner.is_running() and os.getpgid(owner.pid) == pgid and owner.is_running():
+                return True
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            pass
+        except (psutil.Error, OSError) as exc:
+            logger.warning("Could not verify smoke process group ownership during cleanup: %s", exc)
+        owners.discard(owner)
+    process_groups.pop(pgid, None)
+    return False
+
+
+def _freeze_smoke_groups(process_groups, signal_groups):
+    """Freeze fallback cleanup's membership before any ownership anchor can exit."""
+    deadline = monotonic() + 4
+    previous_members = None
+    while True:
+        signal_groups(signal.SIGSTOP)
+        if not process_groups:
+            return set()
+        members = set()
+        stopped = True
+        for member in psutil.process_iter():
+            try:
+                pgid = os.getpgid(member.pid)
+                if not _smoke_group_is_owned(pgid, process_groups) or not member.is_running():
+                    continue
+                process_groups[pgid].add(member)
+                members.add(member)
+                stopped &= member.status() in {
+                    psutil.STATUS_STOPPED,
+                    psutil.STATUS_TRACING_STOP,
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                }
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                pass
+        # A fork can race the first process_iter snapshot before its parent
+        # stops. A second stable, fully stopped snapshot closes that window.
+        if stopped and members == previous_members:
+            return members
+        if monotonic() >= deadline:
+            raise RuntimeError("smoke process groups did not stop before cleanup")
+        previous_members = members
+        sleep(0.01)
+
+
+def _close_smoke_process(
+    process: subprocess.Popen,
+    tree: OwnedTree | None = None,
+    *,
+    cancellation_path: Path | None = None,
+    worker_registration=None,
+) -> None:
+    """Bound shutdown and reaping even when final process discovery fails."""
+    descendants = []
+    process_groups = {process.pid: {tree.root}} if tree is not None else {}
+
+    def signal_groups(sig):
+        if os.name != "posix":
+            return
+        for pgid in list(process_groups):
+            if not _smoke_group_is_owned(pgid, process_groups):
+                continue
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                process_groups.pop(pgid, None)
+            except PermissionError:
+                # macOS can report EPERM for a group whose owner has exited.
+                if _smoke_group_is_owned(pgid, process_groups):
+                    raise
+
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=240,
-        )
-        return (cmd, result.returncode == 0, result.stdout or "", result.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        out = getattr(e, "stdout", None) or ""
-        err = getattr(e, "stderr", None) or ""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", errors="replace")
-        if isinstance(err, bytes):
-            err = err.decode("utf-8", errors="replace")
-        return (cmd, False, out, err + "\n(Command timed out after 240s)")
-    except Exception as e:
-        return (cmd, False, "", str(e))
+        try:
+            if tree is None:
+                # Before the first wait/poll, the unreaped child still pins its
+                # PID. Do not acquire a new identity from an already reaped PID.
+                if process.returncode is None:
+                    root = psutil.Process(process.pid)
+                    process_groups[root.pid] = {root}
+                    descendants = root.children(recursive=True)
+            else:
+                tree.sample()
+        except (psutil.Error, OSError) as exc:
+            logger.warning("Could not inspect smoke processes during cleanup: %s", exc)
+        finally:
+            if tree is not None:
+                # Sampling can fail partway through. Retain every identity already
+                # observed, including detached descendants whose parent has exited.
+                descendants = [p for p in tree.known.values() if p.pid != process.pid]
+        # Let the supervisor close workers that detached or start during shutdown.
+        if process.poll() is None:
+            if cancellation_path is not None:
+                try:
+                    # Background jobs may inherit ignored SIGINT. The supervisor
+                    # also polls this marker after owning any newly launched worker.
+                    cancellation_path.touch()
+                except OSError as exc:
+                    logger.warning("Could not request smoke cancellation: %s", exc)
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        try:
+            if worker_registration is not None:
+                # Quiesce launches before draining the registry. A worker may
+                # still be registering after its supervisor's abrupt death.
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=4)
+                _collect_smoke_workers(worker_registration, descendants, process_groups)
+        finally:
+            _terminate_smoke_workers(process, descendants, process_groups, signal_groups)
 
 
-def should_run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[bool, str]:
+def _terminate_smoke_workers(process, descendants, process_groups, signal_groups):
+    frozen = set()
+
+    def terminate_owned(members):
+        for member in members:
+            if member in frozen:
+                try:
+                    # Frozen fallback survivors cannot handle TERM. Do not
+                    # spend another grace period waiting for stopped processes.
+                    member.kill()
+                except psutil.NoSuchProcess:
+                    pass
+        terminate_processes(members)
+
+    try:
+        # The supervisor may have died after a tracked resource worker
+        # started its pool. Retain detached workers' own groups too: another
+        # wave can start a pool even after the final child discovery.
+        children = set()
+        for parent in descendants:
+            if os.name == "posix":
+                try:
+                    # Only a verified owned group leader is safe to signal;
+                    # an ordinary descendant may share the chart's group.
+                    if os.getpgid(parent.pid) == parent.pid and parent.is_running():
+                        process_groups.setdefault(parent.pid, set()).add(parent)
+                except (psutil.NoSuchProcess, ProcessLookupError):
+                    pass
+                except (psutil.Error, OSError) as exc:
+                    logger.warning("Could not inspect smoke worker process group during cleanup: %s", exc)
+            try:
+                children.update(parent.children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
+            except (psutil.Error, OSError) as exc:
+                logger.warning("Could not inspect smoke worker children during cleanup: %s", exc)
+        if os.name == "posix":
+            # A known member can keep proving ownership after its group leader
+            # is reaped. Never acquire members from an unverified numeric group.
+            for member in [*descendants, *children]:
+                try:
+                    pgid = os.getpgid(member.pid)
+                    if _smoke_group_is_owned(pgid, process_groups) and member.is_running():
+                        process_groups[pgid].add(member)
+                except (psutil.NoSuchProcess, ProcessLookupError):
+                    pass
+                except (psutil.Error, OSError) as exc:
+                    logger.warning("Could not inspect smoke worker group membership during cleanup: %s", exc)
+            # Cooperative supervisor cancellation has already had its grace
+            # period. Freeze survivors so a late pool cannot lose its owner
+            # between discovery and termination (resource trackers ignore TERM).
+            frozen = _freeze_smoke_groups(process_groups, signal_groups)
+            children.update(member for member in frozen if member.pid != process.pid and member not in descendants)
+        signal_groups(signal.SIGTERM)
+        try:
+            # Frozen groups cannot launch replacements while these retained
+            # identities are terminated and waited for.
+            terminate_owned(list(children))
+        finally:
+            terminate_owned(descendants)
+    finally:
+        try:
+            signal_groups(signal.SIGKILL)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=4)
+            if os.name == "posix" and process_groups:
+                # Group signals also reach children absent from every tree
+                # snapshot. Wait for those identities as well: SIGKILL may
+                # still be pending when the already-dead supervisor is reaped.
+                survivors = []
+                for member in psutil.process_iter():
+                    try:
+                        pgid = os.getpgid(member.pid)
+                        if (
+                            _smoke_group_is_owned(pgid, process_groups)
+                            and member.is_running()
+                            and member.status() not in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+                        ):
+                            survivors.append(member)
+                    except (psutil.NoSuchProcess, ProcessLookupError):
+                        pass
+                terminate_processes(survivors)
+
+
+@contextmanager
+def _defer_smoke_launch_signals():
+    """Let launch hand over its process handle before a caller's handler can raise."""
+    previous = {}
+    installed = set()
+    pending = []
+
+    def defer(signum, frame):
+        pending.append((signum, frame))
+
+    def deliver():
+        for signum in list(installed):
+            signal.signal(signum, previous[signum])
+            installed.remove(signum)
+        signals = list(pending)
+        pending.clear()
+        for signum, frame in signals:
+            previous[signum](signum, frame)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    previous[signum] = signal.signal(signum, defer)
+                    installed.add(signum)
+        yield deliver
+    finally:
+        deliver()
+
+
+def run_cli_smoke_test(
+    system: str,
+    backend: str,
+    backend_version: str,
+    *,
+    systems_root: str | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[str], bool, str, str]:
+    """Run aisim recommend, returning (cmd, success, stdout, stderr).
+
+    Setting cancel_event raises KeyboardInterrupt after cleaning up the search.
+    Threaded callers must set it before waiting for executor shutdown, for example::
+
+        cancel = threading.Event()
+        with ThreadPoolExecutor() as executor:
+            try:
+                executor.submit(run_cli_smoke_test, system, backend, version, cancel_event=cancel).result()
+            finally:
+                cancel.set()
+    """
+    with tempfile.TemporaryDirectory() as workdir:
+        config = cli_smoke_config(system, backend, backend_version, systems_root=systems_root)
+        # An explicit dataset pin overrides even configured systems_paths. This
+        # search must price the chart's tables, irrespective of ambient pins.
+        env = dict(os.environ)
+        env.pop("AISIM_DATASET", None)
+        env.pop("AISIM_DATA_LOCAL", None)
+        env["AICONFIGURATOR_SYSTEMS_PATH"] = config["engine"]["ais_perf_model"]["systems_paths"][0]
+        # Bind the detached supervisor to this process as a fallback if a
+        # threaded caller exits without setting cancel_event, even before startup.
+        env[PARENT_PROCESS_ENVIRONMENT] = json.dumps((os.getpid(), psutil.Process().create_time()))
+        cancellation_path = Path(workdir) / "cancel"
+        env[CANCELLATION_FILE_ENVIRONMENT] = str(cancellation_path)
+        config_path = os.path.join(workdir, "smoke.yaml")
+        with open(config_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(config, f, sort_keys=False)
+        cmd = [sys.executable, "-m", "aisim", "recommend", "--stack", "engine", "--config", config_path]
+        cmd += ["--output-dir", os.path.join(workdir, "out")]
+        cancelled = None
+
+        def cancel_smoke(signum, _frame):
+            # Record repeated signals without interrupting launch or cleanup.
+            nonlocal cancelled
+            cancelled = cancelled or signum
+
+        # The supervisor and workers have their own sessions. Defer default
+        # process-group cancellation until after owned-tree cleanup, preserving
+        # callers' ignored/custom handlers. Only the main thread can set handlers.
+        main_thread = threading.current_thread() is threading.main_thread()
+        previous_sigterm = None
+        previous_sigint = None
+        try:
+            if main_thread and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+                previous_sigterm = signal.signal(signal.SIGTERM, cancel_smoke)
+            # Defer default Ctrl-C through Popen and OwnedTree construction too:
+            # neither may unwind before cleanup owns the detached supervisor.
+            # Preserve callers' ignored/custom SIGINT handlers.
+            if main_thread and signal.getsignal(signal.SIGINT) == signal.default_int_handler:
+                previous_sigint = signal.signal(signal.SIGINT, cancel_smoke)
+            # Detached workers can outlive the supervisor and retain its output
+            # handles. Files let us read the diagnostics without waiting for EOF
+            # on inherited pipes after cancellation or an early supervisor exit.
+            with (
+                _defer_smoke_launch_signals() as deliver_launch_signals,
+                _smoke_worker_registration(env) as (worker_registration, registration_writer),
+                tempfile.TemporaryFile(mode="w+t") as stdout,
+                tempfile.TemporaryFile(mode="w+t") as stderr,
+                # psutil opens /proc files to verify identities before signalling.
+                # Reserve capacity before launch so EMFILE cannot strand workers.
+                open(os.devnull, "rb") as cleanup_reserve,
+                subprocess.Popen(
+                    cmd,
+                    stdout=stdout,
+                    stderr=stderr,
+                    text=True,
+                    env=env,
+                    start_new_session=os.name == "posix",
+                    pass_fds=(registration_writer.fileno(),) if registration_writer is not None else (),
+                ) as process,
+            ):
+                if registration_writer is not None:
+                    registration_writer.close()
+                try:
+                    tree = OwnedTree(process)
+                except BaseException:
+                    # Custom signal handlers can raise before tree assignment.
+                    # Reap before Popen.__exit__ can enter its unbounded wait.
+                    cleanup_reserve.close()
+                    _close_smoke_process(
+                        process, cancellation_path=cancellation_path, worker_registration=worker_registration
+                    )
+                    raise
+                timed_out = False
+                try:
+                    # Custom handlers may unwind only inside the cleanup guard.
+                    deliver_launch_signals()
+                    deadline = monotonic() + 240
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise KeyboardInterrupt
+                        if cancelled:
+                            if cancelled == signal.SIGINT:
+                                raise KeyboardInterrupt
+                            raise SystemExit(128 + signal.SIGTERM)
+                        tree.sample()
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(cmd, 240)
+                        if process.poll() is not None:
+                            break
+                        try:
+                            process.wait(timeout=min(0.1, remaining))
+                        except subprocess.TimeoutExpired:
+                            pass
+                except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as exc:
+                    # The supervisor's cancellation paths close its separately
+                    # sessioned workers, including ones launched after our
+                    # last sample. Killing it first would orphan them.
+                    timed_out = isinstance(exc, subprocess.TimeoutExpired)
+                    if not timed_out:
+                        raise
+                finally:
+                    # Close tracked survivors on early supervisor exit too;
+                    # they may have detached into their own process sessions.
+                    cleanup_reserve.close()
+                    _close_smoke_process(
+                        process, tree, cancellation_path=cancellation_path, worker_registration=worker_registration
+                    )
+                stdout.seek(0)
+                stderr.seek(0)
+                # Snapshot the sizes so a surviving writer cannot extend the read.
+                out = stdout.read(os.fstat(stdout.fileno()).st_size)
+                err = stderr.read(os.fstat(stderr.fileno()).st_size)
+                if timed_out:
+                    return (cmd, False, out, err + "\n(Command timed out after 240s)")
+                return (cmd, process.returncode == 0, out, err)
+        except Exception as e:
+            return (cmd, False, "", str(e))
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+            if cancelled:
+                if cancelled == signal.SIGINT:
+                    raise KeyboardInterrupt
+                raise SystemExit(128 + signal.SIGTERM)
+
+
+def should_run_cli_smoke_test(
+    system: str, backend: str, backend_version: str, *, systems_root: str | None = None
+) -> tuple[bool, str]:
     """Return whether the default Qwen CLI smoke test has enough data to be meaningful."""
-    perf_file_paths = _perf_file_paths(_systems_data_root(), system, backend, backend_version)
+    data_root = os.path.join(systems_root, "data") if systems_root is not None else _systems_data_root()
+    perf_file_paths = _perf_file_paths(data_root, system, backend, backend_version)
     missing_files = [perf_file for perf_file in CLI_SMOKE_REQUIRED_PERF_FILES if perf_file not in perf_file_paths]
     if missing_files:
         return (
@@ -403,7 +856,10 @@ def create_charts(
     output_md_file: str,
 ):
     new_nccl_perf_collected = False  # FIXME
-    all_perf_files = set(_perf_file_paths(_systems_data_root(), system, backend, backend_version))
+    # Keep plots, file admission, the smoke search and its diagnostics on one
+    # snapshot of the configured root. Resolve the parent before any data symlink.
+    systems_root = str(Path(_systems_data_root()).parent.resolve())
+    all_perf_files = set(_perf_file_paths(os.path.join(systems_root, "data"), system, backend, backend_version))
 
     # TODO: for simplicity & maintainability, maybe better to ignore perf_files and
     # just call all chart functions in validate_database?
@@ -457,6 +913,7 @@ def create_charts(
         system=system,
         backend=backend,
         version=backend_version,
+        systems_paths=[systems_root],
         # Charts are a RAW data-plane consumer (parity.md: enumeration, charts,
         # support matrix read collected data directly) — they inspect data
         # coordinates, not the user-facing queryable-version surface.
@@ -530,14 +987,16 @@ def create_charts(
                     f.write(f"- `{chart_op_name}` ✅\n")
 
     _max_output_len = 4000
-    run_smoke, skip_reason = should_run_cli_smoke_test(system, backend, backend_version)
+    run_smoke, skip_reason = should_run_cli_smoke_test(system, backend, backend_version, systems_root=systems_root)
     with open(output_md_file, "a") as f:
         if not run_smoke:
             f.write(f"- CLI smoke test Skipped ⚠️: {skip_reason}\n")
             return
 
-    # Smoke test: run aiconfigurator cli default for this system/backend/version
-    smoke_cmd, smoke_ok, smoke_stdout, smoke_stderr = run_cli_smoke_test(system, backend, backend_version)
+    # Smoke test: a small aisim recommend search on this system/backend/version
+    smoke_cmd, smoke_ok, smoke_stdout, smoke_stderr = run_cli_smoke_test(
+        system, backend, backend_version, systems_root=systems_root
+    )
     with open(output_md_file, "a") as f:
         if smoke_ok:
             f.write("- CLI smoke test ✅\n")
@@ -553,10 +1012,18 @@ def create_charts(
                 if len(smoke_stderr) > _max_output_len
                 else smoke_stderr
             )
-            cmd_str = " ".join(smoke_cmd)
-            f.write("\n\n<details><summary>command / stdout / stderr</summary>\n\n")
+            cmd_str = shlex.join(smoke_cmd)
+            f.write("\n\n<details><summary>command / environment / config / stdout / stderr</summary>\n\n")
             f.write("```text\n")
             f.write("command:\n" + cmd_str + "\n\n")
+            # the command names a temporary file: print what it held
+            smoke_config = cli_smoke_config(system, backend, backend_version, systems_root=systems_root)
+            # Replaying the YAML must use the same data source as the smoke
+            # process, even in a shell with another dataset selected.
+            smoke_systems_root = smoke_config["engine"]["ais_perf_model"]["systems_paths"][0]
+            f.write("environment:\nunset AISIM_DATA_LOCAL AISIM_DATASET\n")
+            f.write(f"export AICONFIGURATOR_SYSTEMS_PATH={shlex.quote(smoke_systems_root)}\n\n")
+            f.write("config:\n" + yaml.safe_dump(smoke_config, sort_keys=False) + "\n")
             if out_trunc:
                 f.write("stdout:\n" + out_trunc + "\n")
             if err_trunc:

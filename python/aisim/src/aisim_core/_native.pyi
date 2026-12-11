@@ -7,6 +7,52 @@ _MoeCommFallbackPayload = tuple[str, str, int, int, int, int]
 _MoeCommFallbackMetadata = tuple[_MoeCommFallbackPayload, list[_MoeCommFallbackPayload]]
 _PerOpValueWithMetadata = tuple[str, float, float, str, _MoeCommFallbackMetadata | None]
 
+_GroupedObservationEvidence = tuple[str, str | None, str]
+_GroupedObservationRow = tuple[str, str | None, str | None, int]
+
+def validate_grouped_prefix_geometry(groups_json: str, hash_block: int, version: str) -> None: ...
+def observed_model_dtype(
+    provenance: str, model_dtype: str | None = None, resources: str | None = None
+) -> str | None: ...
+def nixl_worker_observations(
+    records: str,
+    architecture: str | None = None,
+    kv_cache_bytes: int | None = None,
+    cache_groups: str | None = None,
+    *,
+    previous_layouts: bool = False,
+) -> str: ...
+def nixl_observation_digest(
+    entry: str, source_sha256: str, inventory: str, draft: bool, cell: str | None = None
+) -> str: ...
+def nixl_bound_cell_digests(digests: list[str]) -> list[str]: ...
+
+class GroupedPdObservation:
+    def __init__(
+        self,
+        role: str,
+        evidence: _GroupedObservationEvidence,
+        row: _GroupedObservationRow | None = None,
+        tp_size: int | None = None,
+        groups: str | None = None,
+        architecture: str | None = None,
+        memory: str | None = None,
+        scheduler_limits: tuple[int, int] | None = None,
+        model: str | None = None,
+    ) -> None: ...
+    def requirement(self, decode: GroupedPdObservation) -> str | None: ...
+    def require_warm_version(self) -> None: ...
+
+def grouped_observation_requirement(
+    prefill: _GroupedObservationEvidence,
+    decode: _GroupedObservationEvidence,
+    prefill_row: _GroupedObservationRow | None = None,
+    decode_row: _GroupedObservationRow | None = None,
+    tp_size: int | None = None,
+    prefix_caching: tuple[bool, bool] = (False, False),
+    architecture: str | None = None,
+) -> str | None: ...
+
 AFD_DEFAULT_ROUTING_LOCATION: str
 
 def validate_afd_routing_location(location: str) -> None: ...
@@ -209,6 +255,8 @@ class RustForwardPassPerfModel:
     @staticmethod
     def learned_identity(config_json: str) -> str: ...
     @staticmethod
+    def _is_speculative_fpm_selector(selector: str) -> bool: ...
+    @staticmethod
     def estimate_cache_budget(config_json: str, budget_json: str) -> str: ...
     @staticmethod
     def _normalize_fpm_options(
@@ -238,6 +286,9 @@ class RustForwardPassPerfModel:
     def inspect_state_snapshot(path: str) -> str: ...
     @staticmethod
     def engine_launch_mismatches(config_json: str, engine_args_json: str) -> list[str]: ...
+    def validate_warm_decode_timing(
+        self, groups_json: str | None = None, max_model_len: int | None = None, prefix_match_unit: int | None = None
+    ) -> None: ...
     def readiness_report(self) -> str: ...
     def deployment_topology(self) -> str | None: ...
     def append_mixed_learned_checkpoint(self, path: str) -> int: ...

@@ -360,7 +360,6 @@ def test_weka_g2_rejects_incompatible_shared_layout() -> None:
         ("aic_nextn", "requires canonical mtp speculation"),
         ("nextn", "requires canonical mtp speculation"),
         ("speculation", "requires canonical mtp speculation"),
-        ("g3", "agentic replay does not support G3 offload"),
         ("scope", "dp_rank_local"),
         ("scaling", "agentic host offload requires static worker pools without a scaling policy"),
     ],
@@ -387,8 +386,6 @@ def test_agentic_invalid_configuration_matrix_rejects_python_and_native(role, fa
     elif fault in {"aic_nextn", "nextn", "speculation"}:
         args[fault] = {"num_speculative_tokens": 1} if fault == "speculation" else 1
         rank["aic_nextn"] = 1
-    elif fault == "g3":
-        args["g3_offload"] = rank["g3_offload"] = {"scope": "worker_local", "num_g3_blocks": 8}
     elif fault == "scope":
         args["native_host_offload"]["scope"] = "unsupported_scope"
         rank["native_host_offload"]["scope"] = "unsupported_scope"
@@ -647,25 +644,17 @@ def test_agentic_g2_replays_planner_snapshots_with_an_unknown_attention_dp(name,
     assert [row["ttft_ms"] for row in report["per_request"]] != [row["ttft_ms"] for row in fixed["per_request"]]
 
 
-@pytest.mark.parametrize("backend", ["vllm", "sglang"])
-@pytest.mark.parametrize("with_g2", [False, True])
-def test_agentic_g3_rejection_matches_without_requiring_g2(backend, with_g2) -> None:
+def test_agentic_g3_restores_what_g2_evicted() -> None:
+    g3 = {"scope": "worker_local", "num_g3_blocks": 8, "latency_to_first_byte_ms": 0}
     config = _config("agentx-g2-local.yaml")
-    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(config))
-    payload = _materialize_engine_execution_spec(spec, trace_block_size=4, record_per_request=True)
-    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend=backend))
-    args = spec.backend_deployment.agg_engine_args
-    rank = payload["spec"]["engine"]["rank"]
-    args["engine_type"] = rank["backend"] = backend
-    args["g3_offload"] = rank["g3_offload"] = {"scope": "worker_local", "num_g3_blocks": 8}
-    if not with_g2:
-        args.pop("native_host_offload")
-        rank.pop("native_host_offload")
-    message = "agentic replay does not support G3 offload"
-    with pytest.raises(ValueError, match=message):
-        EngineReplayRunnerFactory().capabilities().require_compatible(spec)
-    with pytest.raises(RuntimeError, match=message):
-        _runtime.run_replay_json(json.dumps(payload))
+    cache = config["engine"]["workers"]["aggregated"]["kv_cache"]
+    # The child's two blocks fill G2, so the parent's prefix is only in G3.
+    cache["host_offload"]["num_host_blocks"] = 2
+    assert _restored(_run(config))["first_admission_host_reused_input_tokens"] == 0
+    cache["g3_offload"] = g3
+    report = _run(config)
+    assert _restored(report)["first_admission_host_reused_input_tokens"] == 8
+    assert report["g3_offload"]["read"]["completed_jobs"] == 1
 
 
 def _canonical_mtp(config: dict) -> dict:
@@ -697,12 +686,16 @@ def test_agentic_canonical_mtp_executes_with_local_g2() -> None:
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("database_mode", ["SILICON", "SOL"])
 @pytest.mark.parametrize(
     "replicas,attention_dp,scope",
     [(1, 2, "dp_rank_local"), (2, 1, "dp_rank_local"), (2, 2, "dp_rank_local"), (2, 2, "cluster_shared")],
 )
-def test_agentic_canonical_mtp_executes_on_static_g2_fleets(replicas, attention_dp, scope, tmp_path) -> None:
+def test_agentic_canonical_mtp_executes_on_static_g2_fleets(
+    replicas, attention_dp, scope, database_mode, tmp_path
+) -> None:
     config = _canonical_mtp(_config("agentx-g2-local.yaml"))
+    config["engine"]["database_mode"] = database_mode
     source = config["traffic"]["source"]
     trace = tmp_path / "trace.jsonl"
     trace.write_text(Path(source["paths"][0]).read_text().replace('"out":1', '"out":6'))
@@ -713,15 +706,33 @@ def test_agentic_canonical_mtp_executes_on_static_g2_fleets(replicas, attention_
     worker["kv_cache"]["capacity"]["blocks"] = 5
     worker["kv_cache"]["host_offload"]["scope"] = scope
     worker["parallelism"].update(replicas=replicas, attention_data=attention_dp)
+    validated = CorePredictionConfig.model_validate(config)
+    config = validated.model_dump(mode="json")
+    assert CorePredictionConfig.model_validate(config) == validated
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(config))
     lowered = _materialize_engine_execution_spec(spec, trace_block_size=4, record_per_request=True)["spec"]
     assert lowered["topology"]["workers"]["initial_workers"] == replicas
     assert lowered["engine"]["dp_size"] == attention_dp
     assert lowered["engine"]["rank"]["aic_nextn"] == 2
+    assert lowered["engine"]["rank"]["native_host_offload"].get("scope", "dp_rank_local") == scope
     report = _run(config)
     assert report["completed_requests"] == 4
     assert report["total_output_tokens"] == 24
     assert report["agentic_qualification"] == "functional_only"
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_agentic_g3_runs_on_prefill_workers_with_canonical_mtp_and_attention_dp() -> None:
+    config = _canonical_mtp(_config("agentx-g2-shared-pd.yaml"))
+    workers = config["engine"]["workers"]
+    workers["prefill"] = copy.deepcopy(workers["prefill"])  # The example aliases one worker block.
+    for worker in workers.values():
+        worker["kv_cache"]["capacity"]["blocks"] = 4
+    workers["prefill"]["parallelism"]["attention_data"] = 2
+    workers["prefill"]["kv_cache"]["g3_offload"] = {"scope": "cluster_shared", "num_g3_blocks": 8}
+    report = _run(config)
+    assert report["completed_requests"] == 4
+    assert report["g3_offload"]["write"]["completed_jobs"] > 0
 
 
 def test_weka_sglang_hicache_restores_a_parent_evicted_by_its_subagent(tmp_path) -> None:

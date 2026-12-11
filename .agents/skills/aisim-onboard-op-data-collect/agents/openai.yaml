@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Onboard: Op Data Collection"
+  short_description: "Reuse published op data; collect only what is missing"
+  default_prompt: "Use $aisim-onboard-op-data-collect to audit which published op data serves this GPU, framework and version, then collect only the missing op timings through my named launcher, within my authorization."
+
+policy:
+  allow_implicit_invocation: true

@@ -2257,10 +2257,11 @@ def test_end_to_end_run_passes_the_validator_and_the_gate(tmp_path, monkeypatch,
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 @pytest.mark.parametrize("declared", [None, "", "random", "sharegpt_chain"])
 def test_collector_plan_owns_content_source_despite_inherited_environment(tmp_path, monkeypatch, mode, declared):
+    from collector.fpm_forward import runner
     from collector.fpm_forward import sglang_fpm_builder as builder
 
     from .test_fpm_sglang_builder import _cell as builder_cell
-    from .test_fpm_sglang_builder import _plan, _render, _with_environment
+    from .test_fpm_sglang_builder import _plan, _with_environment
 
     dataset, _ = _write_fake_dataset(tmp_path / "FAKE-dataset", _fake_dataset_records())
     overrides = _with_environment(
@@ -2271,16 +2272,21 @@ def test_collector_plan_owns_content_source_despite_inherited_environment(tmp_pa
         overrides["K8sConfig"]["extra_env"].append({"name": ENV_CONTENT, "value": declared})
     plan = _plan(tmp_path, monkeypatch, generator_overrides=overrides)
     cell_dir = tmp_path / "cell"
-    _render(plan, builder_cell(plan, mode), cell_dir, overrides)
+    cell_dir.mkdir()
+    worker_environment = {}
+    runner._render_cell(plan, builder_cell(plan, mode), cell_dir, overrides, worker_environment=worker_environment)
 
     # Execute the rendered shell, replacing only process startup with an environment capture.
     # The inherited value disagrees with the plan in both the default and explicit text cases.
     script = (cell_dir / "run.sh").read_text()
+    assert str(dataset) not in script
     capture = cell_dir / "capture.sh"
     capture.write_text(script.replace(builder._EXEC_LINE, "env -0"))
     inherited = "random" if declared == "sharegpt_chain" else "sharegpt_chain"
+    command, delivery = runner._worker_command(["bash", str(capture)], worker_environment)
     completed = subprocess.run(
-        ["bash", str(capture)],
+        command,
+        input=delivery["stdin_text"],
         env={**_bare_environ(), "TMPDIR": str(tmp_path), ENV_CONTENT: inherited},
         capture_output=True,
         text=True,

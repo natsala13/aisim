@@ -8,13 +8,13 @@ SPDX-License-Identifier: Apache-2.0
 This repo uses **pytest** and organizes tests into two primary suites:
 
 - **Unit**: fast, deterministic, no external services (`tests/unit/`)
-- **E2E**: end-to-end validations, including CLI subprocess tests (`tests/e2e/`)
+- **E2E**: end-to-end validations (`tests/e2e/`)
 
 The test runner is **just pytest** (no custom wrapper scripts).
 
 ### Setup
 
-The E2E CLI tests execute the installed `aiconfigurator` console script, so make sure you have an editable install:
+Make sure you have an editable install:
 
 ```bash
 python3 -m pip install -e ./aic-core
@@ -38,7 +38,7 @@ python3 -m pytest -m unit
 python3 -m pytest -m "unit or build"
 
 # Full validation: all E2E tests + unit tests
-TEST_SUPPORT_MATRIX=true python3 -m pytest -m "unit or e2e"
+python3 -m pytest -m "unit or e2e"
 ```
 
 ### Key markers
@@ -81,20 +81,19 @@ cd aic-core && ../.venv/bin/maturin develop --release && cd ..
 python3 -m pytest tests/unit/sdk/test_rust_engine_step.py
 ```
 
-The support-matrix PR regression runs on the compiled engine:
+The required native FPE support-matrix sentinels run on the compiled engine:
 
 ```bash
-TEST_SUPPORT_MATRIX=true python3 -m pytest tests/e2e/support_matrix
+python3 -m pytest tests/e2e/support_matrix
 ```
 
 ### Where tests live
 
 - **Unit**
-  - `tests/unit/cli/`: CLI parser/workflow unit tests
+  - `tests/unit/cli/`: CLI unit tests
   - `tests/unit/sdk/`: SDK unit tests (database queries, task config, utilities, etc.)
 - **E2E**
-  - `tests/e2e/cli/`: CLI E2E tests (subprocess; runs `aiconfigurator cli ...`)
-  - `tests/e2e/support_matrix/`: support-matrix validation (gated by `TEST_SUPPORT_MATRIX=true`)
+  - `tests/e2e/support_matrix/`: required native FPE support-matrix sentinels (`test_pr_fpe_support_matrix.py`)
 
 ### Parallel execution
 

@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import runpy
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +18,8 @@ from tools.forward_perf_gate import PROTOCOL_VERSION, cases, measurement, worker
 from tools.forward_perf_gate import run as gate_run
 from tools.prediction_regression_gate import grid
 
-from aisim.sdk.errors import (
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.errors import (
     EmpiricalNotImplementedError,
     MissingSystemFlopsError,
     PerfDataNotAvailableError,
@@ -203,6 +206,32 @@ def test_missing_database_is_a_data_miss(monkeypatch: pytest.MonkeyPatch) -> Non
             measurement.BenchmarkCase(model_path="model"),
             database_mode="SILICON",
         )
+
+
+@pytest.mark.parametrize(("phase", "mode"), [("context", "static_ctx"), ("generation", "static_gen")])
+def test_phase_call_times_the_backend_static_latency_query(phase: str, mode: str) -> None:
+    calls = []
+
+    class Backend:
+        def run_static_latency_only(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return 12.5
+
+    model, database = object(), object()
+    session = measurement.PredictionSession(model=model, database=database, backend=Backend())
+    runtime = measurement.config.RuntimeConfig(batch_size=4, isl=1024, osl=8, prefix=128)
+
+    assert measurement.phase_call(session, runtime, phase=phase, stride=32)() == 12.5
+
+    [(args, kwargs)] = calls
+    # Bind against the core signature so a call the real backend rejects fails here.
+    query = inspect.signature(BaseBackend.run_static_latency_only).bind(None, *args, **kwargs)
+    query.apply_defaults()
+    assert query.arguments["model"] is model
+    assert query.arguments["database"] is database
+    assert query.arguments["runtime_config"] == replace(runtime, engine_step_backend="rust")
+    assert (query.arguments["mode"], query.arguments["stride"]) == (mode, 32)
+    assert query.arguments["latency_correction_scale"] == 1.0
 
 
 def test_batch_request_groups_setup_work_and_preserves_result_order(

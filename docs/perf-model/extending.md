@@ -116,7 +116,7 @@ Use the [Collector README](../../python/aisim/collector/README.md) and the colle
 required by `AGENTS.md`. Cases live under `python/aisim/collector/cases/`;
 model-specific cases belong under `models/`, and reusable operation shapes
 under `base_ops/`. For a new collector operation, follow the
-[collector operation runbook](../../python/aisim/.claude/skills/aic-collector-op-development/SKILL.md).
+[collector operation runbook](../../.agents/skills/aisim-onboard-op-collector-code/SKILL.md).
 
 Run the intended backend/runtime on the intended hardware, retain the effective
 model and runtime identity, and finalize accepted staging output as Parquet
@@ -144,9 +144,8 @@ python -m pytest -c python/aisim/pytest.ini   python/aisim/tests/unit/sdk/test_o
 Also run the focused tests for the changed model, collector, and native
 operator. On macOS, use the local pytest guidance in `AGENTS.md`.
 
-Check the exact model/system/backend/version with `aiconfigurator cli support`
-from this environment, then run the intended `aisim predict` or
-`recommend` configuration. Keep model revision, precision, topology, workload,
+Run the intended `aisim predict` or `recommend` configuration for the exact
+model/system/backend/version from this environment. Keep model revision, precision, topology, workload,
 performance-data identity, and reports with the test results. If deployment
 artifacts are in scope, exercise their generator path too.
 

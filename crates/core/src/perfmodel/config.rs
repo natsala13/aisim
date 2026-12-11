@@ -137,7 +137,22 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 // - 31 (Kimi K3.1 DSA): DsaModuleOp carries an optional explicit sparse
 //   attention backend/cache layout at its tail. JSON defaults preserve legacy
 //   operators; positional bincode payloads from v30 must be rejected.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
+// - 32 (KDA FPM state precision): KdaOp carries the observed recurrent dtype.
+//   Legacy JSON leaves FPM state precision unrecorded; v31 bincode is rejected.
+//   Kimi fused all-reduce appends tag 51 under v32. Both readers round-trip
+//   earlier v32 op encodings byte for byte. A pre-tag-51 reader rejects tag 51 at decode.
+//   A frozen-bytes test pinned a pre-tag-51 encoding until schema 33.
+//   Fused MoE appends tag 52 by the same rule. The preceding reader round-trips
+//   tag 51 and rejects tag 52. The newer reader can decode both. Tag 52 requires a fitted cell reference.
+// - 33 (MSA per-checkpoint architecture; claimed 32 on its branch while
+//   main's KDA state precision took 32, renumbered at merge): `MsaModuleOp`
+//   gained the checkpoint's own `architecture` between `scale_factor` and
+//   `num_heads` (positional bincode), so a Qwen QSA row resolves on its own
+//   identity instead of the hardcoded M3 one. The serde default covers JSON
+//   only; schema-32 bincode payloads are rejected.
+//   engine::spec::tests::v33_engine_spec_matches_frozen_bytes pins a v33
+//   encoding, and that v32 is refused.
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].

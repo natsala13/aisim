@@ -81,7 +81,7 @@ def phase_roots(tmp_path, monkeypatch):
     }
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
 
-    def make_root(name, *, prefill="genuine", decode="genuine"):
+    def make_root(name, *, prefill="genuine", decode="genuine", backend="vllm", dcp=None):
         root = tmp_path / name
         root.mkdir()
         packaged = Path(aisim_core.__file__).parent / "systems/h200_sxm.yaml"
@@ -90,6 +90,8 @@ def phase_roots(tmp_path, monkeypatch):
         rows = [
             {
                 **identity,
+                "backend": backend,
+                **({"dcp": dcp} if dcp is not None else {}),
                 "model_path": profile["model"],
                 "cell_id": f"synthetic-{phase}",
                 "weight_quantization": "synthetic",
@@ -104,7 +106,7 @@ def phase_roots(tmp_path, monkeypatch):
             for phase, kind in (("prefill", prefill), ("decode", decode))
             if kind != "absent"
         ]
-        path = root / "data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
+        path = root / f"data/h200_sxm/{backend}/0.25.1/fpm_forward_perf.parquet"
         path.parent.mkdir(parents=True)
         pq.write_table(pa.Table.from_pylist(rows), path)
         path.with_suffix(".metadata.json").write_text(
@@ -115,7 +117,7 @@ def phase_roots(tmp_path, monkeypatch):
                     "coordinate_system": "iteration_totals_balanced_v1",
                     "measurement_policy": "dynamo_native_single_sample_v1",
                     "system": "h200_sxm",
-                    "backend": "vllm",
+                    "backend": backend,
                     "backend_version": "0.25.1",
                     "row_count": len(rows),
                     "parquet_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -164,6 +166,49 @@ def test_single_role_requires_only_its_own_genuine_phase(phase_roots, worker_typ
                 model.estimate_forward_pass_time_ms({"scheduled_requests": queries[other]})
         finally:
             model.close()
+
+
+@pytest.mark.parametrize("dcp", [None, 1])
+def test_sglang_schema6_supports_direct_timing_without_serving_resources(phase_roots, dcp):
+    config, make_root = phase_roots
+    root = make_root("sglang-timing", prefill="absent", backend="sglang", dcp=dcp)
+    config.update(backend="sglang", worker_type="decode", systems_paths=[root])
+    if dcp is not None:
+        config["dcp"] = dcp
+        unrecorded = config.copy()
+        del unrecorded["dcp"]
+    config["estimator_config"]["fpm_interpolation"]["collect_coverage"] = True
+    profile = config["fpm_profile"]
+    deployment = profile["deployments"][0]
+    deployment.update(backend="sglang", worker_type="decode")
+    resources = deployment.pop("resources")
+    with pytest.raises(ValueError, match="Input should be 'vllm'"):
+        load_fpm_profile({**profile, "deployments": [{**deployment, "resources": resources}]})
+    with pytest.raises(ValueError, match="standalone forward-pass timing only"):
+        RustForwardPassPerfModel.best_available(
+            {**config, "fpm_profile": {**profile, "deployments": [{**deployment, "resources": resources}]}},
+        )
+    if dcp is not None:
+        with pytest.raises(PerfDataNotAvailableError, match="No FPM cell matches"):
+            RustForwardPassPerfModel.best_available(unrecorded)
+        with pytest.raises(ValueError, match="fpm_profile does not describe recorded DCP identity"):
+            RustForwardPassPerfModel.best_available({**config, "tp": 2, "dcp": 2})
+
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        assert (
+            model.estimate_forward_pass_time_ms(
+                {"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 1}}
+            )
+            == 3.0
+        )
+        assert model.fpm_query_coverage()["queries"] == {"measured": 1, "interpolated": 0, "unsupported": 0}
+        with pytest.raises(PerfDataNotAvailableError):
+            model.estimate_forward_pass_time_ms(
+                {"scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 1}}
+            )
+    finally:
+        model.close()
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode"])

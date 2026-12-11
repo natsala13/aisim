@@ -267,8 +267,8 @@ def _map_adapters(config: Mapping[str, Any], raw: dict[str, Any]) -> None:
 
 def _resolve_model_facts(model_path: str, config: Mapping[str, Any]) -> ModelFacts:
     try:
-        from aisim.sdk.models import check_is_moe
-        from aisim.sdk.utils import get_model_config_from_model_path
+        from aisim_core.sdk.models import check_is_moe
+        from aisim_core.sdk.utils import get_model_config_from_model_path
 
         model_info = get_model_config_from_model_path(model_path)
         is_moe = check_is_moe(model_path, model_info=model_info)
@@ -350,7 +350,8 @@ def from_sweeper_candidate(
         raise SweeperCandidateError("ngram deployment generation is unsupported; use the saved prediction YAML")
 
     if not config.get("afd_roles") and (
-        config.get("encoder") is not None or config.get("deployment_artifact_generation_supported") is False
+        config.get("encoder") is not None
+        or ("encoder_candidate" in config and config.get("deployment_artifact_generation_supported") is False)
     ):
         raise SweeperCandidateError("EPD deployment generation is unsupported; cannot drop the encoder pool")
     mode = _required_text(config, "deployment_mode")
@@ -360,6 +361,8 @@ def from_sweeper_candidate(
             "pass the concrete recommendation to 'aisim predict' to produce "
             "afd-replay-spec.json and afd-qualification.json"
         )
+    if config.get("deployment_artifact_generation_supported") is False:
+        raise SweeperCandidateError("deployment generation is unsupported. Use the saved prediction YAML")
     if mode not in {"agg", "disagg"}:
         raise SweeperCandidateError(f"candidate.config.deployment_mode must be 'agg' or 'disagg', got {mode!r}")
     workload_payload = _as_mapping(workload, label="workload")
@@ -367,6 +370,15 @@ def from_sweeper_candidate(
     backend = _required_text(config, "backend")
     backend_version = _required_text(config, "backend_version")
     hardware_sku = _required_text(config, "hardware_sku")
+
+    # No generator backend maps these scheduler controls yet. Dropping a
+    # searched value would deploy a different schedule from the scored one.
+    for field, default in (("prefill_schedule_interval", 1), ("prefill_decode_interval", 0)):
+        if config.get(field, default) != default:
+            raise SweeperCandidateError(
+                f"deployment generation cannot preserve candidate.config.{field}={config[field]!r}; "
+                "use the saved prediction YAML to replay the evaluated schedule"
+            )
 
     if mode == "disagg":
         role_hardware = {

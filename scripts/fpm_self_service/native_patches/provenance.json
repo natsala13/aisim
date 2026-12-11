@@ -8,8 +8,8 @@
   "license_path": "licenses/sglang-e087e662-LICENSE",
   "license_sha256": "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747",
   "upstream_file_sha256": "6ef4618862bd1e0f7c7527353fd2bc77ec365646aae9273ed023f5cce4f85a98",
-  "patched_file_sha256": "80ca324b60beb470b4ea6057fde7ee9553dd32e851e9741831459614e40bee63",
-  "patch_sha256": "a8d7a3de2ce6a4b7740d510326752fe4a9cf4c768562db0ae1305ee28934051a",
+  "patched_file_sha256": "f1d164ebc657edece79640c86ba72b51f58c0949798aea0ad768e2c98d176318",
+  "patch_sha256": "d69eddcdbe8a3eb10382fae20f43bf8cd50b2195f122a1e3c3fae8b017d826e1",
   "fixture_sha256": "9c88932e3cba60050d60a87d8fc47021dc265a1f37552333abffcd710ff81eb0",
   "fixture_original_lines": [
     311,

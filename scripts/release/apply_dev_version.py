@@ -8,7 +8,7 @@ argument -- a PEP 440 suffix like '.dev202609170000001234' -- and rewrites:
   - [project].version in python/aisim/pyproject.toml (PEP 440 form)
   - [workspace.package].version in Cargo.toml, inherited by the core crate,
     and explicit core versions in historical manifests (SemVer form: dash instead of
-    dot, so '0.15.0-dev.202609170000001234' -- cargo rejects the PEP 440 spelling)
+    dot, so '0.16.0-dev.202609170000001234' -- cargo rejects the PEP 440 spelling)
 
 The suffix is the UTC creation date followed by a ten-digit workflow run
 number; legacy date-only suffixes remain accepted. The crate form keeps the

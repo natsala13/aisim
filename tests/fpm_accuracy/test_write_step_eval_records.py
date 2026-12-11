@@ -12,7 +12,12 @@ import pytest
 # The Pages job installs no AISim package; these tests need the native runtime's data layer.
 pq = pytest.importorskip("pyarrow.parquet")
 writer = pytest.importorskip("scripts.fpm_accuracy.write_step_eval_records")
-load_record = pytest.importorskip("aisim_core.data.eval").load_record
+eval_data = pytest.importorskip("aisim_core.data.eval")
+load_record, is_diagnostic, DIAGNOSTIC_ASSUMPTION = (
+    eval_data.load_record,
+    eval_data.is_diagnostic,
+    eval_data.DIAGNOSTIC_ASSUMPTION,
+)
 scorer = pytest.importorskip("scripts.fpm_accuracy.score_sglang_steps")
 systems = pytest.importorskip("aisim_core.data.systems")
 
@@ -210,6 +215,17 @@ def test_only_held_out_results_with_matching_rows_become_records(tmp_path):
     rows = [{**r, "seed": 42, "case_id": r["case_id"].replace(":s7:", ":s42:")} for r in ROWS]
     record, _ = writer.build_record(rows, diagnostic, manifest42, allow_diagnostic=True, **kwargs)
     assert {a.name: a.value for a in record.assumptions}["seed"] == [42]
+    assert is_diagnostic(record)  # a reader that shows one accuracy per cell can tell it from the held-out score
+    held_out, _ = writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)
+    assert not is_diagnostic(held_out) and DIAGNOSTIC_ASSUMPTION not in {a.name for a in held_out.assumptions}
+    forced, _ = writer.build_record(ROWS, RESULT, MANIFEST, allow_diagnostic=True, **kwargs)
+    assert not is_diagnostic(forced)  # the flag allows a diagnostic record; a held-out result is not made one by it
+    warmup_shard = "step-capture/seed7/c8/warmup.jsonl.gz"  # the held-out seed, but the warm-up window
+    warmup_manifest = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "artifact_id": warmup_shard}]}
+    warmup = {**RESULT, "window": "warmup", "inputs": {**RESULT["inputs"], "shards": {warmup_shard: "2" * 64}}}
+    warmup_rows = [{**r, "window": "warmup"} for r in ROWS]
+    warm_record, _ = writer.build_record(warmup_rows, warmup, warmup_manifest, allow_diagnostic=True, **kwargs)
+    assert is_diagnostic(warm_record)
     # evidence of another seed must not be labelled with the declared one
     read_seven = {**diagnostic, "inputs": {**RESULT["inputs"]}}  # declares seed 42 but read the seed 7 shard
     with pytest.raises(ValueError, match="outside its seeds"):
@@ -1229,6 +1245,37 @@ def test_the_catalog_reads_a_step_record_as_the_accuracy_of_its_fpm_cell(tmp_pat
     assert row.acc_prediction_fingerprint == record.prediction.fingerprint and row.n_eval_records == 1
     assert (row.status, row.stale_reason) == ("have", None)  # the record's spec is the packaged one
     assert [r.acc_record_id for r in rows if r.acc_record_id is not None] == [record.record_id]  # no other cell moves
+
+
+def test_a_newer_diagnostic_step_record_does_not_replace_the_held_out_one_in_the_catalog(tmp_path, monkeypatch):
+    catalog = pytest.importorskip("aisim_core.data.catalog")
+    root, _, held_out = written_step_record(tmp_path, monkeypatch)
+    shard42 = "step-capture/seed42/c8/profiling.jsonl.gz"
+    manifest42 = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "artifact_id": shard42}]}
+    result42 = {**RESULT, "seeds": [42], "inputs": {**RESULT["inputs"], "shards": {shard42: "2" * 64}}}
+    rows42 = [{**r, "seed": 42, "case_id": r["case_id"].replace(":s7:", ":s42:")} for r in ROWS]
+    diagnostic, sidecars = writer.build_record(
+        rows42,
+        result42,
+        manifest42,
+        allow_diagnostic=True,
+        work=tmp_path / "work",
+        created_at="2099-01-01T00:00:00Z",
+        **KWARGS,
+    )
+    eval_data.write_record(root, diagnostic, sidecars=sidecars)
+    assert diagnostic.created_at > held_out.created_at and diagnostic.truth.identity == held_out.truth.identity
+    identity = held_out.truth.identity
+    (row,) = [
+        r
+        for r in catalog.build_catalog(root, write=False)
+        if (r.layer, r.model, r.hardware, r.framework) == ("fpm", identity.model, identity.hardware, identity.framework)
+    ]
+    assert row.n_eval_records == 2  # the diagnostic is a current record of the cell
+    assert (row.acc_record_id, row.acc_mape_pct) == (
+        held_out.record_id,
+        held_out.results.mape_pct,
+    )  # but not its accuracy
 
 
 def test_the_mirror_tree_check_accepts_a_step_record_and_refuses_a_changed_file(tmp_path, monkeypatch):

@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from jinja2 import Environment, FileSystemLoader
 
+from aisim.generator.jinja_env import text_environment
+
 _TEMPLATE_DIR = (
     Path(__file__).resolve().parents[3] / "src" / "aisim" / "generator" / "config" / "backend_templates" / "benchmark"
 )
@@ -15,7 +17,7 @@ _TEMPLATE_DIR = (
 
 @pytest.fixture(scope="module")
 def benchmark_env():
-    return Environment(
+    return text_environment(
         loader=FileSystemLoader(str(_TEMPLATE_DIR)),
         trim_blocks=True,
         lstrip_blocks=True,

@@ -162,6 +162,9 @@ class Assumption(_Record):
     kind: Literal["truth", "calibration"]
 
 
+DIAGNOSTIC_ASSUMPTION = "diagnostic"  # name of the truth assumption that marks a record as not a held-out result
+
+
 class SimulationCost(_Record):
     wall_seconds: float | None = Field(default=None, ge=0)
     gpu_seconds: float = Field(default=0.0, ge=0)  # prediction needs no GPU
@@ -214,6 +217,12 @@ class EvalRecord(_Record):
     @property
     def record_id(self) -> str:
         return record_id(self)
+
+
+def is_diagnostic(record: EvalRecord) -> bool:
+    """Whether the producer marked ``record`` a diagnostic (``DIAGNOSTIC_ASSUMPTION`` is true): a calibration-seed or
+    warm-up score that must not stand for the held-out accuracy of its cell."""
+    return any(a.name == DIAGNOSTIC_ASSUMPTION and a.value is True for a in record.assumptions)
 
 
 def check_record_gpu_time(record: EvalRecord) -> list[Finding]:
@@ -737,6 +746,7 @@ def attest(record: EvalRecord, report: VerificationReport, tier: Tier = "verifie
 
 
 __all__ = [
+    "DIAGNOSTIC_ASSUMPTION",
     "EVAL_SCHEMA_ID",
     "EvalRecord",
     "GpuTime",
@@ -745,6 +755,7 @@ __all__ = [
     "compute_results",
     "current_records",
     "gpu_time_ok",
+    "is_diagnostic",
     "load_record",
     "prediction_fingerprint",
     "record_id",

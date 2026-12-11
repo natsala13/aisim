@@ -1,0 +1,168 @@
+traffic:
+  source:
+    type: synthetic
+    input_tokens: 512
+    output_tokens: 4
+  load:
+    type: concurrency
+    concurrency: 1
+  stop:
+    requests: 4
+evaluation:
+  sla:
+    ttft_ms: 1000.0
+    itl_ms: 100.0
+engine:
+  mode: aggregated
+  model: historical-checkpoint
+  hardware: h200_sxm
+  backend: vllm
+  backend_version: 0.32.0
+  systems_paths:
+  - /archived-aisim/collection/systems
+  context_length: 1024
+  fpm_profile:
+    schema_version: 1
+    model: historical-checkpoint
+    model_revision: synthetic-v1
+    architecture: UnregisteredWindowMoeForCausalLM
+    context_length: 2048
+    num_experts: 4
+    provenance: Fictional model and timings; functional coverage only, no silicon
+      accuracy claim.
+    deployments:
+    - system: h200_sxm
+      backend: vllm
+      backend_version: 0.32.0
+      tp: 2
+      pp: 1
+      dp: 1
+      moe_tp: 2
+      moe_ep: 1
+      cp: 1
+      gemm_quant_mode: fp8
+      moe_quant_mode: fp8
+      fmha_quant_mode: bfloat16
+      comm_quant_mode: half
+      kv_cache_dtype: fp8
+      moe_backend: auto
+      attention_backend: auto
+      enable_wideep: false
+      enable_eplb: false
+      resources:
+        runtime_memory:
+          kv_cache_bytes: 3456
+          gpu_memory_utilization: 0.9
+          max_model_len: 1024
+          provenance: Synthetic pool of 54 blocks of 64 bytes from a fictional probe.
+            No GPU qualification.
+          enable_prefix_caching: true
+          mamba_cache_mode: align
+          hash_block_size_tokens: 64
+        cache_layout: grouped
+        cache_groups:
+        - name: full
+          kind: attention
+          num_layers: 1
+          block_size_tokens: 64
+          page_size_bytes: 64
+          sliding_window: null
+          prefix_cacheable: true
+        - name: window
+          kind: attention
+          num_layers: 2
+          block_size_tokens: 64
+          page_size_bytes: 64
+          sliding_window: 512
+          prefix_cacheable: true
+        - name: state
+          kind: state
+          num_layers: 2
+          block_size_tokens: 64
+          page_size_bytes: 64
+          sliding_window: null
+          blocks_per_request: 1
+          prefix_cacheable: true
+          prefill_checkpoint_blocks: 0
+        max_num_tokens: 128
+        max_batch_size: 4
+        provenance: Hand-sized fake cache pages including aggregate group layers;
+          not measured GPU resources.
+    - system: h200_sxm
+      backend: vllm
+      backend_version: 0.32.0
+      tp: 1
+      pp: 1
+      dp: 2
+      moe_tp: 1
+      moe_ep: 2
+      cp: 1
+      gemm_quant_mode: fp8
+      moe_quant_mode: fp8
+      fmha_quant_mode: bfloat16
+      comm_quant_mode: half
+      kv_cache_dtype: fp8
+      moe_backend: auto
+      attention_backend: auto
+      enable_wideep: false
+      enable_eplb: false
+      resources:
+        runtime_memory:
+          kv_cache_bytes: 3456
+          gpu_memory_utilization: 0.9
+          max_model_len: 1024
+          provenance: Synthetic pool of 54 blocks of 64 bytes from a fictional probe.
+            No GPU qualification.
+          enable_prefix_caching: true
+          mamba_cache_mode: align
+          hash_block_size_tokens: 64
+        cache_layout: grouped
+        cache_groups:
+        - name: full
+          kind: attention
+          num_layers: 1
+          block_size_tokens: 64
+          page_size_bytes: 64
+          sliding_window: null
+          prefix_cacheable: true
+        - name: window
+          kind: attention
+          num_layers: 2
+          block_size_tokens: 64
+          page_size_bytes: 64
+          sliding_window: 512
+          prefix_cacheable: true
+        - name: state
+          kind: state
+          num_layers: 2
+          block_size_tokens: 64
+          page_size_bytes: 64
+          sliding_window: null
+          blocks_per_request: 1
+          prefix_cacheable: true
+          prefill_checkpoint_blocks: 0
+        max_num_tokens: 128
+        max_batch_size: 4
+        provenance: Hand-sized fake cache pages including aggregate group layers;
+          not measured GPU resources.
+  workers:
+    aggregated:
+      scheduler:
+        max_batched_tokens: 128
+        max_sequences: 4
+      timing:
+        type: default
+        estimation_mode: fpm_interpolation
+        fallback_policy: deny
+        estimator_config:
+          fpm_interpolation:
+            method: direct
+      kv_cache:
+        prefix_caching: true
+      parallelism:
+        replicas: 1
+        tensor: 2
+        pipeline: 1
+        attention_data: 1
+        moe_tensor: 2
+        moe_expert: 1

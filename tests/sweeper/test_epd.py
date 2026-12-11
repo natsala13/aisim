@@ -4,6 +4,8 @@
 """Analytical EPD integration, tested against the shared in-tree AIC implementation."""
 
 import json
+import subprocess
+import sys
 from dataclasses import asdict, replace
 from itertools import islice
 from pathlib import Path
@@ -13,7 +15,6 @@ import pytest
 
 import aisim.sweeper.search as search_mod
 from aisim.runner import EngineReplayRunnerFactory, InvalidRunnerError
-from aisim.sdk.sweep import _overlay_encoder_stage
 from aisim.sweeper import (
     BackendDeploymentSpec,
     EncoderPoolSpec,
@@ -26,6 +27,7 @@ from aisim.sweeper import (
     Sweeper,
     SweepResult,
 )
+from aisim.sweeper.encoder_candidates import _overlay_encoder_stage
 from aisim.sweeper.epd import apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
 from aisim.sweeper.kv_estimate import NoPerfDatabase
 from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
@@ -636,7 +638,7 @@ def test_unresolved_parallel_snapshot_keeps_encoder_without_inventing_gpu_total(
 
 
 def test_catalog_uses_aic_geometry_memory_and_identity(monkeypatch):
-    import aisim.sdk.sweep as aic_sweep
+    from aisim.sweeper import encoder_candidates
     from aisim_core.sdk import perf_database
 
     calls = []
@@ -645,7 +647,7 @@ def test_catalog_uses_aic_geometry_memory_and_identity(monkeypatch):
     )
     monkeypatch.setattr("aisim.sweeper.epd.resolve_backend_version", lambda *args: "pinned")
     monkeypatch.setattr(
-        aic_sweep,
+        encoder_candidates,
         "_get_encoder_worker_candidates",
         lambda **kw: [
             {
@@ -668,6 +670,83 @@ def test_catalog_uses_aic_geometry_memory_and_identity(monkeypatch):
         (point.image_height, point.image_width, point.image_count) == (448, 448, 1) for point in catalog.values()
     )
     assert all(point.power_w is None for point in catalog.values())
+
+
+def test_encoder_pool_pricing_loads_neither_the_aic_sweep_nor_the_legacy_command():
+    # Exercise analytical overlay and native pool resolution. Only a fresh interpreter
+    # shows what they import: other tests may already have loaded the AIC SDK into this one.
+    probe = """
+import sys
+from aisim.sweeper import BackendDeploymentSpec, EncoderSearch, ReplayReport, ReplaySpec, Workload
+from aisim.sweeper.epd import apply_encoder_overlay, resolve_encoder_pools
+
+workload = dict(isl=128, osl=32, concurrency=8, num_request_ratio=2, images=dict(height=448, width=448, count=1))
+(pool,) = resolve_encoder_pools(
+    model_name="Qwen/Qwen3-VL-8B-Instruct",
+    hardware_sku="h200_sxm",
+    backends=["sglang"],
+    backend_version=None,
+    context_length=None,
+    encoder=EncoderSearch(tp=[1], batch_size=[1], workers=[1]),
+    workload=Workload.model_validate(workload),
+).values()
+deployment = BackendDeploymentSpec(
+    deployment_mode="agg",
+    backend="sglang",
+    backend_version=pool.backend_version,
+    agg_engine_args={"aic_model_path": pool.model},
+    parallel_config={"tp": 2, "pp": 1, "attention_dp": 1},
+    num_workers=1,
+    encoder=pool,
+)
+language = dict(
+    completed_requests=100.0,
+    duration_ms=1000.0,
+    output_throughput_tok_s=3200.0,
+    mean_ttft_ms=60.0,
+    mean_tpot_ms=8.0,
+    mean_e2e_latency_ms=308.0,
+)
+report = apply_encoder_overlay(
+    ReplayReport(metrics=language, metadata={}),
+    ReplaySpec(backend_deployment=deployment, workload=workload, goal={"target": "throughput_per_gpu"}),
+)
+assert pool.latency_ms > 0 and report.metrics["mean_ttft_ms"] == 60.0 + pool.latency_ms
+
+from aisim.config.engine import FrontendMeasurementConfig
+
+(native_pool,) = resolve_encoder_pools(
+    model_name=pool.model,
+    hardware_sku=pool.system,
+    backends=[pool.backend],
+    backend_version=pool.backend_version,
+    context_length=None,
+    encoder=EncoderSearch(
+        mode="native", tp=[1], batch_size=[1], workers=[1],
+        transfer_bandwidth_gb_per_second=50.0,
+        frontend=dict(
+            # Synthetic host cost: this probe checks imports, not serving accuracy.
+            stages=[dict(service_ms=3.0)],
+            measured_for=FrontendMeasurementConfig.for_workload(
+                pool.model, "python", workload["images"], 1
+            ).model_dump(mode="json"),
+        ),
+    ),
+    workload=Workload.model_validate(workload),
+).values()
+assert native_pool.native is not None and native_pool.latency_ms > 0
+# A name under aisim.sdk that only aliases a performance-model core module is that core module,
+# so its __name__ differs from the name it was imported by. What remains are the AIC SDK modules
+# (and the packages that wrap core packages), none of which pricing an encoder pool may load.
+legacy = sorted(
+    name
+    for name, module in sys.modules.items()
+    if name.startswith("aisim.sdk.") and name != "aisim.sdk._compat" and getattr(module, "__name__", name) == name
+)
+assert not legacy, legacy
+"""
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
@@ -720,8 +799,7 @@ def test_encoder_catalog_preserves_version_precedence(
     + [(stage, NoPerfDatabase) for stage in ("database", "estimator")],
 )
 def test_encoder_catalog_does_not_hide_failures(monkeypatch, stage, error_type):
-    import aisim.sdk.sweep as aic_sweep
-    from aisim.sweeper import kv_estimate
+    from aisim.sweeper import encoder_candidates, kv_estimate
     from aisim_core.sdk import perf_database
 
     error = error_type(f"unexpected {stage} failure")
@@ -734,7 +812,7 @@ def test_encoder_catalog_does_not_hide_failures(monkeypatch, stage, error_type):
     elif stage == "database":
         monkeypatch.setattr(perf_database, "get_database_view", fail)
     else:
-        monkeypatch.setattr(aic_sweep, "_get_encoder_worker_candidates", fail)
+        monkeypatch.setattr(encoder_candidates, "_get_encoder_worker_candidates", fail)
     with pytest.raises(error_type) as caught:
         resolve_encoder_catalog(_config())
     assert caught.value is error
@@ -751,7 +829,7 @@ def test_native_encoder_pools_require_synthetic_text_lengths():
     "error", [NoFeasibleConfigError("tp must divide the ViT geometry"), ValueError("invalid batch latency")]
 )
 def test_native_catalog_names_rejected_tps_and_propagates_invalid_data(monkeypatch, caplog, error):
-    import aisim.sdk.sweep as aic_sweep
+    from aisim.sweeper import encoder_candidates
     from aisim.vl import table
     from aisim_core.sdk import perf_database
 
@@ -762,7 +840,7 @@ def test_native_catalog_names_rejected_tps_and_propagates_invalid_data(monkeypat
     monkeypatch.setattr(perf_database, "get_database_view", lambda *a, **kw: SimpleNamespace(version="resolved"))
     monkeypatch.setattr("aisim.sweeper.epd.resolve_backend_version", lambda *args: "pinned")
     monkeypatch.setattr(table, "resolve_frontend", lambda *a, **kw: (frontend, "digest"))
-    monkeypatch.setattr(aic_sweep, "_get_encoder_worker_candidates", reject)
+    monkeypatch.setattr(encoder_candidates, "_get_encoder_worker_candidates", reject)
     config = _config(search_space=_config().search_space.model_dump() | {"encoder": _native_encoder(tp=[1, 2])})
     with pytest.raises(type(error)) as caught:
         resolve_encoder_catalog(config)
@@ -776,7 +854,7 @@ def test_native_catalog_names_rejected_tps_and_propagates_invalid_data(monkeypat
 
 @pytest.mark.parametrize("count,workers,images_per_part", [(1, [1], [1]), (5, [1, 8], [5, 1]), (1, [8], [1])])
 def test_native_catalog_prechecks_memory_on_the_processor_geometry(monkeypatch, count, workers, images_per_part):
-    import aisim.sdk.sweep as aic_sweep
+    from aisim.sweeper import encoder_candidates
     from aisim.vl import table
     from aisim_core.sdk import perf_database
 
@@ -790,7 +868,7 @@ def test_native_catalog_prechecks_memory_on_the_processor_geometry(monkeypatch, 
     monkeypatch.setattr(perf_database, "get_database_view", lambda *a, **kw: SimpleNamespace(version="resolved"))
     monkeypatch.setattr("aisim.sweeper.epd.resolve_backend_version", lambda *args: "pinned")
     monkeypatch.setattr(table, "resolve_frontend", lambda *a, **kw: (frontend, "digest"))
-    monkeypatch.setattr(aic_sweep, "_get_encoder_worker_candidates", record)
+    monkeypatch.setattr(encoder_candidates, "_get_encoder_worker_candidates", record)
     workload = dict(isl=128, osl=32, concurrency=8, num_request_ratio=2)
     workload["images"] = dict(height=448, width=448, count=count, max_pixels=65536)
     search_space = _config().search_space.model_dump() | {"encoder": _native_encoder(workers=workers)}

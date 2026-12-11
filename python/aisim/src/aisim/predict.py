@@ -24,6 +24,7 @@ from .compiler import prediction_to_replay_spec
 from .config.cli import CorePredictionConfig
 from .config_adapter import PredictionAdapterContext, SimulationConfigAdapter
 from .detail import SERVING_LATENCY_METRICS, SERVING_THROUGHPUT_METRICS, prediction_summary
+from .kv_connector.launch import Workers as KvConnectorWorkers
 from .power import normalize_power_summary
 from .resources import ResourceLimitError
 from .sweeper.provider import AdapterReplaySpec
@@ -116,6 +117,8 @@ def run_prediction(
     """
     adapter_configs = dict(adapter_configs or {})
     providers = dict(providers or {})
+    kv_workers = KvConnectorWorkers(config)
+    config = kv_workers.config  # names the sockets of launched workers
     encoder = config.engine.workers.encoder
     analytical_epd = encoder is not None and encoder.mode == "analytical"
     adapter_specs = compile_prediction_adapters(config, adapter_configs, providers, stack=stack)
@@ -143,7 +146,9 @@ def run_prediction(
     runner = runner_factory.create(0)
     try:
         try:
+            kv_workers.start()
             report = runner.run(spec, output_requirements=output_requirements)
+            kv_workers.finished = True
         except (KeyboardInterrupt, ResourceLimitError, UnsupportedVisionFamilyError, UnlistedQueryVersionError):
             # ResourceLimitError from a guarded runner must reach the caller
             # unwrapped so it can be handled distinctly from execution failures.
@@ -158,7 +163,10 @@ def run_prediction(
                 fpm_query_coverage=getattr(exc, "fpm_query_coverage", None),
             ) from exc
     finally:
-        runner.close()
+        try:
+            runner.close()
+        finally:
+            kv_workers.stop()
     native = report.metadata.get("native_report")
     memory_diagnostics = (
         native.get("memory_diagnostics", {})

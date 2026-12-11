@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Agentic Campaign Onboard"
+  short_description: "Run an owner-approved AISim onboarding campaign, S0-S8"
+  default_prompt: "Use $aisim-agentic-campaign-onboard to plan or resume the AISim onboarding campaign for this model on the named GPUs and framework: derive the stage grid from the campaign records, take the next stage, and stop at each owner approval."
+
+policy:
+  allow_implicit_invocation: true

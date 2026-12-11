@@ -13,8 +13,10 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import yaml
 
 from aisim.support.interpolation_validation import evaluate_interpolation_holdout
+from aisim.support.plan import create_plan
 from aisim.support.schema import SupportRequest
 from aisim_core.sdk import engine
 from aisim_core.sdk.errors import PerfDataNotAvailableError
@@ -23,7 +25,7 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDEN
 pytestmark = pytest.mark.unit
 
 
-def _write_pair(path, rows, *, schema_version=7):
+def _write_pair(path, rows, *, schema_version=7, system="h200_sxm"):
     pq.write_table(pa.Table.from_pylist(rows), path)
     path.with_suffix(".metadata.json").write_text(
         json.dumps(
@@ -32,7 +34,7 @@ def _write_pair(path, rows, *, schema_version=7):
                 "schema_version": schema_version,
                 "coordinate_system": "iteration_totals_balanced_v1",
                 "measurement_policy": "dynamo_native_single_sample_v1",
-                "system": "h200_sxm",
+                "system": system,
                 "backend": "vllm",
                 "backend_version": "0.25.1",
                 "row_count": len(rows),
@@ -231,6 +233,36 @@ def test_native_holdout_is_graph_independent_and_removes_all_coordinates(holdout
     assert plan["capture_boundaries"]["status"] == "not_assessed"
     assert plan["inputs"]["parquet"]["sha256"] == hashlib.sha256(parquet.read_bytes()).hexdigest()
     assert json.loads((output / "interpolation-validation.json").read_text()) == report
+
+
+def test_native_fpm_reads_existing_timings_for_a_caller_supplied_system(holdout_case, tmp_path):
+    request, source, _, rows = holdout_case
+    payload = request.model_dump(mode="json")
+    system = "sample_gpu"
+    payload["identity"]["gpu"] = system
+    payload["fpm_profile"]["deployments"][0]["system"] = system
+    spec = yaml.safe_load((source / "h200_sxm.yaml").read_text())
+    spec["data_dir"] = f"data/{system}"
+    payload["system_spec"] = yaml.safe_dump(spec)
+    custom = SupportRequest.model_validate(payload)
+    root = tmp_path / "plan"
+    plan = create_plan(custom, root)
+    systems = Path(plan["outputs"]["systems_root"])
+    parquet = systems / f"data/{system}/vllm/0.25.1/fpm_forward_perf.parquet"
+    parquet.parent.mkdir(parents=True)
+    _write_pair(parquet, [{**row, "system": system} for row in rows], system=system)
+
+    report = evaluate_interpolation_holdout(
+        SupportRequest.from_yaml(root / "request.yaml"),
+        systems_root=systems,
+        output_dir=tmp_path / "assessment",
+    )
+    assert report["status"] == "passed"
+    assert report["native_query_coverage"]["queries"] == {
+        "measured": 0,
+        "interpolated": 18,
+        "unsupported": 0,
+    }
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])

@@ -798,6 +798,144 @@ def test_baseline_provenance_matches_selected_modules(entry, api, adapter):
         OVERVIEW._aic_source(predictions, metadata, coverage, None)
 
 
+def _inputs_without_baseline() -> tuple[dict, dict, dict]:
+    """Producer documents from a wheel that has no legacy CLI: explicit nulls, every AIC row unsupported."""
+    predictions, metadata, coverage = _qualified_inputs()
+    for document in (predictions, metadata, coverage):
+        document["aic_run"]["runtime"].update(baseline_api=None, config_adapter=None, cli_entry_point=None)
+    for row in predictions["rows"]:
+        row.update(aic_status="unsupported", aic_ttft_ms=None, aic_tpot_ms=None)
+    return predictions, metadata, coverage
+
+
+def _branch_summary(predictions: dict, metadata: dict, coverage: dict) -> dict[str, object]:
+    return OVERVIEW.build_summary(
+        predictions,
+        metadata,
+        coverage,
+        predictions_sha256="c" * 64,
+        branch="main",
+        source_url=OVERVIEW.INFERENCEX_RELEASE_URL_PREFIX + predictions["release_tag"],
+    )
+
+
+def _summary_without_baseline() -> dict[str, object]:
+    return _branch_summary(*_inputs_without_baseline())
+
+
+@pytest.mark.parametrize(
+    "entry", ["aiconfigurator.main:main", "aisimulate.legacy_cli.entrypoint:main", "aisim.legacy_cli.entrypoint:main"]
+)
+def test_historical_baseline_metadata_can_publish_the_same_source_as_a_wheel_without_the_cli(entry):
+    predictions, metadata, coverage = _inputs_without_baseline()
+    for document in (predictions, metadata, coverage):
+        runtime = document["aic_run"]["runtime"]
+        runtime.pop("baseline_api")
+        runtime.pop("config_adapter")
+        runtime["cli_entry_point"] = entry
+    # The public summary cannot distinguish CLI absence from a historical producer's incomplete metadata.
+    assert _branch_summary(predictions, metadata, coverage) == _summary_without_baseline()
+
+
+def test_wheel_without_legacy_cli_publishes_replay_and_unsupported_aic() -> None:
+    summary = _summary_without_baseline()
+    with_baseline = _branch_summary(*_qualified_inputs())
+    assert summary["snapshot"]["evaluated_revision"] == {"branch": "main", "commit_sha": "d" * 40}
+    # No field is added or nulled: the public source omits the entry point it does not have.
+    assert summary["snapshot"]["aic_source"] == {
+        "repository": "https://github.com/ai-dynamo/aisim",
+        "branch": "main",
+        "commit_sha": "d" * 40,
+    }
+    assert summary["snapshot"].keys() == with_baseline["snapshot"].keys()
+    assert summary["scope"] == with_baseline["scope"]
+    assert summary["totals"]["aisim"] == with_baseline["totals"]["aisim"]
+    assert summary["totals"]["aic"] == {
+        "status_counts": {"success": 0, "unsupported": 3, "failed": 0, "unknown": 0},
+        "coverage_pct": 0.0,
+        "points": 0,
+        "ttft_mape_pct": None,
+        "tpot_mape_pct": None,
+        "ttft_shape_error_pct": None,
+        "tpot_shape_error_pct": None,
+    }
+
+    def points(document):
+        return [
+            point
+            for model in document["models"]
+            for workload in model["workloads"]
+            for gpu in workload["gpus"]
+            for topology in gpu["topologies"]
+            for point in topology["points"]
+        ]
+
+    for point, reference in zip(points(summary), points(with_baseline), strict=True):
+        assert point["aic_status"] == "unsupported"
+        assert point["aic"]["ttft_ms"] is None and point["aic"]["ttft_error_pct"] is None
+        assert set(point["aic"]["unavailable_metrics"].values()) == {"prediction_failed"}
+        assert {key: point[key] for key in ("status", "measured", "aisim")} == {
+            key: reference[key] for key in ("status", "measured", "aisim")
+        }
+
+
+@pytest.mark.parametrize(
+    "defect,message",
+    [
+        ("omitted", "legacy CLI bundled"),
+        ("entry_only", "legacy CLI bundled"),
+        ("api_only", "modules disagree"),
+        ("adapter_only", "modules disagree"),
+        ("success", "every AIC result as unsupported"),
+        ("failed", "every AIC result as unsupported"),
+        ("repository", "legacy CLI bundled"),
+        ("revision", "same branch and commit"),
+        ("dirty", "legacy CLI bundled"),
+        ("incomplete", "completed AIC CLI run"),
+        ("metadata", "provenance disagree"),
+    ],
+)
+def test_wheel_without_legacy_cli_keeps_every_provenance_requirement(defect: str, message: str) -> None:
+    predictions, metadata, coverage = _inputs_without_baseline()
+    run = predictions["aic_run"]
+    runtime, source = run["runtime"], run["runtime"]["source_checkout"]
+    legacy = {
+        "baseline_api": "aisim.legacy_cli.api",
+        "config_adapter": "aisim.sdk.config_adapter",
+        "cli_entry_point": "aisim.legacy_cli.entrypoint:main",
+    }
+    if defect == "omitted":
+        # Missing fields do not identify a wheel without the legacy CLI.
+        for field in legacy:
+            del runtime[field]
+    elif defect == "entry_only":
+        runtime.update(legacy, cli_entry_point=None)
+    elif defect == "api_only":
+        runtime.update(legacy, baseline_api=None)
+    elif defect == "adapter_only":
+        runtime.update(legacy, config_adapter=None)
+    elif defect == "success":
+        predictions["rows"][0].update(aic_status="success", aic_ttft_ms=110, aic_tpot_ms=12)
+    elif defect == "failed":
+        predictions["rows"][0]["aic_status"] = "failed"
+    elif defect == "repository":
+        source["repository"] = "https://github.com/ai-dynamo/aiconfigurator"
+    elif defect == "revision":
+        source["commit_sha"] = "e" * 40
+        for document in (predictions, metadata, coverage):
+            document["aic_commit_sha"] = "e" * 40
+    elif defect == "dirty":
+        source["clean"] = False
+    elif defect == "incomplete":
+        run["status"] = "running"
+    for document in (predictions, metadata, coverage):
+        document["aic_run"] = deepcopy(run)
+    if defect == "metadata":
+        metadata["aic_run"]["runtime"]["source_checkout"]["commit_sha"] = "e" * 40
+    with pytest.raises(OVERVIEW.SnapshotError, match=message):
+        _branch_summary(predictions, metadata, coverage)
+
+
 @pytest.mark.parametrize("run_id", [28196140241, "28196140241", None])
 def test_summary_exports_public_run_id_without_internal_id(run_id):
     predictions, metadata, coverage = _inputs()

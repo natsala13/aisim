@@ -136,6 +136,36 @@ def test_absent_and_true_keep_legacy_default_sources(systems_root, flag, quant):
         assert _query(db, quant_mode=quant)[1] == 0.25
 
 
+@pytest.mark.parametrize(
+    ("ordinary", "native", "raw_quant", "query_quant"),
+    [
+        (
+            "sglang_mxfp4_flashinfer_trtllm_moe",
+            "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph",
+            "w4a8_mxfp4_mxfp8",
+            "w4a8_mxfp4_mxfp8_trtllm",
+        ),
+        ("sglang_fused_moe_triton", "sglang_fused_moe_triton_kimi_k31_situ_cuda_graph", "w4a16_mxfp4", "w4a16_mxfp4"),
+    ],
+)
+@pytest.mark.parametrize("flag", [None, True, False])
+def test_kimi_situ_needs_explicit_default_eligibility(systems_root, ordinary, native, raw_quant, query_quant, flag):
+    rows = [
+        _row(kernel_source=native, moe_dtype=raw_quant, latency=0.125),
+        _row(kernel_source=ordinary, moe_dtype=raw_quant),
+    ]
+    if flag is not None:
+        rows[0]["default_eligible"] = flag
+        rows[1]["default_eligible"] = True
+    _write(systems_root, rows)
+    db = _database(systems_root)
+    expected = 0.125 if flag else 0.25
+    assert _query(db, source=native, quant_mode=query_quant)[1] == 0.125
+    assert _query(db, quant_mode=query_quant)[1] == expected
+    view = fetch_table_view(db, "_moe_data")[MoEQuantMode[query_quant]]
+    assert view["uniform"][8][256][8192][2048][1][1][32]["latency"] == expected
+
+
 @pytest.mark.parametrize("mode", ["EMPIRICAL", "HYBRID"])
 @pytest.mark.parametrize("overrides", [{}, {"hidden_size": 4096}, {"quant_mode": "bfloat16"}])
 def test_empirical_transfers_cannot_use_opt_in_rows(systems_root, mode, overrides):

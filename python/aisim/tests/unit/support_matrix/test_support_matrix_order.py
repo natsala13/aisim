@@ -1,22 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import csv
 import json
 
 import pytest
 from tools.support_matrix import support_matrix as support_matrix_module
-from tools.support_matrix.compare_support_matrix import check_csv_sanity, read_csv
 from tools.support_matrix.support_matrix import (
     STATUS_FAIL,
     STATUS_HYBRID_PASS,
     STATUS_PASS,
+    SUPPORT_MATRIX_HEADER,
     SupportMatrix,
     TestConstraints,
     _get_encoder_coverage,
     _support_matrix_row_command,
 )
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 
@@ -99,11 +100,12 @@ def test_save_results_to_csv_upgrades_legacy_rows_to_valid_current_schema(tmp_pa
     support_matrix = SupportMatrix.__new__(SupportMatrix)
 
     support_matrix.save_results_to_csv(results, str(output_file))
-    header, rows = read_csv(str(output_file))
+    with output_file.open(newline="") as handle:
+        header, *rows = csv.reader(handle)
 
+    assert header == SUPPORT_MATRIX_HEADER
     assert [row[9] for row in rows] == ["silicon", "silicon", ""]
     assert rows[1][8] == silicon_command
-    assert check_csv_sanity(header, rows) == []
 
 
 def test_save_results_to_csv_rejects_legacy_hybrid_pass_without_source(tmp_path):
@@ -131,7 +133,7 @@ def test_task_uses_silicon_database_mode(monkeypatch):
         def __init__(self, **kwargs):
             captured_kwargs.update(kwargs)
 
-    monkeypatch.setattr(support_matrix_module, "Task", FakeTask)
+    monkeypatch.setattr(support_matrix_module, "MatrixTask", FakeTask)
 
     SupportMatrix._create_task(
         mode="agg",
@@ -154,7 +156,7 @@ def test_qwen35_support_matrix_runs_and_replays_with_image_workload(monkeypatch)
         def __init__(self, **kwargs):
             captured_kwargs.update(kwargs)
 
-    monkeypatch.setattr(support_matrix_module, "Task", FakeTask)
+    monkeypatch.setattr(support_matrix_module, "MatrixTask", FakeTask)
     constraints = TestConstraints(total_gpus=32, isl=256, osl=256, prefix=128, ttft=2000.0, tpot=50.0)
     coverage = _get_encoder_coverage("Qwen/Qwen3.5-27B")
     assert coverage.aic_encoder_implemented

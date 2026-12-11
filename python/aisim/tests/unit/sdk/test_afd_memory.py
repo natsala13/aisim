@@ -9,11 +9,13 @@ plan weights and per-rank buffer peaks are accounted for independently.
 
 from __future__ import annotations
 
+import importlib
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-import aisim.sdk.afd_memory as afd_memory
+import aisim.afd_memory as afd_memory
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.memory import kv_cache_budget_bytes
 
@@ -30,6 +32,14 @@ def _pure_model(monkeypatch):
 
 _CAPACITY_BYTES = 140 * (1 << 30)
 _CAPACITY_GB = _CAPACITY_BYTES / (1 << 30)
+
+
+def test_legacy_sdk_import_path_is_the_same_module():
+    """Old imports and patches must reach the module the Rust core calls."""
+    legacy = importlib.import_module("aisim.sdk.afd_memory")
+
+    assert legacy is afd_memory
+    assert sys.modules["aisim.sdk.afd_memory"] is sys.modules["aisim.afd_memory"]
 
 
 @pytest.mark.parametrize("tp,ep", [(1, 1)])
@@ -510,7 +520,7 @@ def test_kv_gate_agrees_with_the_shared_budget_formula(monkeypatch, of_free, res
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_mtp_memory_scales_only_decode_and_reduces_kv_budget():
-    from aisim.sdk.backends.factory import get_backend
+    from aisim_core.sdk.backends.factory import get_backend
 
     backend = get_backend("sglang")
     common = dict(

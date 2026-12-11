@@ -46,7 +46,7 @@ The output includes the corrected module, patch, provenance, license and
 | File | SHA256 |
 | --- | --- |
 | Original module | `6ef4618862bd1e0f7c7527353fd2bc77ec365646aae9273ed023f5cce4f85a98` |
-| Corrected module | `80ca324b60beb470b4ea6057fde7ee9553dd32e851e9741831459614e40bee63` |
+| Corrected module | `f1d164ebc657edece79640c86ba72b51f58c0949798aea0ad768e2c98d176318` |
 
 Verify the original runtime module against the original hash. Mount the
 corrected file read-only in a disposable runtime at
@@ -55,6 +55,11 @@ Then verify the actual imported module's path and hash inside each worker.
 Retain the complete materialized directory with the run. Never relabel old stock
 captures as corrected data; a different engine version needs its own source
 review and compatible fix.
+
+The product rename to AISim changed the modification comment and therefore the
+patch and module hashes. To verify an earlier capture, use the checkout that
+produced its receipt. For a new capture, materialize the current patch in a
+fresh directory.
 
 ## Checks and qualification boundary
 

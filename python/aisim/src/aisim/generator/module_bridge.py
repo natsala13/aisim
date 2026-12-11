@@ -1,19 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import copy
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
 from aisim.sdk.config import has_video_input
 from aisim.sdk.perf_database import get_database
-from aisim.sdk.task_v2 import Task
 
 from .aggregators import collect_generator_params
 from .context_parallel import ContextParallelUnsupportedError, context_parallel_params
 from .rendering import apply_defaults
+
+if TYPE_CHECKING:
+    # Annotation only: the bridge reads the task by attribute and never needs the class at run time.
+    from aisim.sdk.task_v2 import Task
 
 
 def _msa_sparse_implementation(task_config) -> str | None:

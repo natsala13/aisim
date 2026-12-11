@@ -19,6 +19,7 @@ directory, as everywhere else.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,9 @@ COMPOSED_ROOTS = "systems"  # composed roots are rebuilt by every job, never han
 
 
 def cache_root() -> Path:
+    # A release job with an explicit cache can transfer it using only the standard library.
+    if override := os.environ.get("AISIM_DATA_CACHE"):
+        return Path(override)
     from aisim_core.data.fetch import default_cache_dir
 
     return Path(default_cache_dir())

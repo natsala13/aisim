@@ -714,6 +714,43 @@ def test_operations_that_match_no_phase_make_the_forward_passes_unavailable():
     assert {r["status"] for r in parts(Extra(0.0)).values()} == {"scored"}
 
 
+def test_iteration_operations_count_toward_the_iteration_and_no_forward_pass():
+    """``iteration_*`` operations price a decode iteration's work between the forwards' device timers: the iteration
+    row holds them, every forward pass is priced as without them, and none becomes unassigned."""
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    record = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+
+    class Between(WithParts):
+        def __init__(self, names):
+            super().__init__()
+            self.names = names
+
+        def estimate_forward_pass_time_ms(self, metrics):
+            return super().estimate_forward_pass_time_ms(metrics) + 0.5 * len(self.names)
+
+        def estimate_forward_pass_detailed(self, metrics):
+            detail = super().estimate_forward_pass_detailed(metrics)
+            detail["ranks"][0]["operations"] += [{"name": name, "latency_ms": 0.5} for name in self.names]
+            return detail
+
+    def score(estimator, **kwargs):
+        rows = scorer.score_window(estimator, [record], 4, drop_shifted=False, **kwargs)
+        return {r["phase"]: r for r in rows}
+
+    base = score(WithParts())
+    between = score(Between(["iteration_verify_post_sampling", "iteration_host_idle"]))
+    for phase in ("verify", "draft", "draft_extend"):
+        assert between[phase]["status"] == "scored"
+        assert between[phase]["predicted_ms"] == base[phase]["predicted_ms"]
+    assert between["decode"]["predicted_ms"] == base["decode"]["predicted_ms"] + 1.0
+    # Only a decode iteration has them; a forward pass pattern that also takes one makes it ambiguous.
+    taken = score(Between(["iteration_host_idle"]), phase_ops={"decode:verify": "(generation_|iteration_)"})
+    assert {taken[p]["reason"] for p in ("verify", "draft", "draft_extend")} == {
+        "prediction_unsupported:ambiguous_operations"
+    }
+    assert scorer.ITERATION_ONLY == {"decode": r"iteration_"}
+
+
 def test_a_non_positive_estimate_of_one_forward_pass_is_unavailable_not_invalid():
     categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
     record = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)

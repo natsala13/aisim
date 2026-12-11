@@ -1,0 +1,97 @@
+{
+  "role": "prefill",
+  "client_warmup_excluded": true,
+  "selected_passes": 45918,
+  "parts": [
+    {
+      "part": "before the first tier",
+      "passes": 0,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 0,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": null,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c16 sending",
+      "passes": 1957,
+      "after_idle": 93,
+      "after_idle_with_label_of_1s_or_more": 93,
+      "label_seconds": 1197.2513267993927,
+      "after_idle_label_seconds": 1045.7403032779694,
+      "after_idle_share_of_label_time_pct": 87.34509454030365,
+      "largest_after_idle_label_seconds": 226.8009912967682
+    },
+    {
+      "part": "seed42-c16 drain",
+      "passes": 0,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 0,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": null,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c32 sending",
+      "passes": 11398,
+      "after_idle": 96,
+      "after_idle_with_label_of_1s_or_more": 91,
+      "label_seconds": 1188.1980373859406,
+      "after_idle_label_seconds": 291.93293809890747,
+      "after_idle_share_of_label_time_pct": 24.569383967437428,
+      "largest_after_idle_label_seconds": 17.962911367416382
+    },
+    {
+      "part": "seed42-c32 drain",
+      "passes": 0,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 0,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": null,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c64 sending",
+      "passes": 15180,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 1184.069926738739,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": 0.0,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c64 drain",
+      "passes": 540,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 42.10943603515625,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": 0.0,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c128 sending",
+      "passes": 15148,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 1184.173440694809,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": 0.0,
+      "largest_after_idle_label_seconds": null
+    },
+    {
+      "part": "seed42-c128 drain",
+      "passes": 1695,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 133.78109121322632,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": 0.0,
+      "largest_after_idle_label_seconds": null
+    }
+  ]
+}

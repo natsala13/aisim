@@ -1290,7 +1290,7 @@ def test_dump_part_retry_fails_closed_after_three_attempts(monkeypatch):
         ("aiconfigurator.cli.api", "aiconfigurator.sdk.config_adapter", "aisimulate"),
     ],
 )
-def test_wheel_identity_accepts_packaged_predictor_layouts(tmp_path, monkeypatch, api, adapter, application):
+def test_wheel_identity_checks_packaged_predictor_layouts(tmp_path, monkeypatch, api, adapter, application):
     members = {
         f"{application}/_runtime.py": b"runtime",
         f"{application}/runner.py": b"runner",
@@ -1316,18 +1316,88 @@ def test_wheel_identity_accepts_packaged_predictor_layouts(tmp_path, monkeypatch
         return SimpleNamespace(__file__=str(tmp_path / path))
 
     monkeypatch.setattr(campaign.importlib, "import_module", load)
-    assert campaign.wheel_identity(wheel)["packages"] == {application: "test"}
+    assert campaign.wheel_identity(wheel) == {
+        "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        "packages": {application: "test"},
+        "baseline_api": api,
+        "config_adapter": adapter,
+        "cli_entry_point": "aiconfigurator.main:main"
+        if api.startswith("aiconfigurator.")
+        else f"{application}.legacy_cli.entrypoint:main",
+    }
     assert imported == [f"{application}._runtime", f"{application}.runner", api, adapter]
+    # Matching installed bytes cannot substitute for a complete baseline file record.
+    for missing in (api.replace(".", "/") + ".py", adapter.replace(".", "/") + "/__init__.py"):
+        dist.files = [name for name in members if name != missing]
+        with pytest.raises(ValueError, match="baseline layout differs|matching config adapter"):
+            campaign.wheel_identity(wheel)
+    dist.files = list(members)
     (tmp_path / (api.replace(".", "/") + ".py")).write_bytes(b"tampered")
     with pytest.raises(ValueError, match="differs from qualified wheel"):
         campaign.wheel_identity(wheel)
 
 
-def test_predictor_layout_rejects_missing_or_mixed_namespaces():
-    with pytest.raises(ValueError, match="no supported baseline"):
-        campaign.predictor_module_names([])
+@pytest.mark.parametrize("keeps_adapter", [False, True])
+def test_wheel_identity_accepts_a_wheel_without_the_legacy_api(tmp_path, monkeypatch, keeps_adapter):
+    members = {"aisim/_runtime.py": b"runtime", "aisim/runner.py": b"runner", "aisim_core/__init__.py": b"core"}
+    if keeps_adapter:
+        # The command can leave the wheel before the adapter does; the adapter alone is no baseline.
+        members["aisim/sdk/config_adapter/__init__.py"] = b"adapter"
+    wheel = tmp_path / "test.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    dist = SimpleNamespace(
+        locate_file=lambda name: tmp_path / name, version="test", files=list(members), metadata={"Name": "aisim"}
+    )
+    monkeypatch.setattr(campaign, "installed_distribution", lambda: dist)
+    imported = []
+
+    def load(name):
+        imported.append(name)
+        return SimpleNamespace(__file__=str(tmp_path / (name.replace(".", "/") + ".py")))
+
+    monkeypatch.setattr(campaign.importlib, "import_module", load)
+    assert campaign.wheel_identity(wheel) == {
+        "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        "packages": {"aisim": "test"},
+        "baseline_api": None,
+        "config_adapter": None,
+        "cli_entry_point": None,
+    }
+    assert imported == ["aisim._runtime", "aisim.runner"]
+    assert campaign.installed_predictor_modules() == (None, None)
+    # The runtime byte check does not depend on a baseline.
+    (tmp_path / "aisim/runner.py").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="differs from qualified wheel"):
+        campaign.wheel_identity(wheel)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        [],
+        ["aisim/runner.py", "aisim/predict.py", "aisim_core/sdk/perf_database.py"],
+        ["aisim/runner.py", "aisim/sdk/config_adapter/__init__.py"],
+        ["aisim/legacy_cli/__init__.py", "aisim/legacy_cli/main.py", "aisim/sdk/config_adapter/__init__.py"],
+    ],
+)
+def test_predictor_layout_reports_a_wheel_without_the_legacy_api(files):
+    assert campaign.predictor_module_names(files) == (None, None)
+
+
+def test_predictor_layout_rejects_mixed_namespaces():
     with pytest.raises(ValueError, match="matching config adapter"):
         campaign.predictor_module_names(["aisim/legacy_cli/api.py", "aiconfigurator/sdk/config_adapter/__init__.py"])
+
+
+def test_unrecorded_installation_is_not_mistaken_for_a_wheel_without_the_legacy_api(monkeypatch):
+    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=None))
+    with pytest.raises(ValueError, match="does not record its files"):
+        campaign.installed_predictor_modules()
 
 
 @pytest.mark.parametrize("adapters", [[], ["aisimulate"], ["aiconfigurator"], ["aisimulate", "aiconfigurator"]])
@@ -2111,6 +2181,263 @@ def test_source_resolved_prediction_preserves_settings_and_independent_outcomes(
     if mtp:
         expected_config.update(mtp_depth=2, mtp_accepted_draft_tokens=1.25, mtp_acceptance_source="observed_counters")
     assert row["configuration"] == expected_config
+
+
+LEGACY_WHEEL_FILES = ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]
+# The command is gone; the adapter and the SDK aliases may or may not remain.
+WHEEL_FILES_WITHOUT_LEGACY_API = ["aisim/runner.py", "aisim/sdk/config_adapter/__init__.py"]
+MODULES_ABSENT_WITHOUT_LEGACY_API = ("aisim.legacy_cli.api", "aisim.sdk.config_adapter", "aisim.sdk.perf_database")
+DATABASE = SimpleNamespace(get_latest_database_version=lambda **_: "database-2.0")
+NO_BASELINE_IDENTITY = {
+    "wheel_sha256": "a" * 64,
+    "packages": {"aisim": "0.15.0"},
+    "baseline_api": None,
+    "config_adapter": None,
+    "cli_entry_point": None,
+}
+
+
+def stub_resolved_wheel(monkeypatch, files, modules, absent=()):
+    """Install a fake evaluated wheel: its file record, importable modules and replay runner."""
+    calls = []
+
+    class Runner:
+        def run(self, spec):
+            calls.append("replay")
+            return SimpleNamespace(
+                metrics={
+                    "completed_requests": 192,
+                    "mean_ttft_ms": 510,
+                    "mean_tpot_ms": 21,
+                    "mean_e2e_latency_ms": 3200,
+                    "output_throughput_tok_s": 2400,
+                    "total_throughput_tok_s": 21000,
+                }
+            )
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aisim.runner",
+        SimpleNamespace(EngineReplayRunnerFactory=lambda: SimpleNamespace(create=lambda _: Runner())),
+    )
+    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
+    original_import = campaign.importlib.import_module
+
+    def import_from_wheel(name, *args, **kwargs):
+        if name in absent:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return modules[name] if name in modules else original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(campaign.importlib, "import_module", import_from_wheel)
+    return calls
+
+
+@pytest.mark.parametrize("framework", ["vllm", "sglang", "trt"])
+@pytest.mark.parametrize("disagg", [False, True])
+def test_wheel_without_legacy_api_predicts_by_replay_only(monkeypatch, source_config_adapter, framework, disagg):
+    def predict(files, modules, absent=(), mtp=False):
+        point = resolved_point(framework, disagg)
+        if mtp:
+            point["config"]["spec_method"] = "mtp"
+            for role in point["deployment"]["roles"].values():
+                role["mtp"] = dict(depth=2, accepted_draft_tokens=1.25, kind="observed_counters")
+        with monkeypatch.context() as patch:
+            calls = stub_resolved_wheel(patch, files, modules, absent)
+            return campaign.predict_point(point), calls
+
+    legacy_modules = {
+        "aisim.legacy_cli.api": SimpleNamespace(
+            cli_estimate=lambda **_: SimpleNamespace(ttft=500, tpot=20, tokens_per_second=3200, request_latency=3040)
+        ),
+        "aisim.sdk.config_adapter": source_config_adapter,
+        "aisim.sdk.perf_database": DATABASE,
+    }
+    with_baseline, _ = predict(LEGACY_WHEEL_FILES, legacy_modules)
+    legacy_unsupported, _ = predict(LEGACY_WHEEL_FILES, legacy_modules, mtp=True)
+    without, calls = predict(
+        WHEEL_FILES_WITHOUT_LEGACY_API,
+        {"aisim_core.sdk.perf_database": DATABASE},
+        absent=MODULES_ABSENT_WITHOUT_LEGACY_API,
+    )
+
+    assert calls == ["replay", "close"]
+    assert {key: without[key] for key in ("outcome", "backend_version")} == {
+        "outcome": "evaluated",
+        "backend_version": "database-2.0",
+    }
+
+    def split(result):
+        row = result["row"]
+        return (
+            {key: value for key, value in row.items() if key.startswith("aic_")},
+            {key: value for key, value in row.items() if not key.startswith("aic_")},
+        )
+
+    aic, replay = split(without)
+    # The replay half is what a wheel with the baseline reports for the same point.
+    assert with_baseline["row"]["aic_status"] == "success"
+    assert replay["aisimulate_status"] == "success"
+    assert replay == split(with_baseline)[1]
+    # The AIC half is recorded like a row the legacy adapter cannot represent.
+    assert aic == {
+        "aic_status": "unsupported",
+        "aic_ttft_ms": None,
+        "aic_tpot_ms": None,
+        "aic_error": "the evaluated wheel has no legacy estimate API",
+    }
+    assert {**split(legacy_unsupported)[0], "aic_error": aic["aic_error"]} == aic
+
+
+def resolved_campaign(tmp_path, monkeypatch, identity, predict, *, benchmarks=2):
+    """Run one resolved campaign whose points are predicted in-process by ``predict``."""
+    data = resolved_tables()
+    for index in range(1, benchmarks):
+        data["benchmark_results"].append({**data["benchmark_results"][0], "id": index + 1, "conc": 64 * 2**index})
+    tables_path = tmp_path / "resolved-tables.json"
+    tables_path.write_text(json.dumps(data))
+    manifest = tmp_path / "resolved-manifest.json"
+    manifest.write_text((ROOT / ".github/e2e-accuracy-dataset.json").read_text())
+    monkeypatch.setattr(campaign, "wheel_identity", lambda path: deepcopy(identity))
+    monkeypatch.setattr(campaign, "run_child", lambda point, timeout: predict(point))
+
+    def resolve(point):
+        deployment = resolved_point()["deployment"]
+        deployment["workload"]["concurrency"] = point["benchmark"]["conc"]
+        return {**point, "deployment": deployment, "evidence": {"recipe_sha256": "f" * 64}}
+
+    monkeypatch.setattr(campaign, "resolve_points", lambda points, *_, **kwargs: [resolve(point) for point in points])
+    output = tmp_path / "resolved-public"
+    campaign.campaign(
+        SimpleNamespace(
+            tables=tables_path,
+            manifest=manifest,
+            wheel=tmp_path / "wheel.whl",
+            output=output,
+            branch="main",
+            commit="d" * 40,
+            run_id="123",
+            run_attempt="1",
+            workers=2,
+            point_timeout=10,
+            evidence=tmp_path / "evidence",
+            source_cache=tmp_path / "source-cache",
+        )
+    )
+    return json.loads((output / "summary.json").read_text())
+
+
+@pytest.mark.parametrize("artifact", ["aisim"], indirect=True)
+def test_wheel_without_legacy_api_publishes_through_preparation_and_site_builder(
+    artifact, tmp_path, monkeypatch, source_config_adapter
+):
+    _, run = artifact
+    stub_resolved_wheel(
+        monkeypatch,
+        WHEEL_FILES_WITHOUT_LEGACY_API,
+        {"aisim_core.sdk.perf_database": DATABASE},
+        absent=MODULES_ABSENT_WITHOUT_LEGACY_API,
+    )
+    summary = resolved_campaign(tmp_path, monkeypatch, NO_BASELINE_IDENTITY, campaign.predict_point)
+
+    # The public source keeps the evaluated revision and states no entry point.
+    snapshot = summary["snapshot"]
+    assert snapshot["aic_source"] == {"repository": campaign.REPOSITORY, "branch": "main", "commit_sha": "d" * 40}
+    assert snapshot["evaluated_revision"] == {"branch": "main", "commit_sha": "d" * 40}
+    assert snapshot["aisim_packages"] == {"aisim": "0.15.0"}
+    totals = summary["totals"]
+    assert (totals["rows"], totals["aisim"]["points"], totals["aic"]["points"]) == (2, 2, 0)
+    assert totals["aic"]["status_counts"] == {"success": 0, "unsupported": 2, "failed": 0, "unknown": 0}
+    assert totals["aic"]["coverage_pct"] == 0
+    assert totals["aisim"]["tpot_mape_pct"] is not None and totals["aic"]["tpot_mape_pct"] is None
+    points = [
+        point
+        for model in summary["models"]
+        for workload in model["workloads"]
+        for gpu in workload["gpus"]
+        for topology in gpu["topologies"]
+        for point in topology["points"]
+    ]
+    assert [(point["status"], point["aic_status"]) for point in points] == [("success", "unsupported")] * 2
+    for point in points:
+        assert point["aisim"]["ttft_ms"] == 510
+        metrics = ("ttft_ms", "tpot_ms", "e2e_ms", "output_per_gpu", "total_per_gpu", "interactivity_tok_s")
+        assert point["aic"]["unavailable_metrics"] == dict.fromkeys(metrics, "prediction_failed")
+        assert all(point["aic"][field] is None for field in metrics)
+
+    # Pages preparation and the site builder accept exactly what the campaign wrote.
+    assert publish.validate_artifact(archive(summary), run) == summary
+    assert pages._accuracy_summary(json.dumps(summary)) == summary
+
+    # What they reject today stays rejected: a stated entry point must be a known legacy CLI.
+    for entry in (None, "foreign.main:main"):
+        invalid = deepcopy(summary)
+        invalid["snapshot"]["aic_source"]["cli_entry_point"] = entry
+        with pytest.raises(ValueError, match="baseline entry point"):
+            publish.validate_artifact(archive(invalid), run)
+        with pytest.raises(pages.PagesBuildError, match="legacy AIC CLI source"):
+            pages._accuracy_summary(json.dumps(invalid))
+    invalid = deepcopy(summary)
+    del invalid["snapshot"]["aic_source"]
+    with pytest.raises(KeyError, match="aic_source"):
+        publish.validate_artifact(archive(invalid), run)
+    with pytest.raises(pages.PagesBuildError, match="legacy AIC CLI source"):
+        pages._accuracy_summary(json.dumps(invalid))
+
+
+@pytest.mark.parametrize("artifact", ["aisim"], indirect=True)
+def test_wheel_without_legacy_api_cannot_publish_aic_results(artifact, tmp_path, monkeypatch, source_config_adapter):
+    # The installed files carry a baseline that the qualified wheel did not declare.
+    stub_resolved_wheel(
+        monkeypatch,
+        LEGACY_WHEEL_FILES,
+        {
+            "aisim.legacy_cli.api": SimpleNamespace(
+                cli_estimate=lambda **_: SimpleNamespace(
+                    ttft=500, tpot=20, tokens_per_second=3200, request_latency=3040
+                )
+            ),
+            "aisim.sdk.config_adapter": source_config_adapter,
+            "aisim.sdk.perf_database": DATABASE,
+        },
+    )
+    with pytest.raises(ValueError, match="must record every AIC result as unsupported"):
+        resolved_campaign(tmp_path, monkeypatch, NO_BASELINE_IDENTITY, campaign.predict_point)
+    assert not (tmp_path / "resolved-public").exists()
+
+
+def test_pre_resolved_policy_requires_the_legacy_api(tmp_path, monkeypatch):
+    source = tmp_path / "tables.json"
+    source.write_text(json.dumps(tables()))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({**legacy_manifest(), "selection_policy": fetch.POLICY, "max_age_days": 30}))
+    monkeypatch.setattr(campaign, "wheel_identity", lambda path: deepcopy(NO_BASELINE_IDENTITY))
+    children = []
+    monkeypatch.setattr(campaign, "run_child", lambda point, timeout: children.append(point))
+    with pytest.raises(ValueError, match="requires a wheel with the legacy CLI"):
+        campaign.campaign(
+            SimpleNamespace(
+                tables=source,
+                manifest=manifest,
+                wheel=tmp_path / "wheel.whl",
+                output=tmp_path / "public",
+                branch="main",
+                commit="d" * 40,
+                run_id="123",
+                run_attempt="1",
+                workers=2,
+                point_timeout=10,
+            )
+        )
+    assert children == []
+    monkeypatch.setattr(
+        campaign, "installed_distribution", lambda: SimpleNamespace(files=WHEEL_FILES_WITHOUT_LEGACY_API)
+    )
+    monkeypatch.setitem(sys.modules, "aisim.runner", SimpleNamespace(EngineReplayRunnerFactory=object))
+    with pytest.raises(ValueError, match="requires a wheel with the legacy CLI"):
+        campaign.predict_point({"id": "point", "config": {}, "benchmark": {}})
 
 
 def test_configuration_quality_is_public_and_counts_are_checked(artifact):

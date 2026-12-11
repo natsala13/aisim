@@ -710,7 +710,8 @@ impl HostTier {
         kind: Kind,
     ) -> StoreOutcome {
         let now_ms = self.prepare_mutation(now_ms);
-        let mut protected = FxHashSet::default();
+        let mut protected =
+            FxHashSet::with_capacity_and_hasher(blocks.len() + weighted.len(), Default::default());
         let mut missing = Vec::new();
         for (index, key) in blocks.iter().copied().enumerate() {
             if protected.insert(key) && !self.entries.contains_key(&key) {
@@ -1306,6 +1307,8 @@ impl HostTier {
     }
 
     pub(crate) fn unpin_external(&mut self, keys: &[HostBlockKey]) {
+        // NOTE: Peer unpins refresh source MRU in hash-key order, which can evict mid-prefix.
+        // TODO: Decide whether peer reads should refresh recency and, if so, preserve prompt order.
         self.release_load_pins(keys);
     }
 

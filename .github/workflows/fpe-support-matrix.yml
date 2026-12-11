@@ -156,7 +156,9 @@ jobs:
           retention-days: 7
 
   discover-shards:
-    environment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
     name: Discover matrix shards
     needs: prepare-wheel
     # Wheel payloads require NVIDIA-internal Artifactory DNS/network access.
@@ -181,7 +183,7 @@ jobs:
           ref: ${{ inputs.expected_sha }}
           path: release-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: ./.github/actions/wheel-storage
@@ -207,7 +209,9 @@ jobs:
         run: python scripts/fpe/run_release_fpe.py discover --wheel-dir fpe-wheel
 
   generate:
-    environment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
     name: FPE matrix (${{ matrix.shard.system }}, ${{ matrix.shard.backend }})
     needs: [discover-shards, prepare-wheel]
     runs-on: prod-aisim-default-amd64-v1
@@ -235,7 +239,7 @@ jobs:
           ref: ${{ inputs.expected_sha }}
           path: release-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: ./.github/actions/wheel-storage
@@ -276,7 +280,7 @@ jobs:
             --system "${FPE_SYSTEM}" --backend "${FPE_BACKEND}" \
             --output-dir "fpe-support-matrix/${FPE_SYSTEM}/${FPE_BACKEND}" \
             --forward-model op_level --sdk-log-level ERROR --max-workers 8
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: fpe-support-matrix-${{ matrix.shard.system }}-${{ matrix.shard.backend }}
@@ -285,7 +289,9 @@ jobs:
           retention-days: 7
 
   build-web-matrix:
-    environment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
     name: Qualify and build FPE support matrix
     needs: [generate, discover-shards, prepare-wheel]
     runs-on: prod-aisim-default-amd64-v1
@@ -310,7 +316,7 @@ jobs:
         with:
           pattern: fpe-support-matrix-*
           path: fpe-support-matrix
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: ./.github/actions/wheel-storage
@@ -334,7 +340,7 @@ jobs:
           printf '%s\n' "${EXPECTED_PROBES}" > fpe-release-probes.json
           python3 scripts/fpe/run_release_fpe.py package --wheel-dir fpe-wheel \
             --reports fpe-support-matrix --destination fpe-nightly-web
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fpe-support-matrix-web
           path: fpe-nightly-web

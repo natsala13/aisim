@@ -244,11 +244,11 @@ def _verify(root: Path, artifact: Artifact) -> Path:
     if artifact.role == "fpm-library":
         # Native libraries are identified by the manifest declaration alone, so validate it before any branch on
         # the declared format.
-        from aisim_core.data.fpm_library import LIBRARY_SCHEMA_ID
+        from aisim_core.data.fpm_library import LIBRARY_SCHEMA_IDS
 
         if artifact.format != "parquet" or artifact.rows is None:
             raise ValueError(f"an fpm-library artifact must declare format parquet and rows: {artifact.path}")
-        if artifact.artifact_schema != LIBRARY_SCHEMA_ID:
+        if artifact.artifact_schema not in LIBRARY_SCHEMA_IDS:
             raise ValueError(f"unsupported FPM library schema ID {artifact.artifact_schema!r}: {artifact.path}")
     if artifact.format == "parquet" and (
         artifact.rows is None or pq.ParquetFile(path).metadata.num_rows != artifact.rows

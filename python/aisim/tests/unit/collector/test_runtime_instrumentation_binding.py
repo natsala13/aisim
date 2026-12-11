@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 from collector.fpm_forward import runner, runtime_probe
@@ -313,3 +314,126 @@ def test_importer_requires_observed_binding_for_new_context_and_keeps_legacy_unv
     changed = validate_observations(path, launches)["tp2"]
     assert changed["status"] == "incomplete"
     assert "instrumentation" in str(changed["diagnostics"])
+
+
+def test_detached_v033_raw_writer_requires_the_adapter_digest():
+    from aisim import _runtime
+
+    from . import test_runtime_observations as captures
+
+    worker = captures._stock_probe_record("packaged", "worker")
+    del worker["raw_cache_config"]
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]))
+    binding = worker["instrumentation_binding"]
+    module = "instrumentation.vllm_033"
+    # The stock class and its imported hooks, observer and normalizer all remain in the receipt.
+    binding["files"]["instrumentation/vllm_033.py"] = binding["imports"][module]["sha256"] = "1" * 64
+    (detached,) = json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+    assert (detached["phase"], detached["tp_rank"]) == (worker["phase"], worker["tp_rank"])
+
+
+@pytest.mark.parametrize("mode", ["unbound", "staged_only", "imported_utility", "replacement_adapter"])
+def test_custom_v033_worker_may_package_the_stock_observer_without_using_its_raw_writer(tmp_path, monkeypatch, mode):
+    from collector.fpm_forward.runtime_instrumentation import runtime_binding
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    from . import test_runtime_observations as captures
+
+    make_manifest = captures._manifest
+    stock = next((captures.FIXTURES / "glm53flash_vllm_0330_probe").rglob("instrumentation/manifest.json")).parent
+
+    def custom_manifest(root):
+        path, manifest = make_manifest(root)
+        for name in ("instrumentation/__init__.py", "instrumentation/observer.py", "fpm_memory_observer.py"):
+            target = root / name
+            target.parent.mkdir(exist_ok=True)
+            shutil.copyfile(stock / name, target)
+            manifest["files"].append(name)
+        adapter = "observer.py"
+        if mode == "replacement_adapter":
+            adapter = "instrumentation/vllm_033.py"
+            manifest["files"].append(adapter)
+            manifest.update(
+                worker_class="instrumentation.vllm_033.ObservedWorker",
+                scheduler_class="instrumentation.vllm_033.ObservedScheduler",
+            )
+        helper = (
+            "from instrumentation.observer import _json\nassert _json([1]) == [1]\n"
+            if mode in ("imported_utility", "replacement_adapter")
+            else ""
+        )
+        (root / adapter).write_text(helper + "class ObservedWorker: pass\nclass ObservedScheduler: pass\n")
+        return path, manifest
+
+    monkeypatch.setattr(captures, "_manifest", custom_manifest)
+    path, launches = captures.observation_fixture(tmp_path, layout="mamba_hybrid")
+    if mode != "unbound":
+        index = json.loads(path.read_text())
+        attempt = index["configurations"]["tp2"]["attempts"][0]
+        receipts = {}
+        for phase, entry in attempt["phases"].items():
+            ref = entry["launch_manifest"]
+            context_path = path.parent / ref["path"]
+            context = json.loads(context_path.read_text())
+            context["instrumentation_binding"] = runtime_binding()
+            ref["sha256"] = captures._write(context_path, context)["sha256"]
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json\n"
+                    "from fpm_runtime_instrumentation import (ObservedWorker, ObservedInstrumentedScheduler, "
+                    "observed_binding)\n"
+                    "print(json.dumps(observed_binding()))",
+                ],
+                cwd=tmp_path,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(Path(runtime_probe.__file__).parent / "runtime"),
+                    "AISIMULATE_RUNTIME_CONTEXT": str(context_path),
+                    "AISIMULATE_RUNTIME_INSTRUMENTATION": str(path.parent / attempt["bundle"]["manifest"]),
+                    "AISIMULATE_RUNTIME_OBSERVATION_DIR": str(tmp_path / "receipts" / phase),
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            receipt = receipts[phase] = json.loads(result.stdout)
+            assert receipt["status"] == "verified"
+            expected_class = (
+                "instrumentation.vllm_033.ObservedWorker"
+                if mode == "replacement_adapter"
+                else "observer.ObservedWorker"
+            )
+            assert receipt["classes"]["worker_class"] == expected_class
+            assert "instrumentation/observer.py" in receipt["files"]
+            assert ("instrumentation.observer" in receipt["imports"]) == (
+                mode in ("imported_utility", "replacement_adapter")
+            )
+        path.write_text(json.dumps(index))
+        captures._mutate(path, lambda record: record.update(instrumentation_binding=receipts[record["phase"]]))
+
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    # The indexed v0.33 schema requires its raw copy even when the worker is custom.
+    # A saved observation from that worker can retain just its bound GPU views.
+    worker = next(a["evidence"] for a in result["provenance"]["artifacts"] if a["evidence"]["kind"] == "worker")
+    for item in result["provenance"]["artifacts"]:
+        if item["evidence"]["kind"] == "worker":
+            del item["evidence"]["raw_cache_config"]
+    captures._mutate(path, lambda r: r.pop("raw_cache_config") if r["kind"] == "worker" else None, derive=False)
+    assert validate_observations(path, launches)["tp2"]["diagnostics"] == [
+        captures._raw_refusal("prefill", "worker", 0, "missing")
+    ]
+    assert "raw_cache_config" not in worker
+    (projected,) = json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
+    for key in ("phase", "dp_rank", "tp_rank"):
+        assert projected[key] == worker[key]
+    result["resources"]["runtime_memory"]["provenance"] = json.dumps(result["provenance"])
+    saved = _merge_resources([result["resources"]], {}, source_references=True)
+    for phase in ("prefill", "decode"):
+        _runtime.GroupedPdObservation(phase, (saved["runtime_memory"]["provenance"], None, "auto"))

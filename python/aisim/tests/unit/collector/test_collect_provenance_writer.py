@@ -470,6 +470,7 @@ def _run_main_with_staged_output(
     checkpoint_dir: Path,
     provenance_ctx: dict,
     stage_output,
+    extra_args: tuple[str, ...] = (),
 ) -> None:
     def collect_backend(*_args, **_kwargs):
         stage_output()
@@ -492,6 +493,7 @@ def _run_main_with_staged_output(
             "--profile",
             "--limit",
             "1",
+            *extra_args,
         ],
     )
     collect_mod.main()
@@ -2960,6 +2962,144 @@ def test_main_rejects_semantically_invalid_sidecar_before_replacing_parquet(tmp_
     assert staging_path.read_bytes() == b"op,latency\nmatmul,1.0\n"
     assert not (output_root / collect_mod._SIDECAR_STAGING_FILENAME).exists()
     assert not (output_root / collect_mod._SIDECAR_TRANSACTION_FILENAME).exists()
+
+
+def _stage_worker_pass(output_root: Path, checkpoint_dir: Path, *, case_id: str, shape: str) -> None:
+    """What one collection pass leaves behind, written the way `parallel_run` and its workers do:
+    a fresh checkpoint lifecycle whose attempted ledger names the case, and one measured row
+    appended to the staging table through `log_perf`."""
+    tracker = collect_mod.ResumeCheckpoint(
+        backend=BACKEND,
+        module_name=FULL_NAME,
+        run_func_name=RUN_FUNC,
+        checkpoint_dir=str(checkpoint_dir),
+        framework_version="0.5.14",
+        sm_version=100,
+    )
+    tracker.start_fresh()
+    tracker.mark_attempted(case_id)
+    tracker.mark_passed(case_id)
+    tracker.flush(force=True)
+    assert helper_mod.log_perf(
+        [{"shape": shape, "latency": 1.0}],
+        BACKEND,
+        "0.5.14",
+        "test-device",
+        "gemm",
+        "test",
+        str(output_root / "gemm_perf.txt"),
+    )
+
+
+def _run_replay_in(monkeypatch, tmp_path: Path, output_root: Path, checkpoint_dir: Path, *, interrupted: bool) -> None:
+    """A `--cases-from` replay that measured one case into `output_root`, then either returned or died."""
+    cases_file = tmp_path / "errors.json"
+    cases_file.write_text(json.dumps([{"task_params": "replay-case"}]), encoding="utf-8")
+
+    def stage_replay() -> None:
+        _stage_worker_pass(output_root, checkpoint_dir, case_id="replay-case", shape="replay-only")
+        if interrupted:
+            raise KeyboardInterrupt("replay interrupted after staging its row")
+
+    try:
+        _run_main_with_staged_output(
+            monkeypatch,
+            output_root=output_root,
+            checkpoint_dir=checkpoint_dir,
+            provenance_ctx=_provenance_ctx(_collections()),
+            stage_output=stage_replay,
+            extra_args=("--cases-from", str(cases_file)),
+        )
+    except KeyboardInterrupt:
+        assert interrupted
+
+
+def _run_normal_run_in(monkeypatch, output_root: Path, checkpoint_dir: Path, extra_args=()) -> list[str]:
+    """A normal collection run that measures one case into `output_root`; returns the cases it ran."""
+    ran: list[str] = []
+
+    def stage_normal_run() -> None:
+        ran.append("normal-case")
+        _stage_worker_pass(output_root, checkpoint_dir, case_id="normal-case", shape="normal-run")
+
+    _run_main_with_staged_output(
+        monkeypatch,
+        output_root=output_root,
+        checkpoint_dir=checkpoint_dir,
+        provenance_ctx=_provenance_ctx(_collections()),
+        stage_output=stage_normal_run,
+        extra_args=extra_args,
+    )
+    return ran
+
+
+def _published_shapes(output_root: Path) -> list[str]:
+    parquet_path = output_root / "gemm_perf.parquet"
+    return sorted(pq.read_table(parquet_path).column("shape").to_pylist()) if parquet_path.exists() else []
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["replay-completed", "replay-interrupted"])
+def test_normal_run_never_publishes_rows_staged_by_an_earlier_replay(tmp_path, monkeypatch, interrupted):
+    """A replay stages rows it never finalizes. `log_perf` appends, so a normal run into the same
+    directory touches that staging table and used to finalize the replay's rows into its parquet,
+    under a sidecar attesting only the normal run's plan."""
+    output_root = tmp_path / "out"
+    output_root.mkdir()
+    checkpoint_dir = tmp_path / "checkpoint"
+
+    _run_replay_in(monkeypatch, tmp_path, output_root, checkpoint_dir, interrupted=interrupted)
+    assert (output_root / "gemm_perf.txt").exists()
+    assert _published_shapes(output_root) == []
+
+    try:
+        _run_normal_run_in(monkeypatch, output_root, checkpoint_dir)
+    except SystemExit:
+        pass  # refusing the directory also keeps the table clean
+
+    assert "replay-only" not in _published_shapes(output_root)
+
+
+@pytest.mark.parametrize("extra_args", [(), ("--resume",)], ids=["fresh-run", "resume-run"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["replay-completed", "replay-interrupted"])
+def test_normal_run_refuses_a_directory_holding_replay_staging(tmp_path, monkeypatch, interrupted, extra_args):
+    output_root = tmp_path / "out"
+    output_root.mkdir()
+    checkpoint_dir = tmp_path / "checkpoint"
+    _run_replay_in(monkeypatch, tmp_path, output_root, checkpoint_dir, interrupted=interrupted)
+    staging_path = output_root / "gemm_perf.txt"
+    staging_before = staging_path.read_bytes()
+    marker_before = (output_root / collect_mod.ReplaySpec.MARKER).read_bytes()
+    checkpoint_path = checkpoint_dir / BACKEND / f"{FULL_NAME}.json"
+    checkpoint_before = checkpoint_path.read_bytes()
+
+    with pytest.raises(SystemExit) as refusal:
+        ran = _run_normal_run_in(monkeypatch, output_root, checkpoint_dir, extra_args)
+        pytest.fail(f"a normal run started in a replay directory: {ran}")
+
+    message = str(refusal.value)
+    assert collect_mod.ReplaySpec.MARKER in message and "gemm_perf.txt" in message
+    # refused before any case ran: nothing measured, nothing deleted, nothing published
+    assert staging_path.read_bytes() == staging_before
+    assert (output_root / collect_mod.ReplaySpec.MARKER).read_bytes() == marker_before
+    assert checkpoint_path.read_bytes() == checkpoint_before
+    assert not (output_root / "gemm_perf.parquet").exists()
+    assert not (output_root / "collection_meta.yaml").exists()
+
+
+def test_normal_run_proceeds_once_replay_staging_has_been_moved_away(tmp_path, monkeypatch):
+    """The refusal needs a way out that keeps the replay's measurements: move them, then run."""
+    output_root = tmp_path / "out"
+    output_root.mkdir()
+    checkpoint_dir = tmp_path / "checkpoint"
+    _run_replay_in(monkeypatch, tmp_path, output_root, checkpoint_dir, interrupted=False)
+    kept = tmp_path / "replay-diagnosis"
+    kept.mkdir()
+    (output_root / "gemm_perf.txt").rename(kept / "gemm_perf.txt")
+
+    assert _run_normal_run_in(monkeypatch, output_root, checkpoint_dir) == ["normal-case"]
+
+    assert _published_shapes(output_root) == ["normal-run"]
+    assert "replay-only" in (kept / "gemm_perf.txt").read_text(encoding="utf-8")
 
 
 def test_normal_commit_revalidates_sidecar_target_before_replacing_it(tmp_path, monkeypatch):

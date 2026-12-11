@@ -651,14 +651,19 @@ def test_stock_runtime_cannot_select_native_preview_collector():
         assert _check_compat(f"sglang=={RUNTIME_VERSION}", RUNTIME_VERSION)
 
 
-def test_kernel_source_reports_executed_native_backend_and_eager_mode():
+def test_kernel_source_reports_executed_native_backend_and_phase_mode():
     backend = SimpleNamespace(use_mha=False, dsa_prefill_impl="flashmla_kv", dsa_decode_impl="flashmla_kv")
     hybrid = SimpleNamespace(full_attn_backend=backend)
     pool = SimpleNamespace(dsa_kv_cache_store_fp8=True, fp8_cast_on_write=False, kv_cache_dim=656)
     assert executed_kernel_source(hybrid, pool, "context") == "sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_eager"
     assert (
-        executed_kernel_source(hybrid, pool, "generation") == "sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_eager"
+        executed_kernel_source(hybrid, pool, "generation", cuda_graph=True)
+        == "sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_cuda_graph"
     )
+    with pytest.raises(ValueError, match="observed CUDA graph replay"):
+        executed_kernel_source(hybrid, pool, "generation")
+    with pytest.raises(ValueError, match="eager prefill"):
+        executed_kernel_source(hybrid, pool, "context", cuda_graph=True)
     backend.use_mha = True
     backend.device_sm_major = 10
     assert (
@@ -1649,7 +1654,10 @@ def test_native_main_rejects_invalid_rendezvous_before_runtime_lookup(monkeypatc
 
 
 @pytest.mark.parametrize(("nodes", "rank"), [(1, 0), (2, 0), (2, 1)])
-def test_native_main_wires_platform_launch_and_offline_tokenizer(monkeypatch, tmp_path, config, nodes, rank):
+@pytest.mark.parametrize("requested_phase", ["context", "generation"])
+def test_native_main_wires_platform_launch_and_offline_tokenizer(
+    monkeypatch, tmp_path, config, nodes, rank, requested_phase
+):
     from collector.sglang import collect_kimi_k31_dsa_v1 as native
 
     sm = {(1, 0): 90, (2, 0): 100, (2, 1): 103}[nodes, rank]
@@ -1673,6 +1681,8 @@ def test_native_main_wires_platform_launch_and_offline_tokenizer(monkeypatch, tm
             with open(self.model_path + "/config.json") as file:
                 assert json.load(file) == single_layer_config(config)
             assert self.tokenizer_path == tokenizer
+            assert self.disable_cuda_graph == (requested_phase == "context")
+            assert self.disable_prefill_cuda_graph
             assert (self.tp_size, self.nnodes, self.node_rank) == (8, nodes, rank)
             assert self.dist_init_addr == ("master:1234" if nodes > 1 else None)
             calls.append("resolve")
@@ -1694,7 +1704,7 @@ def test_native_main_wires_platform_launch_and_offline_tokenizer(monkeypatch, tm
         assert isinstance(server_args, ServerArgs)
         assert actual_ports is ports
         assert native.validate_case(ModuleCase(*case_values)) == 8
-        assert (phase, first_gpu, nprocs, join) == ("context", 1, 8 // nodes, True)
+        assert (phase, first_gpu, nprocs, join) == (requested_phase, 1, 8 // nodes, True)
         if rank == 0:
             assert Path(output).name == "perf.txt" and Path(output).parent != tmp_path
             Path(output).write_text("rank zero row")
@@ -1723,7 +1733,7 @@ def test_native_main_wires_platform_launch_and_offline_tokenizer(monkeypatch, tm
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(native, "_assert_runtime", lambda: None)
-    options = ["--device", "cuda:1", "--sm", str(sm)]
+    options = ["--phase", requested_phase, "--device", "cuda:1", "--sm", str(sm)]
     if nodes > 1:
         options += ["--nnodes", str(nodes), "--node-rank", str(rank), "--dist-init-addr", "master:1234"]
     monkeypatch.setattr(sys, "argv", _native_main_argv(tmp_path) + options)

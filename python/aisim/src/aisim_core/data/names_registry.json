@@ -114,6 +114,14 @@
           ],
           "note": "no AISim system yet; e2e only"
         },
+        "vr_nvl72": {
+          "aliases": [
+            "Vera Rubin NVL72",
+            "NVIDIA Vera Rubin NVL72",
+            "NVIDIA VR NVL72"
+          ],
+          "catalog_placeholder_layers": ["op", "fpm"]
+        },
         "vr200": {
           "aliases": [
             "VR200"
@@ -300,6 +308,10 @@
           "aliases": [
             "w4a16"
           ]
+        },
+        "w4a8_mxfp4_mxfp8_trtllm": {
+          "aliases": [],
+          "note": "Native TRTLLM MXFP4-weight/MXFP8-activation MoE format; preserves the public MoEQuantMode identity."
         }
       }
     },

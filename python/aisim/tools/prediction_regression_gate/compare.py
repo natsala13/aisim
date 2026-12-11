@@ -14,7 +14,7 @@ Diff categories:
   GAIN         DATA_MISS / INVALID -> OK (coverage gained)
   DRIFT        OK -> OK but |rel change| > rtol
   STATUS_CHANGE  non-OK status or error type changed
-  ROWS_ADDED / ROWS_REMOVED  grid, model list, or config list changed
+  ROWS_ADDED / ROWS_REMOVED  grid or model list changed
   RELABELED    old rows of a declared model rename, compared under the new
                identifier (one entry per rename and combo)
 """
@@ -148,39 +148,10 @@ def compare_combo(
     return result
 
 
-def compare_tier2(old_path: Path, new_path: Path, rtol: float = DEFAULT_RTOL) -> ComboResult:
-    """Diff two tier-2 snapshots (tier2.csv: id,status,ttft_ms,tpot_ms)."""
-    combo = "tier2"
-    result = ComboResult(combo=combo)
-
-    def load(path: Path) -> dict[tuple, dict]:
-        with path.open(newline="") as f:
-            return {(row["id"],): row for row in csv.DictReader(f)}
-
-    old = load(old_path)
-    new = load(new_path)
-
-    for key in old.keys() - new.keys():
-        result.diffs.append(Diff(combo, key, "ROWS_REMOVED", "config present on old side, absent on new"))
-    for key in new.keys() - old.keys():
-        result.diffs.append(Diff(combo, key, "ROWS_ADDED", "config produced on new side, absent on old"))
-
-    for key in old.keys() & new.keys():
-        result.rows_compared += 1
-        result.diffs.extend(
-            _diff_statuses(combo, key, old[key], new[key], value_fields=("ttft_ms", "tpot_ms"), rtol=rtol)
-        )
-    return result
-
-
 def _diff_statuses(
     combo: str, key: tuple, old: dict, new: dict, value_fields: tuple[str, ...], rtol: float
 ) -> list[Diff]:
-    """Shared status/value diff logic for one row pair.
-
-    Tier-1 rows carry err (exception type) and one value; tier-2 rows encode
-    the exception type in status itself and carry two values.
-    """
+    """Status/value diff logic for one row pair; err holds the exception type of a non-OK row."""
     old_status, new_status = old["status"], new["status"]
     old_err, new_err = old.get("err", ""), new.get("err", "")
     diffs: list[Diff] = []

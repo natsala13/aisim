@@ -13,7 +13,7 @@ review SGLang, TensorRT-LLM, or vLLM independently instead of combining all
 three in one change.
 
 The tracked agent workflow is
-[`aic-auto-collect`](../../../python/aisim/.claude/skills/aic-auto-collect/SKILL.md). This
+[`aisim-onboard-op-data-collect`](../../../.agents/skills/aisim-onboard-op-data-collect/SKILL.md). This
 document is the project source of truth; the skill turns it into an executable
 workflow.
 

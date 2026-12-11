@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import csv
+
 import pandas as pd
 import pytest
 from tools.support_matrix import support_matrix as support_matrix_module
-from tools.support_matrix.compare_support_matrix import check_csv_sanity, read_csv
 from tools.support_matrix.support_matrix import (
     STATUS_FAIL,
     STATUS_FRAMEWORK_INCOMPATIBLE,
@@ -18,7 +19,7 @@ from tools.support_matrix.support_matrix import (
     _image_workload_csv_values,
 )
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 
@@ -192,83 +193,6 @@ def test_declared_but_unimplemented_encoder_is_explicit_failure(monkeypatch, mod
         assert "aiconfigurator cli default" not in command
 
 
-def test_encoder_unsupported_row_persists_a_valid_preflight_replay_command(monkeypatch):
-    monkeypatch.setattr(
-        SupportMatrix,
-        "_run_mode",
-        staticmethod(lambda **_kwargs: pytest.fail("unsupported encoder must not run")),
-    )
-    _patch_constraints(monkeypatch)
-
-    statuses, errors, commands, _sources = SupportMatrix.run_single_test(
-        model="stepfun-ai/Step-3.7-Flash",
-        system="b200_sxm",
-        backend="vllm",
-        version="0.24.0",
-        modes_to_test=("agg",),
-        include_commands=True,
-    )
-    row = [
-        "stepfun-ai/Step-3.7-Flash",
-        "Step3p7FlashForCausalLM",
-        "b200_sxm",
-        "vllm",
-        "0.24.0",
-        "agg",
-        statuses["agg"],
-        errors["agg"],
-        commands["agg"],
-        "",
-        "",
-        "",
-        "",
-    ]
-
-    assert check_csv_sanity(SUPPORT_MATRIX_HEADER, [row]) == []
-
-
-@pytest.mark.parametrize(
-    ("status", "command", "expected_error"),
-    [
-        (
-            STATUS_FAIL,
-            "uv run aiconfigurator cli default --database-mode SILICON",
-            "must invoke tools/support_matrix/generate_support_matrix.py",
-        ),
-        (
-            "HW_INCOMPATIBLE",
-            (
-                "uv run python tools/support_matrix/generate_support_matrix.py "
-                "--model google/gemma-4-26B-A4B --system b200_sxm --backend vllm "
-                "--backend-version 0.24.0 --mode agg --no-save --expect-status FAIL "
-                "--expect-error-prefix ENCODER_UNSUPPORTED:"
-            ),
-            "ENCODER_UNSUPPORTED rows must use status FAIL",
-        ),
-    ],
-)
-def test_encoder_unsupported_row_requires_failure_preflight_contract(status, command, expected_error):
-    row = [
-        "google/gemma-4-26B-A4B",
-        "Gemma4ForConditionalGeneration",
-        "b200_sxm",
-        "vllm",
-        "0.24.0",
-        "agg",
-        status,
-        "ENCODER_UNSUPPORTED: no AIC encoder implementation",
-        command,
-        "",
-        "",
-        "",
-        "",
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any(expected_error in error for error in errors)
-
-
 def test_text_only_model_keeps_existing_workload_and_command(monkeypatch):
     calls = []
 
@@ -319,108 +243,11 @@ def test_image_workload_metadata_is_persisted_and_matches_command(tmp_path):
     output_file = tmp_path / "support.csv"
 
     SupportMatrix.__new__(SupportMatrix).save_results_to_csv([row], str(output_file))
-    header, rows = read_csv(str(output_file))
+    with output_file.open(newline="") as handle:
+        header, *rows = csv.reader(handle)
 
     assert header == SUPPORT_MATRIX_HEADER
     assert rows[0][10:13] == ["1024", "1024", "1"]
-    assert check_csv_sanity(header, rows) == []
-
-
-def test_image_command_without_persisted_workload_metadata_is_invalid():
-    row = [
-        "Qwen/Qwen3-VL-8B-Instruct",
-        "Qwen3VLForConditionalGeneration",
-        "b200_sxm",
-        "vllm",
-        "0.24.0",
-        "agg",
-        STATUS_PASS,
-        "",
-        (
-            "uv run aiconfigurator cli default --database-mode SILICON "
-            "--image-height 1024 --image-width 1024 --num-images 1"
-        ),
-        "silicon",
-        "",
-        "",
-        "",
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any("image arguments but image workload metadata is empty" in error for error in errors)
-
-
-def test_encoder_pass_without_command_or_metadata_evidence_is_invalid():
-    row = [
-        "Qwen/Qwen3-VL-8B-Instruct",
-        "Qwen3VLForConditionalGeneration",
-        "b200_sxm",
-        "vllm",
-        "0.24.0",
-        "agg",
-        STATUS_PASS,
-        "",
-        "uv run aiconfigurator cli default --database-mode SILICON",
-        "silicon",
-        "",
-        "",
-        "",
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any("encoder PASS requires persisted image workload metadata" in error for error in errors)
-
-
-def test_encoder_pass_with_noncanonical_image_workload_is_invalid():
-    row = [
-        "Qwen/Qwen3-VL-8B-Instruct",
-        "Qwen3VLForConditionalGeneration",
-        "b200_sxm",
-        "vllm",
-        "0.24.0",
-        "agg",
-        STATUS_PASS,
-        "",
-        (
-            "uv run aiconfigurator cli default --database-mode SILICON "
-            "--image-height 448 --image-width 448 --num-images 1"
-        ),
-        "silicon",
-        "448",
-        "448",
-        "1",
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any("must match the canonical encoder workload ('1024', '1024', '1')" in error for error in errors)
-
-
-def test_text_only_model_cannot_persist_image_workload_metadata():
-    row = [
-        "Qwen/Qwen3-8B",
-        "Qwen3ForCausalLM",
-        "b200_sxm",
-        "vllm",
-        "0.24.0",
-        "agg",
-        STATUS_PASS,
-        "",
-        (
-            "uv run aiconfigurator cli default --database-mode SILICON "
-            "--image-height 1024 --image-width 1024 --num-images 1"
-        ),
-        "silicon",
-        "1024",
-        "1024",
-        "1",
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any("model has no AIC encoder workload" in error for error in errors)
 
 
 @pytest.mark.parametrize("status", [STATUS_PASS, STATUS_FAIL])
@@ -490,67 +317,6 @@ def test_implemented_encoder_without_perf_data_is_a_framework_incompatible_prefl
         assert "--image-height" not in command
 
 
-def test_encoder_data_unavailable_row_persists_a_valid_preflight_replay_command(monkeypatch):
-    statuses, errors, commands, _sources = _run_without_encoder_perf_data(monkeypatch)
-    row = [
-        "Qwen/Qwen3-VL-8B-Instruct",
-        "Qwen3VLForConditionalGeneration",
-        "a100_sxm",
-        "trtllm",
-        "1.0.0",
-        "agg",
-        statuses["agg"],
-        errors["agg"],
-        commands["agg"],
-        "",
-        *_image_workload_csv_values("Qwen/Qwen3-VL-8B-Instruct"),
-    ]
-
-    assert check_csv_sanity(SUPPORT_MATRIX_HEADER, [row]) == []
-
-
-@pytest.mark.parametrize(
-    ("model", "architecture", "status", "expected_error"),
-    [
-        (
-            "Qwen/Qwen3-VL-8B-Instruct",
-            "Qwen3VLForConditionalGeneration",
-            STATUS_FAIL,
-            "ENCODER_DATA_UNAVAILABLE rows must use status FRAMEWORK_INCOMPATIBLE",
-        ),
-        (
-            "Qwen/Qwen3-8B",
-            "Qwen3ForCausalLM",
-            STATUS_FRAMEWORK_INCOMPATIBLE,
-            "requires a checkpoint with an implemented encoder",
-        ),
-    ],
-)
-def test_encoder_data_unavailable_row_requires_preflight_contract(model, architecture, status, expected_error):
-    command = (
-        f"uv run python tools/support_matrix/generate_support_matrix.py --model {model} "
-        "--system a100_sxm --backend trtllm --backend-version 1.0.0 --mode agg --max-workers 1 --no-save "
-        "--expect-status FRAMEWORK_INCOMPATIBLE --expect-error-prefix ENCODER_DATA_UNAVAILABLE:"
-    )
-    row = [
-        model,
-        architecture,
-        "a100_sxm",
-        "trtllm",
-        "1.0.0",
-        "agg",
-        status,
-        "ENCODER_DATA_UNAVAILABLE: a100_sxm/trtllm v1.0.0 has no encoder_attention perf data",
-        command,
-        "",
-        *_image_workload_csv_values(model),
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any(expected_error in error for error in errors)
-
-
 def test_hardware_incompatibility_takes_precedence_over_missing_encoder_perf_data(monkeypatch):
     monkeypatch.setattr(
         SupportMatrix,
@@ -576,52 +342,6 @@ def test_hardware_incompatibility_takes_precedence_over_missing_encoder_perf_dat
 
     assert statuses == {"agg": "HW_INCOMPATIBLE"}
     assert "no FP8 on this GPU" in errors["agg"]
-
-
-def test_encoder_data_unavailable_claim_on_a_system_with_encoder_data_is_rejected():
-    command = (
-        "uv run python tools/support_matrix/generate_support_matrix.py --model Qwen/Qwen3-VL-8B-Instruct "
-        "--system b200_sxm --backend vllm --backend-version 0.24.0 --mode agg --max-workers 1 --no-save "
-        "--expect-status FRAMEWORK_INCOMPATIBLE --expect-error-prefix ENCODER_DATA_UNAVAILABLE:"
-    )
-    row = [
-        "Qwen/Qwen3-VL-8B-Instruct",
-        "Qwen3VLForConditionalGeneration",
-        "b200_sxm",
-        "vllm",
-        "0.24.0",
-        "agg",
-        STATUS_FRAMEWORK_INCOMPATIBLE,
-        "ENCODER_DATA_UNAVAILABLE: b200_sxm/vllm v0.24.0 has no encoder_attention perf data",
-        command,
-        "",
-        *_image_workload_csv_values("Qwen/Qwen3-VL-8B-Instruct"),
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any("no encoder_attention perf data for its system/backend/version" in error for error in errors)
-
-
-def test_preflight_replay_command_must_not_carry_image_arguments(monkeypatch):
-    statuses, errors, commands, _sources = _run_without_encoder_perf_data(monkeypatch)
-    row = [
-        "Qwen/Qwen3-VL-8B-Instruct",
-        "Qwen3VLForConditionalGeneration",
-        "a100_sxm",
-        "trtllm",
-        "1.0.0",
-        "agg",
-        statuses["agg"],
-        errors["agg"],
-        commands["agg"] + " --image-height 512",
-        "",
-        *_image_workload_csv_values("Qwen/Qwen3-VL-8B-Instruct"),
-    ]
-
-    errors = check_csv_sanity(SUPPORT_MATRIX_HEADER, [row])
-
-    assert any("must not carry image arguments" in error for error in errors)
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")

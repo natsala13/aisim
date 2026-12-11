@@ -5,10 +5,20 @@
 
 from __future__ import annotations
 
+import copyreg
+
 from aisim import _runtime
 
 __all__ = tuple(sorted(name for name in dir(_runtime) if not name.startswith("_")))
 globals().update({name: getattr(_runtime, name) for name in __all__})
+
+
+def _reduce_operation(op):
+    return _runtime.op_from_spec_json, (op._spec_json(),)
+
+
+# Exact base-wrapped ops use their wire form. Subclasses keep their native pickle args.
+copyreg.pickle(_runtime.Operation, _reduce_operation)
 
 
 def __getattr__(name: str) -> object:

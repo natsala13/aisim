@@ -87,6 +87,7 @@ areas:
       - tests/test_aiperf_metrics.py
       - tests/fixtures/aiperf_0.13.0_request_metrics.json
       - tests/test_sglang_pd_replay.py
+      - tests/test_grouped_replay_benchmark_evidence.py
       - tests/test_traffic.py
       - tests/e2e/
   - label: mocker
@@ -115,6 +116,8 @@ areas:
       - tests/test_ci_workflow_contracts.py
       - tests/test_fast_ci_policy.py
       - tests/test_full_ci_fail_fast.py
+      - tests/test_pr_wheel_report.py
+      - tests/test_pr_wheel_manifest.py
       - tests/test_artifactory_wheel_handoff.py
       - tests/test_ci_qualification.py
       - tests/test_pages_site.py
@@ -129,6 +132,8 @@ areas:
       - tests/test_agentx_accuracy.py
       - tests/test_agentx_metrics.py
       - tests/test_agentx_inputs.py
+      - tests/test_agentx_cache_points.py
+      - tests/fixtures/agentx_cache/
       - tests/test_simulation_features.py
       - tests/test_agentx_curves.py
       - tests/test_benchmark_features.py
@@ -161,45 +166,71 @@ shared:
     owners: [forward-pass-engine, infra, maintainers]
   - glob: skills/
     owners: [maintainers]
-  - glob: .agents/skills/aisim-fpe-performance/
+  # Repository agent skills. Each .claude/skills/<name> symlink has the owners of
+  # .agents/skills/<name>/. The index routes to every skill.
+  - glob: .agents/skills/README.md
+    owners: [maintainers]
+  # The onboarding head holds the planning and GPU-job stages of the former aisim-benchmark skill.
+  - glob: .agents/skills/aisim-onboard/
+    owners: [forward-pass-engine, infra, maintainers]
+  - glob: .claude/skills/aisim-onboard
+    owners: [forward-pass-engine, infra, maintainers]
+  # Model code, collector code and op data keep the owners of python/aisim/, where that code lives.
+  - glob: .agents/skills/aisim-onboard-model-code/
     owners: [forward-pass-engine, maintainers]
-  - glob: .claude/skills/aisim-fpe-performance
+  - glob: .claude/skills/aisim-onboard-model-code
     owners: [forward-pass-engine, maintainers]
-  - glob: .agents/skills/aisim-replay-performance/
-    owners: [replay, mocker, maintainers]
-  - glob: .claude/skills/aisim-replay-performance
-    owners: [replay, mocker, maintainers]
-  - glob: .agents/skills/aisim-agentx-collect/
-    owners: [replay, forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-agentx-collect
-    owners: [replay, forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-cpu-overhead-collect/
+  - glob: .agents/skills/aisim-onboard-op-collector-code/
+    owners: [forward-pass-engine, maintainers]
+  - glob: .claude/skills/aisim-onboard-op-collector-code
+    owners: [forward-pass-engine, maintainers]
+  - glob: .agents/skills/aisim-onboard-op-data-collect/
+    owners: [forward-pass-engine, maintainers]
+  - glob: .claude/skills/aisim-onboard-op-data-collect
+    owners: [forward-pass-engine, maintainers]
+  # Replay prices the measured host CPU overhead: the FPE and replay owners.
+  - glob: .agents/skills/aisim-onboard-cpu-overhead-collect/
     owners: [forward-pass-engine, replay, maintainers]
-  - glob: .claude/skills/aisim-cpu-overhead-collect
+  - glob: .claude/skills/aisim-onboard-cpu-overhead-collect
     owners: [forward-pass-engine, replay, maintainers]
-  - glob: .agents/skills/aisim-agentx-gap-debug/
-    owners: [replay, forward-pass-engine, maintainers]
-  - glob: .claude/skills/aisim-agentx-gap-debug
-    owners: [replay, forward-pass-engine, maintainers]
-  - glob: .agents/skills/aisim-benchmark/
+  # Validation holds the evaluation stage of the former aisim-benchmark skill and the former
+  # aisim-agentx-collect skill: the owners of both.
+  - glob: .agents/skills/aisim-onboard-validate/
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .claude/skills/aisim-onboard-validate
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  # Gap and agentic campaign skills: the owners of the former aisim-benchmark skill and of the
+  # former aisim-agentx-gap-debug skill, whose AgentX checks the gap skills now hold.
+  - glob: .agents/skills/aisim-gaps-no-gpu/
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .claude/skills/aisim-gaps-no-gpu
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .agents/skills/aisim-gaps-with-gpu/
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .claude/skills/aisim-gaps-with-gpu
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .agents/skills/aisim-agentic-campaign-onboard/
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .claude/skills/aisim-agentic-campaign-onboard
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .agents/skills/aisim-agentic-campaign-gaps/
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: .claude/skills/aisim-agentic-campaign-gaps
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  # Host performance covers both FPE prediction and engine replay: the owners of both.
+  - glob: .agents/skills/aisim-dev-host-performance/
+    owners: [forward-pass-engine, replay, mocker, maintainers]
+  - glob: .claude/skills/aisim-dev-host-performance
+    owners: [forward-pass-engine, replay, mocker, maintainers]
+  # Former package-level skills keep the owners of python/aisim/.
+  - glob: .agents/skills/aisim-dev-replay-parity/
+    owners: [forward-pass-engine, maintainers]
+  - glob: .claude/skills/aisim-dev-replay-parity
+    owners: [forward-pass-engine, maintainers]
+  # Publication was a stage of the former aisim-benchmark skill.
+  - glob: .agents/skills/aisim-dev-publish-aisim-data/
     owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-plan/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-plan
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-collect/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-collect
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-evaluate/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-evaluate
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-publish/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-publish
+  - glob: .claude/skills/aisim-dev-publish-aisim-data
     owners: [forward-pass-engine, infra, maintainers]
   - glob: python/aisim/tools/simulation_perf_gate/
     owners: [replay, forward-pass-engine, infra, maintainers]
@@ -251,6 +282,10 @@ shared:
     owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_agentx_inputs.py
     owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: tests/test_agentx_cache_points.py
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: tests/fixtures/agentx_cache/
+    owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_simulation_features.py
     owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_agentx_curves.py
@@ -288,6 +323,10 @@ shared:
   - glob: examples/sweeper/
     owners: [sweeper, maintainers]
   - glob: tests/sweeper/
+    owners: [sweeper, maintainers]
+  - glob: tests/test_recommend_mtp.py
+    owners: [sweeper, maintainers]
+  - glob: tests/test_recommend_prefill_intervals.py
     owners: [sweeper, maintainers]
   - glob: crates/core/src/replay/
     owners: [replay, maintainers]
@@ -384,6 +423,8 @@ shared:
   - glob: tests/fixtures/aiperf_0.13.0_request_metrics.json
     owners: [replay, sweeper, maintainers]
   - glob: tests/test_sglang_pd_replay.py
+    owners: [replay, maintainers]
+  - glob: tests/test_grouped_replay_benchmark_evidence.py
     owners: [replay, maintainers]
   - glob: tests/test_traffic.py
     owners: [replay, maintainers]

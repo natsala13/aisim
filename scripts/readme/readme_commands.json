@@ -114,36 +114,6 @@
     "timeout": 180,
     "prediction": "aisim-dynamo-best-prediction/prediction.json"
   },
-  "legacy-cli": {
-    "profiles": [
-      "source",
-      "macos",
-      "development"
-    ],
-    "needs": [
-      "source-install"
-    ],
-    "timeout": 180,
-    "stdout_contains": [
-      "Aggregated Support:    NO",
-      "Disaggregated Support: NO",
-      "Naive Configuration Generated Successfully"
-    ]
-  },
-  "support-negative": {
-    "profiles": [
-      "source",
-      "macos",
-      "development"
-    ],
-    "needs": [
-      "source-install"
-    ],
-    "timeout": 180,
-    "stdout_contains": [
-      "NO"
-    ]
-  },
   "source-install": {
     "profiles": [
       "source",

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,7 @@ from aisim_core.sdk import (
 )
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
+from ..config.engine import SPECULATION_ADAPTER
 from ..estimator_readiness import unready_estimator_message
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SearchSpace
 from .deploy import _role_hardware_sku
@@ -27,34 +29,60 @@ class ForwardPassEstimatorResolutionError(ValueError):
     """A configured forward-pass estimator identity cannot be resolved exactly."""
 
 
-def resolve_systems_paths(configured: list[str] | None, *, require_directories: bool = True) -> tuple[str, ...]:
+def resolve_systems_paths(
+    configured: list[str] | None,
+    *,
+    require_directories: bool = True,
+    dataset_config: dict[str, Any] | None = None,
+) -> tuple[str, ...]:
     """Expand and validate request-scoped system roots without setting globals."""
 
-    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+    from aisim_core.sdk.rust_engine_step import _ensure_dataset, _resolve_forward_pass_systems_paths
+
+    if dataset_config is not None:
+        from aisim_core.data.ensure import pin_from_environment
+
+        pin = pin_from_environment()
+        # Hardware/version/capacity preflight precedes topology enumeration. An operation-data pin is already
+        # fully specified at that point; FPM pins need the complete candidate identity at best_available().
+        if pin is not None and pin.categories == ("op-latency",):
+            ensured = _ensure_dataset({**dataset_config, "systems_paths": request_systems_paths(configured)}, pin)
+            if ensured is not None:
+                configured = ensured.config["systems_paths"]
 
     return tuple(_resolve_forward_pass_systems_paths(tuple(configured or ()), require_directories=require_directories))
 
 
-def request_systems_paths(configured: list[str] | None) -> tuple[str, ...]:
-    """Roots for a forward-pass request: ``resolve_systems_paths`` plus a preserved explicit ``default``.
+def request_systems_paths(configured: list[str] | None, *, require_directories: bool = True) -> tuple[str, ...]:
+    """Request roots, preserving unset roots and an explicit ``default`` until dataset selection.
 
-    Unset roots and the literal ``default`` expand to the same default root, but only the literal token is a
+    Unset roots and the literal ``default`` eventually expand to the same default root, but only the literal token is a
     choice that outranks the source saved by ``aisim init``. The token is resolved again when the native
     configuration is built, so keeping it in the request only keeps that choice visible.
     """
 
+    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
     entries = tuple(configured or ())
-    resolved = resolve_systems_paths(configured)
     if not any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries):
-        return resolved
-    # Resolve each entry next to the token, never alone: a lone default-root path is read as an expansion of unset roots
-    # and swapped for AICONFIGURATOR_SYSTEMS_PATH, which would move it ahead of the explicit custom roots.
-    return tuple(
-        dict.fromkeys(
-            "default" if entry.strip().lower() == "default" else resolve_systems_paths([entry, "default"])[0]
-            for entry in entries
+        return tuple(
+            _resolve_forward_pass_systems_paths(entries, require_directories=require_directories, resolve_default=False)
         )
-    )
+
+    # Keep the token and normalize the other roots in place, never composing the default dataset: a pin selects its
+    # data from these request roots first. Each custom root stays where it was written; resolving one alone would
+    # read a default-root path as an expansion of unset roots and swap in AICONFIGURATOR_SYSTEMS_PATH.
+    def normalize(entry: object) -> str:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("systems_paths entries must be nonempty strings")
+        if entry.strip().lower() == "default":
+            return "default"
+        path = os.path.abspath(os.path.expanduser(entry))
+        if require_directories and not os.path.isdir(path):
+            raise ValueError(f"forward-pass systems path is not a directory: {path}")
+        return path
+
+    return tuple(dict.fromkeys(normalize(entry) for entry in entries))
 
 
 def resolve_afd_backend_version(
@@ -184,8 +212,8 @@ class ForwardPassEstimatorResolver:
             cp_size=cp_size if cp_size != 1 else None,
             nextn=int(nextn or 0),
             **{name: getattr(self._search_space, name) for name in ENGINE_MODEL_CONTROL_FIELDS},
-            speculation=self._search_space.speculation.cost_config()
-            if self._search_space.speculation is not None
+            speculation=SPECULATION_ADAPTER.validate_python(sample["speculation"]).cost_config()
+            if sample.get("speculation") is not None
             else None,
             kv_block_size=int(block_size),
             estimation_mode=controls.get("estimation_mode", self._search_space.estimation_mode),
@@ -206,7 +234,14 @@ class ForwardPassEstimatorResolver:
             fields.update(snapshot.saved_spellings(fields))
         return ForwardPassPerfModelConfig(**fields)
 
-    def _resolve(self, request: ForwardPassPerfModelConfig, role: str) -> ForwardPassEstimatorSpec:
+    def _resolve(
+        self,
+        request: ForwardPassPerfModelConfig,
+        role: str,
+        *,
+        warm_decode: bool = False,
+        max_model_len: int | None = None,
+    ) -> ForwardPassEstimatorSpec:
         # Bind an external file before caching so identical relative spellings
         # from different working directories cannot reuse another pair.
         interpolation = request.estimator_config.get("fpm_interpolation", {})
@@ -222,12 +257,20 @@ class ForwardPassEstimatorResolver:
                 from aisim_core.sdk.fpm_profile import _require_forward_pass_profile_memory
 
                 _require_forward_pass_profile_memory(request_payload)
-            cache_key = json.dumps(request_payload, sort_keys=True)
+            cache_key = json.dumps((request_payload, warm_decode, max_model_len), sort_keys=True)
             cached = self._resolved.get(cache_key)
             if cached is not None:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
             diagnostics = model.diagnostics()
+            if (
+                warm_decode
+                and request_payload.get("fpm_profile") is not None
+                and diagnostics.get("readiness") == "ready"
+            ):
+                model.validate_warm_decode_timing(
+                    max_model_len=max_model_len or request_payload["fpm_profile"]["context_length"]
+                )
         except Exception as exc:
             raise ForwardPassEstimatorResolutionError(
                 "Core cannot construct the exact forward-pass estimator for "
@@ -301,7 +344,14 @@ class ForwardPassEstimatorResolver:
             role for role in roles if ("aggregated" if role == "agg" else role) not in sample.get("afd_roles", {})
         )
         resolved = {
-            role: self._resolve(self._request(sample, role), role)
+            role: self._resolve(
+                self._request(sample, role),
+                role,
+                warm_decode=role == "decode" and bool(sample.get("decode_enable_prefix_caching")),
+                max_model_len=sample.get("decode_context_length") or sample.get("context_length")
+                if role == "decode"
+                else None,
+            )
             for role in roles
             if sample.get(f"{role}_timing_model") is None
         }

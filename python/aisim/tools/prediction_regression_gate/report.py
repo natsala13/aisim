@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare two prediction-regression-gate snapshots and produce the gate report.
 
-Inputs are two snapshot directories (see collect_static.py / run_tier2.py):
+Inputs are two snapshot directories (see collect_static.py):
 
-  <side>/<system>/<backend>/<version>.csv   tier-1 combos
-  <side>/tier2.csv                          tier-2 scheduling configs
+  <side>/<system>/<backend>/<version>.csv   one file per combo
+
+Only those combo files are read. Anything else in a snapshot directory is
+ignored, including the tier2.csv and silicon_accuracy.csv that a revision
+from before their retirement may still write.
 
 Outputs:
   <report-dir>/drift_report.csv   every difference, category-tagged
@@ -33,9 +36,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))  # make `tools.` importable when run as a script
 
-from tools.accuracy_tracking.run_silicon import SILICON_FILENAME
 from tools.prediction_regression_gate import compare
-from tools.prediction_regression_gate.run_tier2 import TIER2_FILENAME
 
 CATEGORY_ORDER = ("REGRESSION", "STATUS_CHANGE", "DRIFT", "GAIN", "ROWS_ADDED", "ROWS_REMOVED", "RELABELED")
 MAX_INLINE_DIFFS = 50
@@ -76,76 +77,7 @@ def compare_snapshots(old_dir: Path, new_dir: Path, rtol: float) -> list[compare
         )
     for relpath in sorted(old_combos & new_combos):
         results.append(compare.compare_combo(relpath, old_dir / relpath, new_dir / relpath, rtol=rtol))
-
-    old_tier2, new_tier2 = old_dir / TIER2_FILENAME, new_dir / TIER2_FILENAME
-    if old_tier2.exists() and new_tier2.exists():
-        results.append(compare.compare_tier2(old_tier2, new_tier2, rtol=rtol))
-    elif old_tier2.exists() or new_tier2.exists():
-        side = "new" if new_tier2.exists() else "old"
-        results.append(
-            compare.ComboResult(
-                "tier2",
-                diffs=[
-                    compare.Diff(
-                        "tier2",
-                        ("*",),
-                        "ROWS_ADDED" if side == "new" else "ROWS_REMOVED",
-                        f"tier2 snapshot only present on {side} side",
-                    )
-                ],
-            )
-        )
     return results
-
-
-def _load_silicon(path: Path) -> dict[str, dict]:
-    with path.open(newline="") as f:
-        return {row["id"]: row for row in csv.DictReader(f)}
-
-
-def _median_abs_err(rows: list[dict], field: str) -> float:
-    errs = sorted(abs(float(r[field])) for r in rows)
-    return errs[len(errs) // 2] if errs else 0.0
-
-
-def render_silicon_section(old_path: Path, new_path: Path) -> str | None:
-    """Accuracy-vs-silicon section (report-only; the nightly tracked metric)."""
-    if not new_path.exists():
-        return None
-    new = _load_silicon(new_path)
-    new_ok = [r for r in new.values() if r["status"] == "OK"]
-
-    lines = ["### Accuracy vs silicon (report-only)", ""]
-    lines.append(
-        f"- new: {len(new_ok)}/{len(new)} refs predicted; median |rel err| "
-        f"ttft {_median_abs_err(new_ok, 'ttft_rel_err'):.1%}, tpot {_median_abs_err(new_ok, 'tpot_rel_err'):.1%}"
-    )
-
-    old = _load_silicon(old_path) if old_path.exists() else {}
-    old_ok = [r for r in old.values() if r["status"] == "OK"]
-    if old:
-        lines.append(
-            f"- old: {len(old_ok)}/{len(old)} refs predicted; median |rel err| "
-            f"ttft {_median_abs_err(old_ok, 'ttft_rel_err'):.1%}, tpot {_median_abs_err(old_ok, 'tpot_rel_err'):.1%}"
-        )
-        moved = []
-        for ref_id in sorted(new.keys() & old.keys()):
-            o, n = old[ref_id], new[ref_id]
-            if o["status"] != n["status"]:
-                moved.append(f"`{ref_id}`: {o['status']} -> {n['status']}")
-                continue
-            if n["status"] != "OK":
-                continue
-            for metric in ("ttft_rel_err", "tpot_rel_err"):
-                if abs(float(n[metric]) - float(o[metric])) > 1e-6:
-                    moved.append(f"`{ref_id}`: {metric} {float(o[metric]):+.1%} -> {float(n[metric]):+.1%}")
-        if moved:
-            lines.append(f"- accuracy moved on {len(moved)} point(s):")
-            lines.extend(f"  - {entry}" for entry in moved[:MAX_INLINE_DIFFS])
-        else:
-            lines.append("- no accuracy movement vs old side")
-    lines.append("")
-    return "\n".join(lines)
 
 
 def render_markdown(results: list[compare.ComboResult], blocking: list[compare.Diff]) -> str:
@@ -230,9 +162,6 @@ def main() -> int:
 
     compare.write_report(results, args.report_dir / "drift_report.csv")
     summary = render_markdown(results, blocking)
-    silicon_section = render_silicon_section(args.old / SILICON_FILENAME, args.new / SILICON_FILENAME)
-    if silicon_section:
-        summary = f"{summary}\n\n{silicon_section}"
     summary_path.write_text(summary + "\n")
     print(summary)
 

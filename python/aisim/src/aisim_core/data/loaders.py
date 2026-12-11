@@ -358,6 +358,8 @@ class FpmLoader(Loader):
 
         try:
             declared = read_library_metadata(sidecar_file)
+            if library.artifact_schema != f"aic_fpm_forward_perf/v{declared['schema_version']}":
+                raise FpmContractError("FPM manifest library schema differs from the sidecar schema_version")
             models = check_library_model(declared, library_file, identity.model)
         except FpmContractError as exc:
             raise LoaderError(str(exc)) from exc

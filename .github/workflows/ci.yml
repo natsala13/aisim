@@ -155,7 +155,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Resolve the trusted change set
@@ -260,7 +260,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Verify the standalone workflow and every Fast CI job
@@ -291,7 +291,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Download the pinned op-latency dataset once for this run
@@ -305,7 +305,7 @@ jobs:
             echo "::warning::The download with the read token failed; retrying anonymously"
             env -u HF_TOKEN python scripts/ci/op_latency_handoff.py pack --output "${archive}"
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: op-latency-data
           path: ${{ runner.temp }}/op-latency-data.tar
@@ -480,7 +480,9 @@ jobs:
       - run: cargo test --manifest-path crates/tests/public-api/Cargo.toml
 
   application-wheel:
-    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') }}
     name: Application Wheel (${{ matrix.arch }})
     needs: [fast-ci, select-full-ci, application-test-wheel, python-compliance]
     if: >-
@@ -507,7 +509,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
@@ -683,7 +685,9 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   application-test-wheel:
-    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/pull-request/') }}
     name: Application Test Wheel (${{ matrix.arch }})
     needs: [fast-ci, select-full-ci]
     if: ${{ needs.select-full-ci.outputs.application_test_wheel == 'true' }}
@@ -725,13 +729,14 @@ jobs:
             --wheel application-test-dist/*.whl \
             --output-dir "${RUNNER_TEMP}/bundled-configs-application"
       - name: Preserve wheel configuration inventory
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundled-configs-application-${{ matrix.arch }}
           # Reports are root files; extracted payloads live in files/.
           path: ${{ runner.temp }}/bundled-configs-application/*.*
           if-no-files-found: error
-      - uses: ./.github/actions/wheel-storage
+      - name: Stage AISim test wheel
+        uses: ./.github/actions/wheel-storage
         with:
           scope: ${{ needs.select-full-ci.outputs.pr-number != '' && 'pr' || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'official' || 'preview') }}
           pr-number: ${{ needs.select-full-ci.outputs.pr-number }}
@@ -745,7 +750,9 @@ jobs:
           token: ${{ secrets.ARTIFACTORY_TOKEN }}
 
   application-tests:
-    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') }}
     name: Application Tests (${{ matrix.arch }}, ${{ matrix.shard.suite }}, ${{ matrix.shard.group }})
     needs: [fast-ci, select-full-ci, application-test-wheel, op-latency-data]
     if: ${{ needs.select-full-ci.outputs.application_tests == 'true' }}
@@ -762,7 +769,6 @@ jobs:
           - {suite: unit, group: 3, groups: 4}
           - {suite: unit, group: 4, groups: 4}
           - {suite: integration-build, group: 1, groups: 1}
-          - {suite: cli-build, group: 1, groups: 1}
     runs-on: prod-aisim-default-${{ matrix.arch }}-v1
     timeout-minutes: 15
     container:
@@ -777,7 +783,7 @@ jobs:
           # ordered this way because `&& 0 || 1` always yields 1 (0 is falsy).
           fetch-depth: ${{ matrix.shard.suite != 'contracts' && 1 || 0 }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: ./.github/actions/wheel-storage
@@ -824,7 +830,6 @@ jobs:
           python -m pytest -q \
             python/aisim/tests/unit/cli/test_aisim_compatibility.py \
             python/aisim/tests/cross_package
-          aiconfigurator version
           python -m pytest -q -c pytest.ini tests -n 4 \
             --ignore=tests/test_ci_workflow_contracts.py
       - name: Run unit tests
@@ -839,29 +844,13 @@ jobs:
         working-directory: python/aisim
       - name: Upload collected test assignments
         if: always() && matrix.shard.suite == 'contracts'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: application-test-inventory-${{ matrix.arch }}
           path: application-test-inventory.json
           if-no-files-found: error
-      - name: Run recommendation E2E without parallel resource contention
-        if: matrix.shard.suite == 'cli-build' && matrix.shard.group == 1
-        run: python -m pytest -q tests/e2e/cli/test_cli_recommend.py --timeout=180
-        working-directory: python/aisim
       # A leg's later suites still run and report after an earlier one fails;
       # they skip when the installation failed or the job was cancelled.
-      - name: Run remaining CLI build tests
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard.suite == 'cli-build' }}
-        run: >-
-          python -m pytest -q
-          tests/e2e/cli
-          -m build
-          --ignore=tests/e2e/cli/test_cli_recommend.py
-          --splits ${{ matrix.shard.groups }} --group ${{ matrix.shard.group }}
-          --splitting-algorithm least_duration
-          -n 4
-          --timeout=180
-        working-directory: python/aisim
       - name: Run migrated integration tests against the installed wheel
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard.suite == 'integration-build' }}
         run: >-
@@ -909,7 +898,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -937,7 +926,7 @@ jobs:
               --inventory "${RUNNER_TEMP}/license-inventories/base/python/amd64-3.12.csv" \
               --inventory-only
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-python-inventories
           path: ${{ runner.temp }}/license-inventories/
@@ -971,7 +960,7 @@ jobs:
           cargo metadata --locked --all-features --format-version 1 \
             --manifest-path license-baseline-source/Cargo.toml \
             > "${RUNNER_TEMP}/license-inventories/base/cargo-metadata.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-crate-inventories
           path: ${{ runner.temp }}/license-inventories/
@@ -989,7 +978,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1005,7 +994,7 @@ jobs:
           python scripts/ci/generate_license_evidence.py "${RUNNER_TEMP}/license-inventories/head" \
             --base-dir "${RUNNER_TEMP}/license-inventories/base" \
             --source-sha "${SOURCE_SHA}" --base-sha "${BASE_SHA}" --source-ref "${GITHUB_REF}"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: license-artifacts
           path: |
@@ -1081,7 +1070,7 @@ jobs:
       - name: Check native prediction numerical sentinels
         run: |
           python scripts/prediction_regression/check_prediction_numerics.py --output numerical-sentinels.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: native-prediction-numerics
@@ -1090,7 +1079,9 @@ jobs:
 
 
   release-artifact-contract:
-    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') }}
     name: Release Artifact Contract (${{ matrix.arch }})
     needs: [fast-ci, select-full-ci, application-test-wheel]
     if: ${{ needs.select-full-ci.outputs.release_artifact_contract == 'true' }}
@@ -1148,7 +1139,6 @@ jobs:
           forbidden = {'aisim-core', 'aisimulate-core', 'aiconfigurator', 'aiconfigurator-core'};
           assert installed.isdisjoint(forbidden), installed & forbidden"
       - run: release-smoke/bin/aisim --help
-      - run: release-smoke/bin/aiconfigurator version
 
   readme-commands:
     needs: [verify-target, select-full-ci, fast-ci, op-latency-data]
@@ -1156,11 +1146,6 @@ jobs:
     uses: ./.github/workflows/readme-checks.yml
     permissions:
       contents: read
-      actions: read
-    secrets:
-      ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
-    with:
-      pr_number: ${{ needs.select-full-ci.outputs.pr-number }}
 
   readiness:
     name: Full CI Success

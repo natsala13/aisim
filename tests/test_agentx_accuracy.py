@@ -9,6 +9,7 @@ import os
 import posixpath
 import sys
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from scripts.e2e_accuracy.agentx_contract import (
 )
 from scripts.e2e_accuracy.run_agentx_accuracy import artifact, normalize_native
 from scripts.pages.agentx_pages import unpack, validate_bundle
+from scripts.release import package_identity
 
 
 @pytest.fixture(autouse=True)
@@ -201,6 +203,86 @@ def test_macro_points_micro_requests_and_no_error_of_means():
     assert combined["coverage"]["measured"] == 4
 
 
+@pytest.mark.parametrize("namespace", ["aisim", "aisimulate"])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_predict_completes_without_the_legacy_sdk_alias(tmp_path, monkeypatch, namespace, pinned):
+    """Exercise the worker and real namespace resolver with only the canonical database module available."""
+    version = "0.31.0"
+    config = {"engine": {"backend": "vllm", "hardware": "b300_sxm"}, "op_data_probe": None}
+    if pinned:
+        config["prediction_database_version"] = version
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(config))
+    output = tmp_path / "replay"
+    output.mkdir()
+    events = []
+
+    @dataclass
+    class Spec:
+        backend_deployment: dict
+
+    def latest(*, system, backend):
+        assert not pinned, "A reviewed pin must not query the current database slot"
+        assert (system, backend) == ("b300_sxm", "vllm")
+        events.append("database")
+        return version
+
+    def parse(value):
+        assert value == {"engine": {**config["engine"], "backend_version": version}}
+        return SimpleNamespace(engine=SimpleNamespace(**value["engine"]), model_dump=lambda **_: value)
+
+    native = {"telemetry": {"requests": []}}
+
+    def replay(spec, output_requirements):
+        assert spec.backend_deployment == {"backend_version": version}
+        assert output_requirements == {
+            "include_raw_report": True,
+            "capture_per_request": True,
+            "capture_telemetry": True,
+        }
+        events.append("replay")
+        return SimpleNamespace(metadata={"native_report": native})
+
+    runner = SimpleNamespace(run=replay, close=lambda: events.append("close"))
+    modules = {
+        namespace: SimpleNamespace(
+            ReplayOutputRequirements=lambda **kwargs: kwargs,
+            CorePredictionConfig=SimpleNamespace(model_validate=parse),
+            EngineReplayRunnerFactory=lambda: SimpleNamespace(
+                capabilities=lambda: SimpleNamespace(require_compatible=lambda _: None), create=lambda **_: runner
+            ),
+        ),
+        namespace + ".compiler": SimpleNamespace(
+            prediction_to_replay_spec=lambda parsed: Spec({"backend_version": parsed.engine.backend_version})
+        ),
+        namespace + "_core.sdk.perf_database": SimpleNamespace(get_latest_database_version=latest),
+        namespace + ".replay.dashboard": SimpleNamespace(build_replay_dashboard_data=lambda *a, **k: {"fixture": True}),
+    }
+    imported = []
+    original_import = package_identity.importlib.import_module
+
+    def import_module(name, *args, **kwargs):
+        if name.split(".")[0] not in {"aisim", "aisim_core", "aisimulate", "aisimulate_core"}:
+            return original_import(name, *args, **kwargs)
+        imported.append(name)
+        if name in modules:
+            return modules[name]
+        root = name.split(".")[0]
+        raise ModuleNotFoundError(name, name=root if root not in modules else name)
+
+    monkeypatch.setattr(package_identity.importlib, "import_module", import_module)
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    result = agentx_predict.predict(path, output)
+    assert result["outcome"] == "completed"
+    assert result["prediction_backend_version"] == version
+    assert events == (["database"] if not pinned else []) + ["replay", "close"]
+    assert namespace + "_core.sdk.perf_database" in imported
+    assert not any(name in imported for name in ("aisim.sdk.perf_database", "aisimulate.sdk.perf_database"))
+    assert json.loads((output / "native.json").read_text()) == native
+    assert json.loads((output / "dashboard.json").read_text()) == {"fixture": True}
+    assert json.loads((output / "resolved-config.json").read_text())["engine"]["backend_version"] == version
+
+
 @pytest.mark.parametrize("backend,version", [("sglang", "0.5.21"), ("vllm", "0.31.0")])
 def test_reviewed_database_pin_overrides_current_slot_and_never_borrows_data(tmp_path, monkeypatch, backend, version):
     config = tmp_path / "config.json"
@@ -237,7 +319,7 @@ def test_reviewed_database_pin_overrides_current_slot_and_never_borrows_data(tmp
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda value: value),
         # No get_latest_database_version: the reviewed pin must take precedence.
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         # The predictor reads operation data from the default systems root; point it at the fixture
         # instead of downloading the pinned dataset.
@@ -323,7 +405,7 @@ def test_measured_cpu_overhead_needs_the_stated_serving_host_cpu(tmp_path, monke
         ),
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=compile_spec),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
     }
@@ -334,6 +416,220 @@ def test_measured_cpu_overhead_needs_the_stated_serving_host_cpu(tmp_path, monke
     assert "serving_host_cpu" not in parsed
     # The SKU alone never implies a host CPU: without a stated one, nothing is measured in.
     assert (endpoint, cpu) == ((None, None) if host_cpu is None else ("chat", host_cpu))
+
+
+def stubbed_host_cost_predict(tmp_path, monkeypatch, *, compiled, engine=None, lookup_parameter=True):
+    """Run ``predict`` with a host CPU stated, on a stub wheel whose compiler returns ``compiled`` as the deployment."""
+    config = {
+        "engine": {"backend": "vllm", "hardware": "b300_sxm", **(engine or {})},
+        "serving_host_cpu": "Intel(R) Xeon(R) Platinum 8559C",
+        "prediction_database_version": "0.31.0",
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    data = tmp_path / "systems/data/b300_sxm/attention/vllm/0.31.0/context_attention_perf.parquet"
+    data.parent.mkdir(parents=True)
+    data.write_bytes(b"fixture data")
+
+    def with_lookup(value, cpu_overhead_endpoint=None, cpu_overhead_host_cpu=None):
+        return {"backend_deployment": compiled}
+
+    def without_lookup(value):
+        return {"backend_deployment": compiled}
+
+    native = {"telemetry": {"requests": []}}
+    runner = SimpleNamespace(run=lambda spec, output_requirements: SimpleNamespace(metadata={"native_report": native}))
+    runner.close = lambda: None
+    modules = {
+        "aisim": SimpleNamespace(
+            ReplayOutputRequirements=lambda **kwargs: kwargs,
+            CorePredictionConfig=SimpleNamespace(
+                model_validate=lambda value: SimpleNamespace(model_dump=lambda **_: value)
+            ),
+            EngineReplayRunnerFactory=lambda: SimpleNamespace(
+                capabilities=lambda: SimpleNamespace(require_compatible=lambda _: None), create=lambda worker_id: runner
+            ),
+        ),
+        "aisim_core": SimpleNamespace(),
+        "aisim.compiler": SimpleNamespace(
+            prediction_to_replay_spec=with_lookup if lookup_parameter else without_lookup
+        ),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
+        "aisim.replay.dashboard": SimpleNamespace(build_replay_dashboard_data=lambda *a, **k: {}),
+        "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
+    }
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", modules.__getitem__)
+    monkeypatch.setattr(agentx_predict, "asdict", lambda value: value)
+    return agentx_predict.predict(path, tmp_path)
+
+
+TOKENIZATION = {"workers": 6, "base_ms": 0.0, "per_input_token_ms": 0.0014}
+EXTRA = {"base_ms": 6.2, "per_input_token_ms": 0.0002}
+
+
+def test_a_stated_host_cpu_with_a_measured_deployment_records_the_host_cost_the_replay_used(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path, monkeypatch, compiled={"tokenization": TOKENIZATION, "extra_cpu_overhead": EXTRA}
+    )
+    assert result["outcome"] == "completed"
+    assert result["host_cost"] == {
+        "serving_host_cpu": "Intel(R) Xeon(R) Platinum 8559C",
+        "from_lookup": ["tokenization", "extra_cpu_overhead"],
+        "tokenization": TOKENIZATION,
+        "extra_cpu_overhead": EXTRA,
+    }
+
+
+def test_a_stated_host_cpu_the_lookup_cannot_match_is_unsupported_not_scored_without_host_cost(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path, monkeypatch, compiled={"tokenization": None, "extra_cpu_overhead": None}
+    )
+    assert result["outcome"] == "unsupported" and result["reason"] == "host_cost_unavailable"
+    assert "host_cost" not in result
+
+
+def test_a_stated_host_cpu_is_not_silently_dropped_by_a_wheel_without_the_lookup(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path,
+        monkeypatch,
+        compiled={"tokenization": TOKENIZATION, "extra_cpu_overhead": None},
+        lookup_parameter=False,
+    )
+    assert result["outcome"] == "unsupported" and result["reason"] == "host_cost_lookup_unavailable"
+
+
+def test_a_caller_set_tokenization_wins_over_the_lookup_and_is_not_reported_as_looked_up(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path,
+        monkeypatch,
+        compiled={"tokenization": TOKENIZATION, "extra_cpu_overhead": None},
+        engine={"tokenization": {"workers": 6, "base_ms": 0.0, "per_input_token_us": 1.4}},
+    )
+    assert result["outcome"] == "completed" and result["host_cost"]["from_lookup"] == []
+
+
+@pytest.fixture
+def synthetic_host_cost(tmp_path, monkeypatch):
+    """A local SGLang host-cost dataset with synthetic, exactly linear timings; no serving measurements."""
+    pytest.importorskip("aisim._runtime")
+    from aisim_core.data import DatasetIndex, Manifest
+    from aisim_core.data.host_cost import register_entries, write_entry, write_unqueued_entry
+
+    cpu, model = "fixture CPU", "Qwen/Qwen3-0.6B"
+    root, run = tmp_path / "host-cost", tmp_path / "host-run"
+    (root / "catalog").mkdir(parents=True)
+    (root / "catalog/dataset.json").write_text(
+        DatasetIndex(
+            schema_version="aisim-dataset-index/v1", dataset_id="test/host-cost", categories={}
+        ).model_dump_json(by_alias=True)
+    )
+    run.mkdir()
+    (run / "environment.json").write_text(
+        json.dumps(
+            {
+                "framework": "sglang",
+                "framework_version": "0.5.23",
+                "tokenizer_key": "qwen3",
+                "model": model,
+                "tokenizer_class": "Tokenizer",
+                "tokenizer_is_fast": True,
+                "tokenizer_workers": 6,
+                "host": {"cpu_model": cpu, "cpu_threads": 24},
+            }
+        )
+    )
+    (run / "rows.jsonl").write_text(
+        "".join(
+            json.dumps(
+                {
+                    "request": i,
+                    "tokens": i * 1000,
+                    "body_kb": 1.0,
+                    "json_ms": 0.0,
+                    "validate_ms": 0.0,
+                    "template_ms": 0.0,
+                    "encode_ms": i * 1.4,
+                }
+            )
+            + "\n"
+            for i in range(1, 61)
+        )
+    )
+    tokenizer = write_entry(root, run, system="b300_sxm", model=model, gpu_time=None)
+    unqueued = write_unqueued_entry(
+        root,
+        framework="sglang",
+        version="0.5.23",
+        system="b300_sxm",
+        endpoint="chat",
+        model=model,
+        runs=[{"run": "synthetic", "base_ms": 6.2, "total_per_input_token_us": 1.6}],
+        tokenizer_manifest=Manifest.model_validate_json((root / tokenizer).read_bytes()),
+        method={"measure": "synthetic test fixture"},
+    )
+    register_entries(root, [tokenizer, unqueued])
+    monkeypatch.setenv("AISIM_HOST_COST_LOCAL", str(root))
+    return cpu, model
+
+
+@pytest.mark.parametrize("case", ["matched", "unmatched_cpu", "explicit", "jitter_only"])
+def test_predict_compiles_and_reports_real_sglang_host_cost(tmp_path, monkeypatch, synthetic_host_cost, case):
+    import aisim
+    from aisim.replay import dashboard
+
+    cpu, model = synthetic_host_cost
+    engine = {
+        "model": model,
+        "hardware": "b300_sxm",
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "workers": {"aggregated": {"timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}}},
+    }
+    if case == "explicit":
+        engine["tokenization"] = {"workers": 2, "base_ms": 3, "per_input_token_us": 4}
+    if case == "jitter_only":
+        engine["extra_cpu_overhead"] = {"jitter_ms": 2.0}
+    if case == "unmatched_cpu":
+        cpu = "another CPU"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {"engine": engine, "serving_host_cpu": cpu, "prediction_database_version": "0.5.23", "op_data_probe": None}
+        )
+    )
+    native = {"telemetry": {"requests": []}}
+    runner = SimpleNamespace(
+        run=lambda spec, output_requirements: SimpleNamespace(metadata={"native_report": native}), close=lambda: None
+    )
+    monkeypatch.setattr(
+        aisim,
+        "EngineReplayRunnerFactory",
+        lambda: SimpleNamespace(
+            capabilities=lambda: SimpleNamespace(require_compatible=lambda _: None), create=lambda worker_id: runner
+        ),
+    )
+    monkeypatch.setattr(dashboard, "build_replay_dashboard_data", lambda *a, **k: {})
+    result = agentx_predict.predict(config, tmp_path)
+    compiled = json.loads((tmp_path / "compiled-replay.json").read_text())["backend_deployment"]
+    if case == "unmatched_cpu":
+        assert (result["outcome"], result["reason"]) == ("unsupported", "host_cost_unavailable")
+        assert compiled["tokenization"] is None and compiled["extra_cpu_overhead"] is None
+        assert "host_cost" not in result
+    else:
+        expected_tokenization = (
+            {"workers": 2, "base_ms": 3, "per_input_token_ms": 0.004} if case == "explicit" else TOKENIZATION
+        )
+        expected_extra = {**EXTRA, "jitter_ms": 2.0} if case == "jitter_only" else EXTRA
+        assert result["outcome"] == "completed"
+        assert compiled["tokenization"] == pytest.approx(expected_tokenization)
+        assert compiled["extra_cpu_overhead"] == pytest.approx(expected_extra)
+        assert result["host_cost"] == {
+            "serving_host_cpu": cpu,
+            "from_lookup": ["extra_cpu_overhead"] if case == "explicit" else ["tokenization", "extra_cpu_overhead"],
+            "tokenization": compiled["tokenization"],
+            "extra_cpu_overhead": compiled["extra_cpu_overhead"],
+        }
 
 
 @pytest.mark.parametrize("missing", ["utils", "common", "lookup"])
@@ -350,7 +646,7 @@ def test_optional_wheel_feature_capabilities_report_unsupported(tmp_path, monkey
         "aisim": api,
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda _: {}),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.sdk.utils": SimpleNamespace()
         if missing == "lookup"
@@ -877,6 +1173,81 @@ def test_a_campaign_with_a_stated_serving_cpu_qualifies(tmp_path, monkeypatch):
         run_agentx_accuracy.qualify(Namespace(**{**vars(args), "shard_count": 2, "output": tmp_path / "mixed"}))
 
 
+def test_a_published_campaign_identifies_a_wheel_without_the_legacy_api(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from scripts.e2e_accuracy import run_agentx_accuracy, run_e2e_accuracy
+
+    # AgentX is replay only: the evaluated wheel needs the runtime, not the legacy CLI.
+    members = {"aisim/_runtime.py": b"runtime", "aisim/runner.py": b"runner", "aisim_core/__init__.py": b"core"}
+    installed = tmp_path / "site-packages"
+    wheel = tmp_path / "aisim-test.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+            (installed / name).parent.mkdir(parents=True, exist_ok=True)
+            (installed / name).write_bytes(content)
+    distribution = SimpleNamespace(
+        locate_file=lambda name: installed / name, version="test", files=list(members), metadata={"Name": "aisim"}
+    )
+    monkeypatch.setattr(run_e2e_accuracy, "installed_distribution", lambda: distribution)
+    original_import = run_e2e_accuracy.importlib.import_module
+    imported = []
+
+    def import_from_wheel(name, *args, **kwargs):
+        if name.split(".")[0] != "aisim":
+            return original_import(name, *args, **kwargs)
+        imported.append(name)
+        return SimpleNamespace(__file__=str(installed / (name.replace(".", "/") + ".py")))
+
+    monkeypatch.setattr(run_e2e_accuracy.importlib, "import_module", import_from_wheel)
+    assert run_e2e_accuracy.wheel_identity(wheel)["baseline_api"] is None
+
+    run = current(result())
+    run["simulation_features"] = simulation_record()
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    silicon_inputs(inputs, run)
+    monkeypatch.setattr(run_agentx_accuracy, "run_one", lambda *args: run)
+    monkeypatch.setattr(run_agentx_accuracy, "learned_supported", lambda: False)
+    wheel_sha256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    args = {
+        "inputs": inputs,
+        "output": tmp_path / "shards",
+        "shard_count": 1,
+        "shard_index": 0,
+        "point_timeout": 1,
+        "branch": "main",
+        "commit": "a" * 40,
+        "revision": "b" * 40,
+        "wheel": wheel,
+        "wheel_sha256": wheel_sha256,
+        "run_id": "123",
+        "run_attempt": 1,
+        "preview": False,
+        "learned_workdir": None,
+        "serving_host_cpu": None,
+    }
+    imported.clear()
+    # Missing installation metadata must fail qualification before any shard output is created.
+    distribution.files = None
+    with pytest.raises(ValueError, match="does not record its files"):
+        run_agentx_accuracy.campaign(Namespace(**args))
+    assert not args["output"].exists()
+    distribution.files = list(members)
+    run_agentx_accuracy.campaign(Namespace(**args))
+    assert imported == ["aisim._runtime", "aisim.runner"]
+    shard = json.loads((args["output"] / "shard-0.json").read_text())
+    assert shard["snapshot"]["wheel_sha256"] == wheel_sha256
+    assert [item["id"] for item in shard["runs"]] == [run["id"]]
+    # The identity check itself is unchanged: another wheel or a tampered runtime is refused.
+    with pytest.raises(ValueError, match="differs from the evaluated wheel"):
+        run_agentx_accuracy.campaign(Namespace(**{**args, "wheel_sha256": "c" * 64}))
+    (installed / "aisim/runner.py").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="differs from qualified wheel"):
+        run_agentx_accuracy.campaign(Namespace(**args))
+
+
 @pytest.mark.parametrize(
     "problem",
     [
@@ -1187,3 +1558,86 @@ def test_publisher_requires_successful_trusted_job_and_exact_driver(
             zipped.writestr(name, content)
     with pytest.raises(ValueError, match="checksum"):
         publisher.prepare(tmp_path, tmp_path / "corrupt")
+
+
+def predict_modules(tmp_path):
+    api = SimpleNamespace(
+        ReplayOutputRequirements=lambda **kwargs: kwargs,
+        CorePredictionConfig=SimpleNamespace(model_validate=lambda value: value),
+        EngineReplayRunnerFactory=lambda: SimpleNamespace(
+            capabilities=lambda: SimpleNamespace(
+                require_compatible=lambda spec: (_ for _ in ()).throw(NotImplementedError("stub capability"))
+            )
+        ),
+    )
+    return {
+        "aisim": api,
+        "aisim_core": SimpleNamespace(),
+        "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda value: value),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
+        "aisim.replay.dashboard": SimpleNamespace(),
+        "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
+    }
+
+
+def probe_config(tmp_path, **extra):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "engine": {"backend": "sglang", "backend_version": "measured", "hardware": "h200_sxm"},
+                "prediction_database_version": "0.5.23",
+                **extra,
+            }
+        )
+    )
+    return path
+
+
+def test_the_default_operation_data_probe_stays_the_reviewed_b300_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    config = probe_config(tmp_path)
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "database_unavailable"
+    # A table for the config's own hardware does not satisfy the default probe.
+    own = tmp_path / "systems/data/h200_sxm/sparse_attention/sglang/0.5.23/dsa_generation_module_perf.parquet"
+    own.parent.mkdir(parents=True)
+    own.write_bytes(b"h200 table")
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "database_unavailable"
+    reviewed = tmp_path / "systems/data/b300_sxm/sparse_attention/sglang/0.5.23/dsa_generation_module_perf.parquet"
+    reviewed.parent.mkdir(parents=True)
+    reviewed.write_bytes(b"b300 table")
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "replay_capability_unavailable"
+
+
+def test_a_null_probe_leaves_missing_operation_data_to_the_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    outcome = agentx_predict.predict(probe_config(tmp_path, op_data_probe=None), tmp_path)
+    assert outcome["reason"] == "replay_capability_unavailable"  # past the data check, stopped by the stub capability
+
+
+def test_a_named_probe_must_exist_before_the_replay_starts(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    config = probe_config(tmp_path, op_data_probe="{hardware}/gemm/sglang/{version}/gemm_perf.parquet")
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "database_unavailable"
+    table = tmp_path / "systems/data/h200_sxm/gemm/sglang/0.5.23/gemm_perf.parquet"
+    table.parent.mkdir(parents=True)
+    table.write_bytes(b"fixture table")
+    assert (
+        agentx_predict.predict(
+            probe_config(tmp_path, op_data_probe="{hardware}/gemm/sglang/{version}/gemm_perf.parquet"), tmp_path
+        )["reason"]
+        == "replay_capability_unavailable"
+    )
+
+
+@pytest.mark.parametrize(
+    "probe", ["{hardware}/x/{", "{hw}/a", 5, "", "/etc/passwd", "../x/{version}", "a/../b", "a\\b/{version}", ["a"]]
+)
+def test_an_invalid_probe_template_is_refused_with_an_explicit_message(tmp_path, monkeypatch, probe):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    with pytest.raises(ValueError, match="relative path template"):
+        agentx_predict.predict(probe_config(tmp_path, op_data_probe=probe), tmp_path)

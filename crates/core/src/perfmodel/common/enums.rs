@@ -3,7 +3,7 @@
 
 //! Backend, database-mode, quant-mode, model-family, and perf-data-filename
 //! enums plus the `QuantMapping` payload shared by the quant-mode enums.
-//! Mirrors the enum surface of `src/aisim/sdk/common.py`.
+//! Mirrors the enum surface of `src/aisim_core/sdk/common.py`.
 //!
 //! HF-architecture-to-family routing lives in `models/registry.rs`, not
 //! here, because it carries AIC-specific lookup tables that depend on
@@ -579,6 +579,7 @@ pub enum ModelFamily {
     Qwen3VlMoe,
     DeepSeekV41,
     Glm53Flash,
+    NemotronShortcut,
 }
 
 impl ModelFamily {
@@ -597,6 +598,7 @@ impl ModelFamily {
             Self::KimiK25 => "KIMIK25",
             Self::NemotronNas => "NEMOTRONNAS",
             Self::NemotronH => "NEMOTRONH",
+            Self::NemotronShortcut => "NEMOTRONSHORTCUT",
             Self::HybridMoe => "HYBRIDMOE",
             Self::Qwen35 => "QWEN35",
             Self::Gemma4Mix => "GEMMA4MIX",
@@ -815,6 +817,7 @@ mod tests {
         assert_eq!(ModelFamily::Qwen3VlMoe.as_str(), "QWEN3VL_MOE");
         assert_eq!(ModelFamily::DeepSeekV32.as_str(), "DEEPSEEKV32");
         assert_eq!(ModelFamily::KimiK25.as_str(), "KIMIK25");
+        assert_eq!(ModelFamily::NemotronShortcut.as_str(), "NEMOTRONSHORTCUT");
     }
 
     #[test]

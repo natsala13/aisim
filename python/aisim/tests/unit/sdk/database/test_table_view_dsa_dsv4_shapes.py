@@ -30,8 +30,8 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from aisim.sdk import common
-from aisim.sdk.perf_database import PerfDatabase
+from aisim_core.sdk import common
+from aisim_core.sdk.perf_database import PerfDatabase
 
 pytestmark = pytest.mark.unit
 
@@ -620,7 +620,8 @@ def test_native_dsa_capabilities_match_physical_bucket_and_gemm(systems_root, at
         ]
     ]
     _write_parquet(systems_root, DSA_CTX_REL, rows)
-    _write_parquet(systems_root, DSA_GEN_REL, rows)
+    graph_rows = [dict(r, kernel_source=r["kernel_source"].removesuffix("_eager") + "_cuda_graph") for r in rows]
+    _write_parquet(systems_root, DSA_GEN_REL, graph_rows)
     db = _build_db(systems_root)
     for gemm in (common.GEMMQuantMode.bfloat16, common.GEMMQuantMode.fp8):
         identity = dict(architecture=architecture, attention_backend=attention_backend, gemm_quant_mode=gemm)
@@ -643,10 +644,24 @@ def test_b300_current_slot_retrieves_pinned_native_k31_sample(phase, monkeypatch
     source = root / "data/b300_sxm/sparse_attention/sglang/0.0.0.dev1+g41208373c.d20261104"
     sample = source / f"dsa_{phase}_module_perf.parquet"
     rows = pq.read_table(sample).to_pylist()
-    row = next(r for r in rows if r["batch_size"] == 1 and r["tp_size"] == 4)
     db = get_database(
         "b300_sxm", "sglang", "current", systems_paths=str(root), database_mode="SILICON", strict_provenance=True
     )
+    mode = "_cuda_graph" if phase == "generation" else "_eager"
+    eligible = [r for r in rows if r["kernel_source"].endswith(mode)]
+    if phase == "generation" and not eligible:
+        # The old pin contains only eager Kimi decode. It cannot supply a
+        # silicon graph capability to the current serving stack.
+        from aisim_core.sdk.perf_database import dsa_generation_supported_modes
+
+        assert not dsa_generation_supported_modes(
+            db,
+            architecture="KimiK31ForConditionalGeneration",
+            attention_backend="flashmla",
+            gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        )
+        return
+    row = next(r for r in eligible if r["batch_size"] == 1 and r["tp_size"] == 4)
     engine = EngineHandle.for_database(db, systems_path=str(root))
     args = ("k31", 1.0, row["num_heads"], common.KVCacheQuantMode.fp8)
     options = {"architecture": row["architecture"], "attention_backend": "flashmla"}

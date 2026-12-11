@@ -66,7 +66,7 @@ def test_new_layout_native_plan_survives_engine_json_and_binary_round_trip(monke
         if spec.get("afd_plan"):
             binary = engine_spec_bincode_from_json(text)
             restored = json.loads(engine_spec_json_from_bincode(binary))
-            assert restored["schema_version"] == engine.ENGINE_SPEC_SCHEMA_VERSION == 31
+            assert restored["schema_version"] == engine.ENGINE_SPEC_SCHEMA_VERSION == 33
             assert restored["afd_plan"] == spec["afd_plan"]
             assert restored["engine"]["extra"]["afd_pool_role"] == spec["afd_plan"]["role"]
             AicEngine.from_spec(binary)
@@ -100,10 +100,10 @@ def test_native_cli_rejects_interleaved_dense_model_with_a_nonzero_exit():
 def test_dense_prefix_full_batch_activation_reaches_memory_fit_and_kv_budget(
     monkeypatch,
 ):
+    from aisim import afd_memory
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config import CorePredictionConfig
     from aisim.runner import EngineReplayRunnerFactory
-    from aisim.sdk import afd_memory
 
     captured = {}
     for name in ("check_afd_memory_fit", "estimate_afd_kv_budget_bytes"):

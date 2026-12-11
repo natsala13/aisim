@@ -13,7 +13,7 @@ system's host CPU. The harness (`collector/host_cpu/`) runs the framework's own 
 image and times each step of a real chat request body: JSON parse, request validation, chat-template render,
 encode, and (vLLM only) prefix-cache block hashing. It needs no GPU kernels; a GPU is held only because the
 host CPU must be the serving node's. Collect with the
-[`aisim-cpu-overhead-collect`](../../.agents/skills/aisim-cpu-overhead-collect/references/tokenizer.md) skill.
+[`aisim-onboard-cpu-overhead-collect`](../../.agents/skills/aisim-onboard-cpu-overhead-collect/references/tokenizer.md) skill.
 
 ## Layout
 
@@ -49,7 +49,7 @@ example the same system measured on another host CPU) is refused; write it under
 
 The rest of the serving path's host time before the engine (HTTP receive, input processing, first-chunk work),
 measured at one request in flight as client TTFT minus the engine's prefill span. Collect with
-[`references/unqueued.md`](../../.agents/skills/aisim-cpu-overhead-collect/references/unqueued.md).
+[`references/unqueued.md`](../../.agents/skills/aisim-onboard-cpu-overhead-collect/references/unqueued.md).
 
 `data/host-cost/<framework>/<version>/<system>/<tokenizer>/unqueued-<endpoint>/`
 

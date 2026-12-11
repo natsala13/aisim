@@ -1,12 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
+# Modified grouped handoff validation follows vLLM's NIXL handshake at v0.31.0, v0.32.0 and v0.33.0.
+# https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
+# https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
+# https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py
 
 """Typed engine input for prediction and recommendation."""
 
 from __future__ import annotations
 
+import itertools
+import json
+import math
+import operator
+import warnings
 from collections.abc import Mapping
+from functools import partial
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -15,6 +25,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     StrictBool,
+    TypeAdapter,
     field_validator,
     model_serializer,
     model_validator,
@@ -47,6 +58,7 @@ NonNegativeFloat = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False
 Fraction = Annotated[float, Field(strict=True, gt=0, le=1, allow_inf_nan=False)]
 EngineMode = Literal["aggregated", "disaggregated"]
 Backend = Literal["vllm", "sglang", "trtllm"]
+NextnAcceptanceSampling = Literal["independent", "trtllm_forced"]
 KvBytesPerToken = PositiveInt | Literal["auto"]
 AFDExpertParallel = PositiveInt | Literal["n_f_nodes", "f_gpu_count"]
 
@@ -174,16 +186,25 @@ class SchedulerPredictionConfig(StrictModel):
     async_scheduling: StrictBool | None = Field(
         default=None,
         description=(
-            "vLLM only: model vLLM's --async-scheduling, under which an arrival at a busy engine misses the "
-            "batch vLLM has already queued. Replay defaults to async scheduling unless it uses ngram drafts "
-            "or combines MTP and G2 host offload without a recurrent state cache."
+            "Model vLLM's --async-scheduling or TensorRT-LLM's PyExecutor overlap scheduler. An arrival at a busy "
+            "engine misses the batch already committed. vLLM defaults to async scheduling except with ngram "
+            "drafts or MTP and G2 without a recurrent state cache. TensorRT-LLM defaults to on for aggregated and "
+            "decode workers and off for prefill workers. False mirrors disable_overlap_scheduler: true."
         ),
     )
-    load_balance_method: Literal["round_robin", "total_tokens"] = Field(
+    load_balance_method: Literal["round_robin", "total_tokens", "trtllm_adp"] = Field(
         default="round_robin",
         description=(
-            "SGLang PD decode only: how a request picks its attention-DP rank (SGLang --load-balance-method). "
-            "total_tokens sends it to the rank holding the fewest tokens; round_robin takes ranks in turn."
+            "Aggregated workers and SGLang PD decode: how a request picks its attention-DP rank (SGLang "
+            "--load-balance-method). total_tokens sends it to the rank holding the fewest tokens; round_robin takes "
+            "ranks in turn; trtllm_adp (aggregated TensorRT-LLM only) follows TensorRT-LLM's DefaultADPRouter."
+        ),
+    )
+    session_affinity: StrictBool = Field(
+        default=False,
+        description=(
+            "Keep each session on the worker and attention-DP rank of its first request. Disaggregated replay pins "
+            "the prefill and decode pools separately and takes one value for both roles."
         ),
     )
     launch: PassLaunchConfig | None = Field(
@@ -583,6 +604,7 @@ class SchemeSpeculationConfig(StrictModel):
     draft_model_path: Annotated[str, Field(strict=True, min_length=1)] | None = None
     draft_config: dict[str, Any] | None = None
     expected_accepted_tokens: NonNegativeFloat
+    acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]] | None = None
     seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
     # vLLM speculative_config.disable_eagle_block_drop: prefix-cache hits keep
     # their last matched block.
@@ -600,6 +622,13 @@ class SchemeSpeculationConfig(StrictModel):
         maximum = self.num_speculative_tokens
         if maximum == 0:
             raise ValueError("omit speculation to disable it")
+        if self.acceptance_rates is not None:
+            if self.kind != "mtp" or len(self.acceptance_rates) != maximum:
+                raise ValueError("MTP acceptance_rates requires one conditional probability per draft position")
+            if not math.isclose(
+                self.expected_accepted_tokens, sum(itertools.accumulate(self.acceptance_rates, operator.mul))
+            ):
+                raise ValueError("expected_accepted_tokens must match the MTP acceptance curve")
         if self.expected_accepted_tokens > maximum:
             raise ValueError(f"expected_accepted_tokens must be within [0, {maximum}] accepted draft tokens")
         return self
@@ -610,19 +639,54 @@ class SchemeSpeculationConfig(StrictModel):
 
     def cost_config(self) -> dict[str, Any]:
         return self.model_dump(
-            exclude={"expected_accepted_tokens", "seed", "disable_eagle_block_drop"}, exclude_none=True
+            exclude={"expected_accepted_tokens", "acceptance_rates", "seed", "disable_eagle_block_drop"},
+            exclude_none=True,
         )
 
     @model_serializer(mode="wrap")
     def _omit_default_block_drop(self, handler: Any) -> dict[str, Any]:
         # Keep the existing descriptor shape unless the switch is on.
         payload = handler(self)
+        if payload.get("acceptance_rates") is None:
+            payload.pop("acceptance_rates", None)
         if payload.get("disable_eagle_block_drop") is False:
             payload.pop("disable_eagle_block_drop")
         return payload
 
 
+class MtpDepthSearch(StrictModel):
+    """Candidate depths share a prefix of the same conditional acceptance curve."""
+
+    kind: Literal["mtp"]
+    depth: Choices[Annotated[int, Field(strict=True, ge=0, le=7)]]
+    acceptance_rates: list[Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]]
+    seed: Annotated[int, Field(strict=True, ge=0, le=0xFFFF_FFFF_FFFF_FFFF)] = 42
+    disable_eagle_block_drop: StrictBool = False
+
+    @model_validator(mode="after")
+    def _validate_curve(self) -> MtpDepthSearch:
+        if len(self.acceptance_rates) != max(self.depth.choices):
+            raise ValueError("acceptance_rates must cover exactly the largest MTP depth")
+        return self
+
+    def at_depth(self, depth: int) -> SchemeSpeculationConfig | None:
+        if depth not in self.depth.choices:
+            raise ValueError(f"unconfigured MTP depth {depth}")
+        if depth == 0:
+            return None
+        rates = self.acceptance_rates[:depth]
+        return SchemeSpeculationConfig(
+            kind="mtp",
+            params={"depth": depth},
+            acceptance_rates=rates,
+            expected_accepted_tokens=sum(itertools.accumulate(rates, operator.mul)),
+            seed=self.seed,
+            disable_eagle_block_drop=self.disable_eagle_block_drop,
+        )
+
+
 SpeculationConfig = NgramSpeculationConfig | SchemeSpeculationConfig
+SPECULATION_ADAPTER = TypeAdapter(SpeculationConfig)
 
 
 class TimingConfig(StrictModel):
@@ -1064,14 +1128,32 @@ class TokenizationConfig(StrictModel):
 
 
 class ExtraCpuOverheadConfig(StrictModel):
-    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work."""
+    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work.
+
+    ``jitter_ms`` adds a uniform per-request spread in ``[0, jitter_ms)`` on top.
+    """
 
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
+    jitter_ms: NonNegativeFloat = 0.0
 
     @property
     def active(self) -> bool:
-        return bool(self.base_ms or self.per_input_token_us)
+        return bool(self.base_ms or self.per_input_token_us or self.jitter_ms)
+
+    @property
+    def jitter_only(self) -> bool:
+        return self.model_fields_set == {"jitter_ms"}
+
+    @model_serializer(mode="wrap")
+    def _serialize_overhead(self, handler: Any):
+        payload = handler(self)
+        if self.jitter_only:
+            payload.pop("base_ms", None)
+            payload.pop("per_input_token_us", None)
+        elif self.jitter_ms == 0:
+            payload.pop("jitter_ms", None)
+        return payload
 
 
 class DetokenizationConfig(StrictModel):
@@ -1082,6 +1164,44 @@ class DetokenizationConfig(StrictModel):
     @property
     def active(self) -> bool:
         return bool(self.base_ms or self.per_output_us)
+
+
+class KvConnectorLaunchConfig(StrictModel):
+    out_dir: str = Field(min_length=1)
+    engine: Literal["lmcache", "fake"] = "lmcache"
+    lmcache_config: str | None = Field(default=None, min_length=1)
+    args: list[str] = Field(default_factory=list)
+    python: str | None = Field(default=None, min_length=1)
+    hash_seed: int | None = Field(default=None, ge=0, le=4294967295)
+    startup_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("args")
+    @classmethod
+    def _preserve_launcher_options(cls, args: list[str]) -> list[str]:
+        # The engine configuration and the launch fields are the one source of these.
+        for arg in args:
+            option = arg.partition("=")[0]
+            if option in ("--socket", "--out-dir", "--block-size", "--tp", "--engine", "--lmcache-config"):
+                raise ValueError(f"engine.kv_connector.launch.args cannot override launcher-owned {option}")
+        return args
+
+    @model_validator(mode="after")
+    def _lmcache_needs_its_config(self) -> KvConnectorLaunchConfig:
+        if (self.engine == "lmcache") != (self.lmcache_config is not None):
+            raise ValueError("engine.kv_connector.launch needs lmcache_config with engine=lmcache and only then")
+        return self
+
+
+class KvConnectorConfig(StrictModel):
+    endpoint: str | None = Field(default=None, min_length=1)
+    launch: KvConnectorLaunchConfig | None = None
+    timeout_ms: PositiveInt = 30_000
+
+    @model_validator(mode="after")
+    def _one_source(self) -> KvConnectorConfig:
+        if (self.endpoint is None) == (self.launch is None):
+            raise ValueError("engine.kv_connector needs exactly one of endpoint and launch")
+        return self
 
 
 class EstimatorPolicyConfig(StrictModel):
@@ -1106,6 +1226,9 @@ class EstimatorPolicyConfig(StrictModel):
         # False across saved configuration round trips.
         if "enable_eplb" not in self.model_fields_set:
             payload.pop("enable_eplb", None)
+        # The default keeps saved configurations byte-identical.
+        if payload.get("nextn_acceptance_sampling") == "independent":
+            payload.pop("nextn_acceptance_sampling")
         return payload
 
     @model_validator(mode="after")
@@ -1260,11 +1383,15 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     strict_provenance: StrictBool | None = None
     context_length: PositiveInt | Literal["max"] = "max"
     speculation: SpeculationConfig | None = None
+    # How MTP rounds draw accepted drafts: per-rank streams, or TensorRT-LLM's
+    # forced acceptance shared by every attention-DP rank.
+    nextn_acceptance_sampling: NextnAcceptanceSampling = "independent"
     workers: WorkersPredictionConfig = Field(default_factory=WorkersPredictionConfig)
     kv_transfer: KvTransferConfig | None = None
     tokenization: TokenizationConfig | None = None
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
+    kv_connector: KvConnectorConfig | None = None
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1314,6 +1441,8 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
                 "engine.tokenization, engine.extra_cpu_overhead and SGLang frontend stages all price "
                 "request-path CPU time; use one"
             )
+        if self.nextn_acceptance_sampling == "trtllm_forced" and has_afd(self.workers):
+            raise ValueError("nextn_acceptance_sampling=trtllm_forced is unsupported for AFD")
         _validate_afd_workers(self)
         _validate_worker_roles(modes={self.mode}, workers=self.workers, has_transfer=self.kv_transfer is not None)
         _validate_decode_radix_cache(
@@ -1322,6 +1451,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
             speculative=bool(self.nextn) or self.speculation is not None,
         )
         _validate_prediction_host_offload(self)
+        _validate_prediction_kv_connector(self)
         _validate_prediction_hicache(self)
         _validate_prediction_state_cache(self)
         _validate_backend_block_sizes(backends={self.backend}, modes={self.mode}, workers=self.workers)
@@ -1329,6 +1459,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_prediction_launch(self)
         _validate_prediction_host(self)
         _validate_speculation(self, modes={self.mode}, backends={self.backend})
+        _validate_nextn_acceptance_sampling(self)
         return self
 
 
@@ -1401,7 +1532,15 @@ class ParallelismRecommendationConfig(StrictModel):
         return self
 
 
-class SchedulerRecommendationConfig(StrictModel):
+PREFILL_INTERVAL_FIELDS = {"vllm": "prefill_schedule_interval", "sglang": "prefill_decode_interval"}
+
+
+class PrefillIntervalSearch(StrictModel):
+    prefill_schedule_interval: PositiveInt | Choices[PositiveInt] | None = None
+    prefill_decode_interval: NonNegativeInt | Choices[NonNegativeInt] | None = None
+
+
+class SchedulerRecommendationConfig(PrefillIntervalSearch):
     chunked_prefill_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_batched_tokens: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_sequences: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
@@ -1436,6 +1575,8 @@ class KvCapacityRecommendationConfig(StrictModel):
 
 
 class KvCacheRecommendationConfig(StrictModel):
+    state_cache: StateCachePredictionConfig | None = None
+    prefix_match_unit: PositiveU64 | None = None
     block_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     prefix_caching: bool = True
     decode_radix_cache: bool = False
@@ -1445,11 +1586,9 @@ class KvCacheRecommendationConfig(StrictModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_state_cache_recommendation(cls, value: Any) -> Any:
+    def _reject_hicache_recommendation(cls, value: Any) -> Any:
         if isinstance(value, dict) and value.get("hicache") is not None:
             raise ValueError("hicache currently supports prediction only; recommendation is not supported")
-        if isinstance(value, dict) and value.get("state_cache") is not None:
-            raise ValueError("state_cache currently supports prediction only; recommendation is not supported")
         return value
 
 
@@ -1569,7 +1708,7 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
     backend: Backend | Choices[Backend] = Field(default_factory=lambda: Choices[Backend](choices=["vllm", "sglang"]))
     backend_version: str | dict[str, str] | None = None
     context_length: PositiveInt | Literal["max"] = "max"
-    speculation: NgramSpeculationConfig | None = None
+    speculation: NgramSpeculationConfig | MtpDepthSearch | None = None
     workers: WorkersRecommendationConfig = Field(default_factory=WorkersRecommendationConfig)
     kv_transfer: KvTransferConfig | None = None
 
@@ -1599,6 +1738,23 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
             unknown = sorted(set(self.backend_version) - backends)
             if unknown:
                 raise ValueError(f"backend_version contains unconfigured backend(s): {unknown}")
+        for role in ("aggregated", "prefill", "decode"):
+            worker = getattr(self.workers, role)
+            if worker is None or is_afd_worker(worker):
+                continue
+            for backend, field in PREFILL_INTERVAL_FIELDS.items():
+                if getattr(worker.scheduler, field) is not None and (role != "aggregated" or backend not in backends):
+                    raise ValueError(f"{field} search requires an aggregated {backend} worker")
+            cache = worker.kv_cache
+            if cache.state_cache is not None:
+                if backends != {"vllm"} or not modes <= {"aggregated", "disaggregated"}:
+                    raise ValueError("state_cache requires backend=vllm and mode=aggregated or disaggregated")
+                if not isinstance(self.speculation, MtpDepthSearch):
+                    raise ValueError("state_cache currently supports prediction only or an MTP depth search")
+                if cache.state_cache.num_speculative_states is not None:
+                    raise ValueError("the MTP depth search supplies state_cache.num_speculative_states")
+            elif cache.prefix_match_unit is not None:
+                raise ValueError("prefix_match_unit recommendation requires state_cache")
         _validate_recommendation_host_offload(self)
         _validate_recommendation_host(self, modes=modes, backends=backends)
         for role in ("aggregated", "prefill", "decode"):
@@ -1688,16 +1844,21 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
         engine.backend_version = backend_version
     if not any(deployment.backend_version == backend_version for deployment in profile.deployments):
         raise ValueError("engine.backend_version does not match any FPM profile deployment")
-    if isinstance(engine.context_length, int) and engine.context_length > profile.context_length:
-        raise ValueError("engine.context_length exceeds the FPM profile context_length")
+    # A prefill or decode worker is a P/D rank only in a disaggregated prediction with both workers, where the P/D rule
+    # below runs. Any other set of roles fails the role check, and its text must come before a P/D text.
+    pd_pair = "disaggregated" in modes and None not in (engine.workers.prefill, engine.workers.decode)
+    selected = {}
     for role in ("aggregated", "prefill", "decode"):
         worker = getattr(engine.workers, role)
         if worker is None or is_afd_worker(worker):
             continue
+        context = worker.context_length or engine.context_length
+        if isinstance(context, int) and context > profile.context_length:
+            raise ValueError(f"{role} context_length exceeds the FPM profile context_length")
         if worker.timing.type != "default":
             raise ValueError("engine.fpm_profile requires default timing for every worker")
         if isinstance(worker, WorkerPredictionConfig):
-            deployment = fpm_profile_deployment(engine, worker, role)
+            deployment = selected[role] = fpm_profile_deployment(engine, worker, role)
             deployment.resources.validate_envelope(
                 max_num_tokens=worker.scheduler.max_batched_tokens,
                 max_batch_size=worker.scheduler.max_sequences,
@@ -1713,9 +1874,19 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                 if cache.block_size != deployment.resources.mamba_cache.block_size_tokens:
                     raise ValueError("kv_cache.block_size must match measured Mamba geometry")
             if deployment.resources.cache_layout == "grouped":
-                if role != "aggregated" or engine.nextn or engine.speculation is not None:
-                    raise ValueError("grouped FPM cache supports only aggregated vLLM without speculative decoding")
+                if engine.nextn or engine.speculation is not None:
+                    raise ValueError("grouped FPM cache supports only vLLM without speculative decoding")
                 cache = worker.kv_cache
+                # vLLM 0.33.0 holds prefills at attention DP size 1 too, with prefix caching on or off. A prefill or
+                # decode rank gets the P/D text first, as the Rust gate gives it, whose remedy holds with prefix
+                # caching off too.
+                if (
+                    pd_pair
+                    and role != "aggregated"
+                    and backend_version == "0.33.0"
+                    and worker.scheduler.prefill_schedule_interval != 1
+                ):
+                    raise ValueError(GROUPED_PD_INTERVAL_TEXT)
                 if cache.prefix_caching:
                     grouped_prefix_caching_requirements(
                         deployment,
@@ -1723,8 +1894,8 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                         architecture=profile.architecture,
                         prefix_match_unit=cache.prefix_match_unit,
                         max_batched_tokens=worker.scheduler.max_batched_tokens,
+                        pd_rank=pd_pair and role != "aggregated",
                     )
-                    # Only a prediction states the interval. The search space and the onboarding plan run with 1.
                     if backend_version == "0.33.0" and worker.scheduler.prefill_schedule_interval != 1:
                         raise ValueError(
                             "grouped prefix caching on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 "
@@ -1742,10 +1913,58 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
             raise ValueError("Mamba FPM cache requires a concrete prediction; recommendation search is unsupported")
         # Recommendation topology domains and the GPU budget are resolved by
         # lowering to SearchSpace, which validates reachable grouped workers.
+    if (
+        "disaggregated" in modes
+        and {"prefill", "decode"} <= selected.keys()
+        and any(selected[role].resources.cache_layout == "grouped" for role in ("prefill", "decode"))
+    ):
+        grouped_pd_requirements(
+            selected["prefill"],
+            selected["decode"],
+            backend_version=backend_version,
+            architecture=profile.architecture,
+            model=profile.model,
+            kv_transfer=engine.kv_transfer,
+            prefix_caching=(
+                engine.workers.prefill.kv_cache.prefix_caching,
+                engine.workers.decode.kv_cache.prefix_caching,
+            ),
+        )
+
+
+def require_runtime_version(memory, *, backend_version: str | None, feature: str) -> None:
+    """Refuse grouped evidence that a runtime of another vLLM version recorded.
+
+    Replay applies the grouped rules of the label, so the runtime memory must not record another version than the
+    deployment's backend_version. A profile imported before the field existed passes as before. ``feature`` names the
+    grouped feature in the message.
+    """
+    recorded = None if memory is None else memory.runtime_framework_version
+    if recorded is not None and (recorded.partition("+")[0] if feature == "P/D" else recorded) != backend_version:
+        raise ValueError(
+            f"grouped FPM cache {feature} requires runtime_memory.runtime_framework_version ({recorded}) to equal "
+            f"the deployment's backend_version ({backend_version})"
+        )
 
 
 # The vLLM versions whose grouped prefix-caching rules the Rust rule table holds.
 GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
+
+
+class GroupedTransferUnsupported(ValueError):
+    """A valid grouped deployment cannot transfer its cache layout."""
+
+
+class GroupedTransferEvidenceError(GroupedTransferUnsupported):
+    """A grouped role has no declared connector sizes for P/D replay."""
+
+
+class GroupedPrefixEvidenceError(ValueError):
+    """A measured grouped deployment cannot supply the requested warm prefix policy."""
+
+
+class GroupedPrefixGeometryError(GroupedPrefixEvidenceError):
+    """Native geometry check omitted by historical pilot-plan writers."""
 
 
 def grouped_prefix_caching_requirements(
@@ -1756,57 +1975,66 @@ def grouped_prefix_caching_requirements(
     prefix_match_unit: int | None,
     max_batched_tokens: int,
     field: str = "kv_cache.prefix_caching",
+    pd_rank: bool = False,
 ) -> int:
     """Check one grouped FPM deployment for prefix caching and return the hash block of its rank.
 
     The prediction and the sweeper share this rule, and planning turns prefix caching on only when it passes.
     ``field`` names the setting that turns prefix caching off. The Rust gate also checks the cache group geometry
-    and the pool capacity.
+    and the pool capacity. ``pd_rank`` marks a prefill or decode rank. There the Rust gate checks the transfer
+    rules first, so a version that P/D does not model and a bounded replay window get the P/D texts first, whose
+    remedies hold on such a rank.
     """
+    groups = deployment.resources.cache_groups
+    # A prefill or decode rank checks its transfer rules first, as the Rust gate does. A version that P/D does not
+    # model and a bounded replay window fail there with prefix caching off too, so their texts must not point to it.
+    if pd_rank:
+        if backend_version not in GROUPED_PD_VERSIONS:
+            raise ValueError(GROUPED_PD_VERSION_TEXT)
+        if any(
+            group.kind == "attention" and group.sliding_window is not None and group.prefix_cacheable is False
+            for group in groups
+        ):
+            raise GroupedTransferUnsupported(GROUPED_PD_REPLAY_WINDOW_TEXT)
     memory = deployment.resources.runtime_memory
     # The evidence: the runtime memory records prefix caching on and the hash block that replay must follow.
     if memory is None or memory.enable_prefix_caching is not True or memory.hash_block_size_tokens is None:
-        raise ValueError(f"grouped FPM cache requires {field}=false for cold replay")
+        raise GroupedPrefixEvidenceError(f"grouped FPM cache requires {field}=false for cold replay")
     if backend_version not in GROUPED_PREFIX_CACHING_VERSIONS:
         raise ValueError("grouped FPM cache prefix caching is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only")
-    # Replay applies the grouped rules of the label, so evidence that a runtime of another version recorded is refused.
-    # A profile imported before the field existed passes as before.
-    if memory.runtime_framework_version is not None and memory.runtime_framework_version != backend_version:
-        raise ValueError(
-            "grouped FPM cache prefix caching requires runtime_memory.runtime_framework_version "
-            f"({memory.runtime_framework_version}) to equal the deployment's backend_version ({backend_version})"
-        )
-    groups = deployment.resources.cache_groups
     if any(group.prefix_cacheable is None for group in groups):
-        raise ValueError(
+        raise GroupedPrefixEvidenceError(
             "grouped FPM cache prefix caching requires every cache group to declare prefix_cacheable; "
             "set prefix_cacheable (true or false) on each cache group of a hand-made profile, or import the runtime "
             "probe again for a profile that was imported before the import wrote this field"
         )
-    # The Rust rule table has no rule for a convolution group.
-    if any(group.kind == "convolution" for group in groups):
-        raise ValueError(
-            "grouped prefix caching does not support convolution cache groups; turn prefix caching off to replay "
-            "them cold"
+    # The Rust rule table takes a convolution group as a sliding window, and refuses one that opts out of prefix
+    # caching with this text at native startup.
+    if any(group.kind == "convolution" and group.prefix_cacheable is False for group in groups):
+        raise GroupedPrefixEvidenceError(
+            "kv_cache_groups with enable_prefix_caching=true do not model a convolution group with "
+            "prefix_cacheable=false; turn prefix caching off to replay it cold"
         )
     # The Rust rule table models no sliding-window attention group that opts out of prefix caching, and refuses it
-    # with this text at native startup.
+    # with this text at native startup on an aggregated rank. A prefill or decode rank refused it above.
     if any(
         group.kind == "attention" and group.sliding_window is not None and group.prefix_cacheable is False
         for group in groups
     ):
-        raise ValueError(
+        raise GroupedPrefixEvidenceError(
             "kv_cache_groups with enable_prefix_caching=true do not model a sliding-window attention group with "
             "prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and "
             "prefix_cacheable: false, and turn prefix caching off for a bounded replay window, which replay does not "
             "model"
         )
     if memory.mamba_cache_mode != "align" and any(group.kind == "state" and group.prefix_cacheable for group in groups):
-        raise ValueError(
+        raise GroupedPrefixEvidenceError(
             "grouped FPM cache prefix caching requires mamba_cache_mode=align for a prefix-cacheable state group"
         )
     if len({group.page_size_bytes for group in groups}) > 1:
-        raise ValueError("grouped FPM cache prefix caching requires equal page_size_bytes across cache groups")
+        raise GroupedPrefixEvidenceError(
+            "grouped FPM cache prefix caching requires equal page_size_bytes across cache groups"
+        )
     hash_block = memory.hash_block_size_tokens
     if prefix_match_unit is not None and prefix_match_unit != hash_block:
         raise ValueError(
@@ -1814,10 +2042,180 @@ def grouped_prefix_caching_requirements(
         )
     # The GLM indexer keeps one state for every 4 tokens, so hits and chunk starts stay on that grid.
     if architecture == "Glm5NextForConditionalGeneration" and (hash_block % 4 or max_batched_tokens % 4):
-        raise ValueError(
+        error = ValueError if max_batched_tokens % 4 else GroupedPrefixEvidenceError
+        raise error(
             "GLM-5.3-Flash prefix caching requires prefix_match_unit and max_batched_tokens that are multiples of 4"
         )
+    if pd_rank or any(group.kind == "convolution" for group in groups):
+        from aisim import _runtime
+
+        try:
+            _runtime.validate_grouped_prefix_geometry(
+                json.dumps([group.model_dump(exclude_none=True) for group in groups]), hash_block, backend_version
+            )
+        except ValueError as error:
+            raise GroupedPrefixGeometryError(str(error)) from error
+    require_runtime_version(memory, backend_version=backend_version, feature="prefix caching")
     return hash_block
+
+
+GROUPED_PD_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
+GROUPED_PD_VERSION_TEXT = "grouped FPM cache P/D is modeled for vLLM 0.31.0, 0.32.0 and 0.33.0 only"
+GROUPED_PD_INTERVAL_TEXT = (
+    "grouped FPM cache P/D on vLLM 0.33.0 requires prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at "
+    "attention DP size 1 too, and replay does not model that"
+)
+GROUPED_PD_REPLAY_WINDOW_TEXT = (
+    "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with "
+    "prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and "
+    "prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off"
+)
+
+
+class GroupedObservationError(ValueError):
+    """A selected deployment contains conflicting observations of its own runtime."""
+
+
+def grouped_pd_observation(role, deployment, architecture=None, model=None):
+    from aisim import _runtime
+
+    memory = deployment.resources.runtime_memory
+    try:
+        return _runtime.GroupedPdObservation(
+            role,
+            (memory.provenance if memory else "", memory.model_dtype if memory else None, deployment.attention_backend),
+            (
+                deployment.kv_cache_dtype,
+                deployment.backend_version,
+                memory.runtime_framework_version if memory else None,
+                deployment.tp * deployment.dp,
+            ),
+            deployment.tp,
+            json.dumps([group.model_dump(exclude_none=True) for group in deployment.resources.cache_groups]),
+            architecture,
+            memory.model_dump_json(exclude={"provenance"}, exclude_none=True) if memory else None,
+            (deployment.resources.max_num_tokens, deployment.resources.max_batch_size),
+            model,
+        )
+    except ValueError as error:
+        raise GroupedObservationError(str(error)) from error
+
+
+def grouped_pd_pair_requirement(
+    prefill_deployment, decode_deployment, *, prefix_caching=(False, False), observe=grouped_pd_observation
+) -> str | None:
+    """Return the first incompatible property of a grouped NIXL pair."""
+    prefill, decode = prefill_deployment.resources, decode_deployment.resources
+    if prefill.cache_layout != "grouped" and decode.cache_layout != "grouped":
+        return None
+    # A candidate can be incompatible with its peer while its own capture is malformed.
+    sender = observe("prefill", prefill_deployment) if prefill.cache_layout == "grouped" else None
+    receiver = observe("decode", decode_deployment) if decode.cache_layout == "grouped" else None
+    if (
+        prefill.cache_layout != decode.cache_layout
+        or prefill_deployment.tp != decode_deployment.tp
+        or prefill.cache_groups != decode.cache_groups
+    ):
+        return "equal tensor parallelism and identical cache groups"
+    if requirement := sender.requirement(receiver):
+        return requirement
+    try:
+        for rank, warm in zip((sender, receiver), prefix_caching, strict=True):
+            if warm:
+                rank.require_warm_version()
+    except ValueError as error:
+        raise GroupedObservationError(str(error)) from error
+    return None
+
+
+def grouped_pd_requirements(
+    prefill_deployment,
+    decode_deployment,
+    *,
+    backend_version: str | None,
+    kv_transfer,
+    prefix_caching=(False, False),
+    architecture: str | None = None,
+    model: str | None = None,
+) -> None:
+    """Check a prefill and a decode FPM deployment with a grouped cache for P/D replay.
+
+    The prediction and the sweeper share this rule. The sweeper enumerates only pairs that pass
+    ``grouped_pd_pair_requirement``. ``kv_transfer`` is the prediction's transfer configuration, or None. The Rust
+    gate checks the transfer geometry and the version of each rank again.
+    """
+    if requirement := grouped_pd_pair_requirement(
+        prefill_deployment,
+        decode_deployment,
+        prefix_caching=prefix_caching,
+        observe=partial(grouped_pd_observation, architecture=architecture, model=model),
+    ):
+        raise ValueError(f"grouped FPM cache P/D requires prefill and decode deployments with {requirement}")
+    grouped_pd_transfer_requirements(
+        prefill_deployment, decode_deployment, backend_version=backend_version, kv_transfer=kv_transfer
+    )
+
+
+def grouped_pd_transfer_requirements(
+    prefill_deployment, decode_deployment, *, backend_version: str | None, kv_transfer
+) -> None:
+    """Check the transfer evidence for a pair with compatible grouped cache layouts."""
+    require_grouped_transfer_auto(kv_transfer)
+    grouped_pd_transfer_geometry(prefill_deployment, backend_version=backend_version)
+    require_runtime_version(decode_deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
+
+
+def require_grouped_transfer_auto(kv_transfer) -> None:
+    if kv_transfer is not None and kv_transfer.bytes_per_token != "auto":
+        raise ValueError("grouped FPM cache derives kv_transfer.bytes_per_token from its cache groups; set it to auto")
+
+
+def grouped_pd_transfer_evidence(groups) -> None:
+    """Require the declared per-group transfer sizes of a P/D pair."""
+    if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
+        raise GroupedTransferEvidenceError(
+            "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
+            "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "
+            "from evidence for each group, for the deployment's vLLM version"
+        )
+
+    # A sliding-window attention group that opts out of prefix caching is a bounded replay window, whose transfer the
+    # Rust rules do not model. The Rust gate refuses it with this text, with prefix caching on or off.
+    if any(
+        group.kind == "attention" and group.sliding_window is not None and group.prefix_cacheable is False
+        for group in groups
+    ):
+        raise GroupedTransferUnsupported(GROUPED_PD_REPLAY_WINDOW_TEXT)
+
+    if any(group.kind == "state" and group.blocks_per_request != 1 for group in groups):
+        raise GroupedTransferUnsupported("grouped FPM cache P/D requires blocks_per_request=1 for every state group")
+    if any(
+        group.kind == "state" and group.prefix_cacheable is False and group.prefill_checkpoint_blocks
+        for group in groups
+    ):
+        raise ValueError(
+            "grouped FPM cache P/D cannot transfer a prefill checkpoint block "
+            "on a state group with prefix_cacheable=false"
+        )
+    full_blocks = {
+        group.block_size_tokens for group in groups if group.kind == "attention" and group.sliding_window is None
+    }
+    if len(full_blocks) > 1:
+        raise GroupedTransferUnsupported(
+            "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across "
+            "full-attention groups"
+        )
+
+
+def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> None:
+    """Check the rank-local transfer requirements shared by selected P/D workers."""
+    # The versions come first, as in the Rust gate and the prefix-caching rule: no marker makes P/D of another
+    # version run.
+    if backend_version not in GROUPED_PD_VERSIONS:
+        raise ValueError(GROUPED_PD_VERSION_TEXT)
+    require_runtime_version(deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
+    groups = deployment.resources.cache_groups
+    grouped_pd_transfer_evidence(groups)
 
 
 def _validate_prediction_prefix_match_unit(engine: EnginePredictionConfig) -> None:
@@ -1865,13 +2263,11 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                 # checks a recurrent one there.
                 if state.bytes_per_request is not None:
                     _require_block_drop_off(engine.speculation)
-            elif worker.scheduler.async_scheduling is True:
+            elif getattr(worker.scheduler, "async_scheduling", None) is True:
                 raise ValueError("mtp speculation with host_offload requires async_scheduling=false")
-            elif backends != {"vllm"} or not cache.prefix_caching or cache.g3_offload is not None:
-                raise ValueError(
-                    "mtp speculation with host_offload requires vllm, prefix_caching=true, and no g3_offload"
-                )
-            if role != "aggregated" and cache.kvcr is not None:
+            elif backends != {"vllm"} or not cache.prefix_caching:
+                raise ValueError("mtp speculation with host_offload requires vllm and prefix_caching=true")
+            if role != "aggregated" and getattr(cache, "kvcr", None) is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
             raise ValueError(f"{kind} speculation requires op_level timing")
@@ -1879,6 +2275,27 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
             raise ValueError(f"{kind} speculation requires explicit fixed KV capacity on workers.{role}")
         if kind != "ngram" and worker.timing.type != "default":
             raise ValueError(f"{kind} speculation requires default timing to preserve draft costs")
+
+
+def _validate_nextn_acceptance_sampling(engine: EnginePredictionConfig) -> None:
+    """TensorRT-LLM forced acceptance replays TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS = nextn_accepted."""
+    if engine.nextn_acceptance_sampling == "independent":
+        return
+    if engine.backend != "trtllm":
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires backend=trtllm")
+    if engine.speculation is not None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn and nextn_accepted, not speculation")
+    if not engine.nextn or engine.nextn_accepted is None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn > 0 and nextn_accepted")
+    if (engine.extra_cpu_overhead is None or engine.extra_cpu_overhead.jitter_ms == 0) and any(
+        worker is not None and not is_afd_worker(worker) and worker.parallelism.attention_data > 1
+        for worker in (engine.workers.aggregated, engine.workers.decode)
+    ):
+        warnings.warn(
+            "TensorRT-LLM forced acceptance with attention DP and zero request-path jitter can keep ranks "
+            "in lockstep. Set engine.extra_cpu_overhead.jitter_ms to the serving path's measured spread.",
+            stacklevel=3,
+        )
 
 
 def _validate_worker_hardware(*, modes: set[str], workers) -> None:
@@ -1917,24 +2334,47 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("prefill_decode_interval", "sglang", 0),
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
-            ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
-            ("load_balance_method", "sglang", "round_robin"),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
+        if engine.backend not in ("vllm", "trtllm") and worker.scheduler.async_scheduling is not None:
+            raise ValueError(
+                f"workers.{role}.scheduler.async_scheduling is supported only for backend=vllm or backend=trtllm"
+            )
         if (
             worker.scheduler.scheduler_select_time_ms
             and isinstance(worker, HostWorkerPredictionConfig)
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
-        if worker.scheduler.load_balance_method != "round_robin" and (
-            role != "decode" or engine.mode != "disaggregated"
+        if worker.scheduler.load_balance_method == "trtllm_adp" and (
+            engine.backend != "trtllm" or role != "aggregated"
         ):
             raise ValueError(
-                f"workers.{role}.scheduler.load_balance_method is supported only for the disaggregated decode role"
+                f"workers.{role}.scheduler.load_balance_method=trtllm_adp is supported only for aggregated "
+                "workers with backend=trtllm"
             )
+        if worker.scheduler.load_balance_method != "round_robin" and role != "aggregated":
+            if engine.backend != "sglang":
+                raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for backend=sglang")
+            if role != "decode" or engine.mode != "disaggregated":
+                raise ValueError(
+                    f"workers.{role}.scheduler.load_balance_method is supported only for aggregated workers "
+                    "and the disaggregated decode role"
+                )
+    # One placement setting pins both pools, so the two roles cannot disagree.
+    # An AFD role has no such field and counts as unset.
+    pinned = {
+        not is_afd_worker(worker) and worker.scheduler.session_affinity
+        for role in ("prefill", "decode")
+        if (worker := getattr(engine.workers, role)) is not None
+    }
+    if len(pinned) > 1:
+        raise ValueError(
+            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
+            "disaggregated replay pins a session in both pools"
+        )
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:
@@ -2057,6 +2497,47 @@ def _validate_prediction_hicache(engine: EnginePredictionConfig) -> None:
             raise ValueError("hicache cannot be combined with host_offload")
 
 
+def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
+    connector = engine.kv_connector
+    if connector is None:
+        return
+    worker = engine.workers.aggregated
+    if engine.mode != "aggregated" or is_afd_worker(worker) or engine.workers.encoder is not None:
+        raise ValueError("engine.kv_connector supports aggregated language workers only")
+    if engine.backend != "vllm":
+        raise ValueError("engine.kv_connector is supported only for backend=vllm")
+    cache = worker.kv_cache
+    if not cache.prefix_caching:
+        raise ValueError("engine.kv_connector requires prefix_caching=true")
+    if any(tier is not None for tier in (cache.host_offload, cache.g3_offload, cache.kvcr, cache.state_cache)):
+        raise ValueError("engine.kv_connector cannot be combined with host_offload, g3_offload, kvcr or state_cache")
+    if engine.nextn or engine.speculation is not None:
+        raise ValueError("engine.kv_connector does not support speculative decoding")
+    if worker.scheduler.launch is not None:
+        raise ValueError("engine.kv_connector cannot be combined with scheduler.launch")
+    # Pipeline and prefill context parallelism add worker ranks that the tensor-parallel size does not
+    # state; the connector is not validated with decode context parallelism.
+    parallel = worker.parallelism
+    if parallel.pipeline > 1 or (parallel.prefill_context or 1) > 1 or (parallel.decode_context or 1) > 1:
+        raise ValueError("engine.kv_connector does not support pipeline or context parallelism")
+    if connector.endpoint is None:
+        return  # launched workers get their own sockets
+    # Every attention-DP rank of every replica talks to its own connector worker.
+    for size, placeholder in (
+        (worker.parallelism.replicas, "{worker}"),
+        (worker.parallelism.attention_data, "{dp_rank}"),
+    ):
+        if size > 1 and placeholder not in connector.endpoint:
+            raise ValueError(f"engine.kv_connector.endpoint needs {placeholder} to give each rank its own socket")
+    paths = {
+        connector.endpoint.replace("{worker}", str(worker_index)).replace("{dp_rank}", str(dp_rank))
+        for worker_index in range(parallel.replicas)
+        for dp_rank in range(parallel.attention_data)
+    }
+    if len(paths) != parallel.replicas * parallel.attention_data:
+        raise ValueError("engine.kv_connector.endpoint maps two ranks to the same socket path")
+
+
 def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
     configured = _workers_with_host_offload(engine.workers)
     if not configured:
@@ -2081,8 +2562,8 @@ def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
         named_default = worker.kv_cache.host_offload.connector == "offloading_v0_24"
         if not (named_default or role == "aggregated" or names_window_rules):
             raise ValueError(_PD_CONNECTOR_ERROR)
-        if worker.kv_cache.g3_offload is not None and (role != "aggregated" or worker.parallelism.attention_data != 1):
-            raise ValueError("g3_offload is supported only for the aggregated worker with attention_data=1")
+        if worker.kv_cache.g3_offload is not None and role == "decode":
+            raise ValueError("g3_offload supports aggregated and prefill workers only")
         if worker.kv_cache.kvcr is not None and role == "decode":
             raise ValueError("kvcr supports aggregated and prefill workers only")
         if worker.kv_cache.kvcr is not None and worker.parallelism.pipeline > 1:

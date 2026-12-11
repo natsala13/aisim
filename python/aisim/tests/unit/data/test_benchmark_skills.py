@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dry-run walkthrough of the benchmark skill helpers on fixtures (no GPUs, no network).
+"""Dry-run walkthrough of the onboarding skill helpers on fixtures (no GPUs, no network).
 
-plan (catalog) -> record GPU time (sacct and Kubernetes documents) -> store, verify and
-attest an eval record. This exercises the deterministic checks the skills call; it does
-not replace a run on a real model and GPU.
+aisim-onboard: plan (catalog) -> record GPU time (sacct and Kubernetes documents);
+aisim-onboard-validate: store, verify and attest an eval record. This exercises the
+deterministic checks the skills call; it does not replace a run on a real model and GPU.
 """
 
 import hashlib
@@ -40,6 +40,24 @@ pytestmark = pytest.mark.unit
 
 SKILLS = Path(__file__).resolve().parents[5] / ".agents" / "skills"
 QWEN = "Qwen/Qwen3-32B"
+# The skills that hold the stages of the retired aisim-benchmark and aisim-agentx-collect skills:
+# (references their SKILL.md links, helper scripts, sibling skills their SKILL.md links).
+SUCCESSORS = {
+    "aisim-onboard": (
+        ("plan", "gpu-jobs", "library"),
+        ("plan_catalog.py", "record_gpu_time.py"),
+        ("aisim-onboard-validate", "aisim-dev-publish-aisim-data"),
+    ),
+    "aisim-onboard-validate": (
+        ("evaluate", "scoring", "record-fields", "agentx-collect"),
+        ("check_eval_record.py",),
+        (),
+    ),
+    "aisim-dev-publish-aisim-data": ((), (), ()),
+}
+# Retired skill names: no skill folder or link may start with one. The AgentX gap checks now live
+# in aisim-gaps-no-gpu (references/agentic-replay.md) and aisim-gaps-with-gpu.
+RETIRED = ("aisim-benchmark", "aisim-agentx-collect", "aisim-agentx-gap-debug", "aisim-gaps-agentx")
 
 
 def _script(skill: str, name: str):
@@ -50,26 +68,33 @@ def _script(skill: str, name: str):
     return module
 
 
-def test_skill_frontmatter_and_links():
-    skills = sorted(SKILLS.glob("aisim-benchmark*"))
-    assert [s.name for s in skills] == [
-        "aisim-benchmark",
-        "aisim-benchmark-collect",
-        "aisim-benchmark-evaluate",
-        "aisim-benchmark-plan",
-        "aisim-benchmark-publish",
-    ]
-    for skill in skills:
-        text = (skill / "SKILL.md").read_text(encoding="utf-8")
-        assert re.match(rf"---\nname: {skill.name}\ndescription: .+\n", text)
-        assert len(text.splitlines()) < 120
-        assert (skill / "agents" / "openai.yaml").is_file()
-        assert (SKILLS.parents[1] / ".claude" / "skills" / skill.name).is_symlink()
+def test_retired_skills_are_gone():
+    for root in (SKILLS, SKILLS.parents[1] / ".claude" / "skills"):
+        assert not [path.name for path in root.iterdir() if path.name.startswith(RETIRED)]
+
+
+@pytest.mark.parametrize("name", sorted(SUCCESSORS))
+def test_skill_frontmatter_and_links(name):
+    skill = SKILLS / name
+    references, scripts, siblings = SUCCESSORS[name]
+    text = (skill / "SKILL.md").read_text(encoding="utf-8")
+    assert re.match(rf"---\nname: {name}\ndescription: .+\n", text)
+    assert len(text.splitlines()) < 500  # an entry point; the detail lives in references/
+    assert (skill / "agents" / "openai.yaml").is_file()
+    link = SKILLS.parents[1] / ".claude" / "skills" / name
+    assert link.is_symlink() and link.resolve() == skill.resolve()
+    for stage in references:
+        assert f"references/{stage}.md" in text
+        assert (skill / "references" / f"{stage}.md").is_file()
+    for script in scripts:
+        assert (skill / "scripts" / script).is_file()
+    for sibling in siblings:
+        assert f"../{sibling}/SKILL.md" in text
 
 
 def test_plan_groups_cells_and_budget(built_catalog, capsys):
     root, systems = built_catalog
-    plan = _script("aisim-benchmark-plan", "plan_catalog.py")
+    plan = _script("aisim-onboard", "plan_catalog.py")
     assert (
         plan.main(
             [
@@ -99,7 +124,7 @@ def test_plan_groups_cells_and_budget(built_catalog, capsys):
 
 def test_plan_rejects_bad_budget_and_reports_unknown_model_and_zero_gpu_time(built_catalog, capsys):
     root, _ = built_catalog
-    plan = _script("aisim-benchmark-plan", "plan_catalog.py")
+    plan = _script("aisim-onboard", "plan_catalog.py")
     base = ["--dataset-root", str(root), "--hardware", "b200_sxm"]
     for bad in (
         ["--gpus", "8"],
@@ -153,7 +178,7 @@ def test_planner_reuse_requires_verified_tier(built_catalog, capsys, tier, reuse
             write_record(root, _with_catalog_tier(record, tier))
     build_catalog(root, systems_dir=systems)
     fingerprint = PredictionIdentity.build("fpm_interpolation", {"p": "b" * 64}, NEW).fingerprint
-    tool = _script("aisim-benchmark-plan", "plan_catalog.py")
+    tool = _script("aisim-onboard", "plan_catalog.py")
     assert (
         tool.main(
             [
@@ -188,7 +213,7 @@ SACCT = "\n".join(
 
 
 def test_record_gpu_time_slurm_and_unfinished(tmp_path, capsys):
-    tool = _script("aisim-benchmark-collect", "record_gpu_time.py")
+    tool = _script("aisim-onboard", "record_gpu_time.py")
     sacct = tmp_path / "sacct.txt"
     sacct.write_text(SACCT + "\n")
     assert tool.main(["slurm", "--sacct", str(sacct), "--gpu-type", "b200"]) == 0
@@ -218,7 +243,7 @@ def test_requeued_attempt_with_same_job_id_is_a_retry_not_the_result():
 
 @pytest.mark.parametrize("container_times", [True, False])
 def test_record_gpu_time_kubernetes(tmp_path, capsys, container_times):
-    tool = _script("aisim-benchmark-collect", "record_gpu_time.py")
+    tool = _script("aisim-onboard", "record_gpu_time.py")
     job = {
         "metadata": {"name": "j", "namespace": "ns", "uid": "job-a"},
         "status": {
@@ -259,7 +284,7 @@ def test_record_gpu_time_kubernetes(tmp_path, capsys, container_times):
 
 @pytest.mark.parametrize("restarts", [0, 1])
 def test_record_gpu_time_rejects_restarted_pods(tmp_path, capsys, restarts):
-    tool = _script("aisim-benchmark-collect", "record_gpu_time.py")
+    tool = _script("aisim-onboard", "record_gpu_time.py")
     job = {
         "metadata": {"name": "j", "namespace": "ns", "uid": "job-a"},
         "status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]},
@@ -293,7 +318,7 @@ def test_record_gpu_time_rejects_restarted_pods(tmp_path, capsys, restarts):
 
 @pytest.mark.parametrize("restarts", [0, 1])
 def test_record_gpu_time_rejects_a_restarted_failed_pod_before_its_replacement(tmp_path, capsys, restarts):
-    tool = _script("aisim-benchmark-collect", "record_gpu_time.py")
+    tool = _script("aisim-onboard", "record_gpu_time.py")
     job = {
         "metadata": {"name": "j", "namespace": "ns", "uid": "job-a"},
         "status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]},
@@ -337,7 +362,7 @@ def test_record_gpu_time_rejects_a_restarted_failed_pod_before_its_replacement(t
     ],
 )
 def test_gpu_time_bad_input_returns_status_two(tmp_path, capsys, job, pods):
-    tool = _script("aisim-benchmark-collect", "record_gpu_time.py")
+    tool = _script("aisim-onboard", "record_gpu_time.py")
     for name, text in (("job", job), ("pods", pods)):
         if text is not None:
             (tmp_path / f"{name}.json").write_text(text)
@@ -350,7 +375,7 @@ def test_gpu_time_bad_input_returns_status_two(tmp_path, capsys, job, pods):
 def test_store_verify_attest_walkthrough(built_record, tmp_path, capsys):  # noqa: F811
     root, record = built_record
     path = write_record(root, record)
-    tool = _script("aisim-benchmark-evaluate", "check_eval_record.py")
+    tool = _script("aisim-onboard-validate", "check_eval_record.py")
 
     assert tool.main([str(path)]) == 0  # load + findings only
     info = json.loads(capsys.readouterr().out)
@@ -410,7 +435,7 @@ def test_incomplete_attempt_is_verified_but_not_attested(built_record, tmp_path,
         f"def fingerprint():\n    return {record.prediction.fingerprint!r}\n"
     )
     destination = tmp_path / "attested"
-    tool = _script("aisim-benchmark-evaluate", "check_eval_record.py")
+    tool = _script("aisim-onboard-validate", "check_eval_record.py")
     assert (
         tool.main(
             [str(path), "--truth-root", str(root), "--predictor", str(predictor), "--attest-root", str(destination)]
@@ -425,7 +450,7 @@ def test_incomplete_attempt_is_verified_but_not_attested(built_record, tmp_path,
 
 @pytest.mark.parametrize("has_previous", [False, True, None])
 def test_failed_predictor_import_restores_module(tmp_path, monkeypatch, has_previous):
-    tool = _script("aisim-benchmark-evaluate", "check_eval_record.py")
+    tool = _script("aisim-onboard-validate", "check_eval_record.py")
     previous = None if has_previous is None else object()
     if has_previous is not False:
         monkeypatch.setitem(sys.modules, "benchmark_predictor", previous)
@@ -458,7 +483,7 @@ def test_attestation_requires_a_predictor_and_copies_the_predecessor(built_recor
     write_record(root, previous)
     record = record.model_copy(update={"supersedes": previous.record_id})
     path = write_record(root, record)
-    tool = _script("aisim-benchmark-evaluate", "check_eval_record.py")
+    tool = _script("aisim-onboard-validate", "check_eval_record.py")
     dest = tmp_path / "separate-dataset"
     with pytest.raises(SystemExit) as exc:
         tool.main([str(path), "--attest-root", str(dest)])
@@ -505,7 +530,7 @@ def test_attestation_rejects_conflicting_destination_artifact(built_record, tmp_
         f"def fingerprint():\n    return {record.prediction.fingerprint!r}\n"
     )
     with pytest.raises(ValueError, match="integrity mismatch"):
-        _script("aisim-benchmark-evaluate", "check_eval_record.py").main(
+        _script("aisim-onboard-validate", "check_eval_record.py").main(
             [str(path), "--truth-root", str(root), "--predictor", str(predictor), "--attest-root", str(destination)]
         )
     assert target.read_bytes() == b"conflicting bytes" and not list(destination.rglob("*.json"))
@@ -514,7 +539,7 @@ def test_attestation_rejects_conflicting_destination_artifact(built_record, tmp_
 @pytest.mark.parametrize("same_content", [False, True])
 def test_concurrent_attestations_never_replace_published_artifacts(built_record, tmp_path, monkeypatch, same_content):  # noqa: F811
     root, record = built_record
-    tool = _script("aisim-benchmark-evaluate", "check_eval_record.py")
+    tool = _script("aisim-onboard-validate", "check_eval_record.py")
     content = b'{"writer":"A"}'
     (root / "finding.json").write_bytes(content)
     finding = Artifact(
@@ -590,7 +615,7 @@ def test_concurrent_attestations_never_replace_published_artifacts(built_record,
 
 def test_planner_requires_current_fingerprint_and_reads_only_selected_layer(built_catalog, capsys, monkeypatch):
     root, _ = built_catalog
-    plan = _script("aisim-benchmark-plan", "plan_catalog.py")
+    plan = _script("aisim-onboard", "plan_catalog.py")
     original_glob = Path.glob
 
     def glob(path, pattern):
@@ -655,7 +680,7 @@ def test_partial_accuracy_is_evaluate_only_and_catalog_download_is_sufficient(bu
     shutil.copytree(root / "catalog", downloaded / "catalog")
     fingerprint = PredictionIdentity.build("fpm_interpolation", {"p": "b" * 64}, NEW).fingerprint
     assert (
-        _script("aisim-benchmark-plan", "plan_catalog.py").main(
+        _script("aisim-onboard", "plan_catalog.py").main(
             [
                 "--dataset-root",
                 str(downloaded),
@@ -675,7 +700,7 @@ def test_partial_accuracy_is_evaluate_only_and_catalog_download_is_sufficient(bu
     assert next(r for r in Catalog(downloaded).rows(model=QWEN) if r.layer == "fpm").acc_mape_pct is None
     changed = PredictionIdentity.build("fpm_interpolation", {"p": "b" * 64}, NEW, code_version="new-behavior")
     assert (
-        _script("aisim-benchmark-plan", "plan_catalog.py").main(
+        _script("aisim-onboard", "plan_catalog.py").main(
             [
                 "--dataset-root",
                 str(downloaded),
@@ -719,13 +744,13 @@ def test_attestation_confines_identity_directories(built_record, tmp_path, escap
     args = [str(path), "--truth-root", str(root), "--predictor", str(predictor), "--attest-root", str(destination)]
     if escape != "symlink":
         # Identity values never form a path: separators are flattened, so the record lands under the attest root.
-        _script("aisim-benchmark-evaluate", "check_eval_record.py").main(args)
+        _script("aisim-onboard-validate", "check_eval_record.py").main(args)
         written = list(destination.rglob("*.json"))
         assert written and all(destination in p.parents for p in written)
         assert not outside.exists()
         return
     with pytest.raises(ValueError, match="unsafe|symlink|escapes"):
-        _script("aisim-benchmark-evaluate", "check_eval_record.py").main(args)
+        _script("aisim-onboard-validate", "check_eval_record.py").main(args)
     assert not outside.exists() or not list(outside.iterdir())
     assert not list(destination.rglob("*.parquet")) and not list(destination.rglob("*.json"))
 
@@ -733,7 +758,7 @@ def test_attestation_confines_identity_directories(built_record, tmp_path, escap
 def test_changed_source_is_not_published_to_the_final_path(built_record, tmp_path, monkeypatch):  # noqa: F811
     root, record = built_record
     path = write_record(root, record)
-    tool = _script("aisim-benchmark-evaluate", "check_eval_record.py")
+    tool = _script("aisim-onboard-validate", "check_eval_record.py")
     predictor = tmp_path / "predict.py"
     predictor.write_text(
         "def predict(inputs):\n    return inputs['tokens'] * 1.1 + (5.0 if inputs['tokens'] == 40 else 0.0)\n"
@@ -787,7 +812,7 @@ def test_history_import_publishes_each_record_with_its_hash_named_findings(built
         f"def fingerprint():\n    return {record.prediction.fingerprint!r}\n"
     )
     destination = tmp_path / "fresh-attest-root"
-    tool = _script("aisim-benchmark-evaluate", "check_eval_record.py")
+    tool = _script("aisim-onboard-validate", "check_eval_record.py")
     args = [str(path), "--truth-root", str(root), "--predictor", str(predictor), "--attest-root", str(destination)]
     assert tool.main(args) == 0
     out = json.loads(capsys.readouterr().out)

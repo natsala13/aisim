@@ -249,6 +249,7 @@ def _compile_scenario_references() -> dict[str, float]:
     references["wideep_trtllm::static_ctx"] = float(wt_ctx)
     references["wideep_trtllm::static_gen"] = float(wt_gen)
 
+    references.update(compile_parity._kimi_k31_gb300_references())
     missing = [key for key in _SCENARIO_KEYS if key not in references]
     assert not missing, f"scenario compute drifted from _SCENARIO_KEYS: {missing}"
     return references
@@ -295,6 +296,7 @@ def _engine_step_population() -> dict[tuple[str, str], object]:
 # key can never exist in one and not the other. Keep in lockstep with the
 # corresponding test classes in test_compile_engine_parity.py.
 _SCENARIO_KEYS = (
+    *compile_parity._KIMI_K31_GB300_OPS,
     "imbalance_scale::static_ctx",
     "imbalance_scale::static_gen",
     "imbalance_scale::mixed_step",

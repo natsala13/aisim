@@ -49,10 +49,10 @@ impl From<HandoffId> for Uuid {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferTimingMode {
-    /// Transfer time is based on every prompt token.
+    /// Price the full source footprint in prompt tokens for linear KV or transfer bytes for grouped KV.
     #[default]
     FullPrompt,
-    /// Transfer time is based only on prompt tokens missing at the destination.
+    /// Price the missing destination footprint in prompt tokens for linear KV or transfer bytes for grouped KV.
     DestinationMissing,
 }
 
@@ -62,17 +62,19 @@ pub enum TransferTimingMode {
 /// The Replayer combines it with the destination's missing-token observation
 /// and schedules the virtual transfer completion.
 ///
-/// A grouped KV source counts in units of one full-attention block.
-/// `full_prompt_tokens` is then the number of such blocks of the transferred
-/// prompt. `kv_bytes_per_token` is the payload of one block, summed over the
-/// full-attention groups. `state_bytes` is every fixed byte of the request.
+/// A linear KV source reports prompt tokens and bytes per token, with any
+/// fixed per-request contribution in `state_bytes`. A grouped KV source
+/// reports the total transfer payload in bytes in `full_prompt_tokens`,
+/// including state. It sets `kv_bytes_per_token` to `Some(1)` and
+/// `state_bytes` to zero. The destination reports its missing footprint
+/// in the same units as the source.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HandoffTransferTiming {
     /// Which prompt footprint contributes to transfer time.
     pub mode: TransferTimingMode,
-    /// Full source prompt length.
+    /// Full source footprint: tokens for a linear cache, bytes for a grouped cache.
     pub full_prompt_tokens: usize,
-    /// Modeled KV bytes occupied by one prompt token.
+    /// Modeled bytes per unit of the reported footprint; one for a grouped cache.
     pub kv_bytes_per_token: Option<usize>,
     /// Bytes sent once per request whatever the prompt footprint, such as one
     /// recurrent-state copy. Zero for token-only KV.
@@ -88,7 +90,8 @@ pub struct HandoffTransferTiming {
 }
 
 impl HandoffTransferTiming {
-    /// Calculate transfer delay in milliseconds.
+    /// Calculate transfer delay in milliseconds. The destination reports missing prompt tokens
+    /// for linear KV and missing transfer bytes for grouped KV.
     ///
     /// Returns `None` when the source did not provide a complete timing model
     /// or when bandwidth is non-positive. In that case the Replayer may apply

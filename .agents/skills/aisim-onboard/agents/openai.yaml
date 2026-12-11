@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Onboard"
+  short_description: "Plan and run model onboarding with little compute"
+  default_prompt: "Use $aisim-onboard to get this model simulating in AISim on my GPU and framework: resolve the target from source metadata, find existing data and results, choose the op or FPM route, estimate GPU-hours per step, and run only the steps my compute and go-ahead allow."
+
+policy:
+  allow_implicit_invocation: true

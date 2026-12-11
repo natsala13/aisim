@@ -6,11 +6,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from aisim.sdk import common
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.config import ModelConfig, RuntimeConfig
-from aisim.sdk.performance_result import MoECommFallback
-from aisim.sdk.step_estimate import MixedStepInput, StepEstimate
+from aisim_core.sdk import common
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.config import ModelConfig, RuntimeConfig
+from aisim_core.sdk.performance_result import MoECommFallback
+from aisim_core.sdk.step_estimate import MixedStepInput, StepEstimate
 
 pytestmark = pytest.mark.unit
 
@@ -192,7 +192,7 @@ class TestAFDPartitionActivationScaling:
 
     @classmethod
     def _model(cls, *, nextn: int):
-        from aisim.sdk.models import get_model
+        from aisim_core.sdk.models import get_model
 
         model = get_model(cls.MODEL, ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1), "vllm")
         model.config.nextn = nextn
@@ -211,7 +211,7 @@ class TestAFDPartitionActivationScaling:
         )
 
     def _partition_activations(self, *, nextn: int, num_tokens: int) -> float:
-        from aisim.sdk.backends.factory import get_backend
+        from aisim_core.sdk.backends.factory import get_backend
 
         return get_backend("vllm").get_partition_memory_usage(
             self._model(nextn=nextn),
@@ -255,7 +255,7 @@ def test_run_static_latency_only_matches_run_static_latency(
     mode: str,
     latency_correction_scale: float,
 ) -> None:
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     def _fake_rust_breakdown(model_arg, database_arg, runtime_config_arg, mode_arg, stride_arg, scale_arg):
         # Mode- and scale-aware like the real bridge: the engine applies the
@@ -311,7 +311,7 @@ def test_run_static_can_route_to_rust_engine_step_backend(
     model,
     database,
 ) -> None:
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     calls = []
 
@@ -383,7 +383,7 @@ def test_run_static_declares_mtp_decode_share_per_mode(
     only static engine-step executor); memory sizing stays a Python
     ``_get_memory_usage`` call, which is the surface under test here.
     """
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     def _fake_rust_breakdown(model_arg, database_arg, runtime_config_arg, mode_arg, stride_arg, scale_arg):
         ctx = {"context_attention": 1.0}
@@ -471,7 +471,7 @@ def test_trtllm_budget_path_ignores_the_decode_share() -> None:
     forwarded and the legacy full ``(nextn+1)`` multiplier is retained on that
     path pending its own analysis (tracked in AIC-1755).
     """
-    from aisim.sdk.backends.factory import get_backend
+    from aisim_core.sdk.backends.factory import get_backend
 
     agg_extra = {"max_num_tokens": 8192, "max_seq_len": 4096, "free_gpu_memory_fraction": 0.9}
     kwargs = get_backend("trtllm")._memory_usage_kwargs_for_agg(
@@ -580,7 +580,7 @@ def test_run_mixed_returns_components_and_counts_speculative_query_tokens(
     model,
     database,
 ) -> None:
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     calls: list[dict] = []
 
@@ -635,7 +635,7 @@ def test_run_mixed_rust_path_returns_the_same_structured_contract(
     real energy, per-component splits, and the Python branch's per-op keys
     (raw non-attention names plus the two literal attention keys) — the
     synthetic "rust_engine_step_mixed" key no longer exists."""
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     model._nextn = 2
     monkeypatch.setattr(base_backend_module, "should_use_rust_engine_step", lambda *args: True)
@@ -687,7 +687,7 @@ def test_get_genonly_step_latency_rust_path_returns_decode_breakdown_verbatim(
     verbatim — real op names, real per-op energy (no synthetic
     "rust_engine_step_generation" key) — without running the Python static
     step."""
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     calls = []
     breakdown = (
@@ -1020,7 +1020,7 @@ def test_run_mixed_derives_effective_multimodal_isl_for_direct_calls(
     run_static / run_agg model it. Text isl=8 plus 16 visual tokens gives
     effective isl 24 — the visual adjustment happens before the bridge call,
     not inside the engine."""
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     model.encoder_config = _vision_encoder_config()
 
@@ -1112,7 +1112,7 @@ def test_run_static_latency_only_zeroes_energy_with_paired_keys(
     """include_energy=False must zero the energy dicts while keeping their
     key sets identical to the latency dicts (the power coverage gate pairs
     latency and energy by name)."""
-    from aisim.sdk.backends import base_backend as base_backend_module
+    from aisim_core.sdk.backends import base_backend as base_backend_module
 
     monkeypatch.setattr(
         base_backend_module,
@@ -1193,8 +1193,6 @@ def test_step_requires_a_real_perf_database(
 def test_run_agg_retains_schedule_weighted_energy_for_publication(
     backend, model, database, monkeypatch, encoder_energy, expected_coverage, published
 ):
-    from aisim.legacy_cli.api import _apply_power_coverage_gate
-
     monkeypatch.setattr(backend, "_mix_step_efficiency", lambda *_: 0.5)
     monkeypatch.setattr(
         backend,
@@ -1232,19 +1230,14 @@ def test_run_agg_retains_schedule_weighted_energy_for_publication(
     assert summary.get_power_data_coverage() == pytest.approx(expected_coverage)
     raw = summary.get_result_dict()
     assert raw["power_w"] == pytest.approx((63000.0 + encoder_energy) / 80.0)
-    gated = _apply_power_coverage_gate(summary, raw)
-    assert (gated["power_w"] is not None) is published
-    assert {k: v for k, v in gated.items() if not k.startswith("power_")} == {
-        k: v for k, v in raw.items() if not k.startswith("power_")
-    }
+    # The summary keeps the raw watts; its coverage decides whether a caller may publish them.
+    assert bool(summary.has_sufficient_power_data()) is published
 
 
 @pytest.mark.parametrize("covered,expected,published", [(9.0, 0.9, True), (8.9, 0.89, False), (0.0, 0.0, False)])
 def test_run_agg_zero_decode_steps_do_not_change_energy_coverage(
     backend, model, database, monkeypatch, covered, expected, published
 ):
-    from aisim.legacy_cli.api import _apply_power_coverage_gate
-
     mixed = StepEstimate(latency_ms=10.0, energy_wms=1000.0 if covered else 0.0, covered_latency_ms=covered)
     unused_decode = StepEstimate(latency_ms=1000.0, energy_wms=1000000.0, covered_latency_ms=1000.0)
     monkeypatch.setattr(backend, "run_mixed", lambda *_: mixed)
@@ -1257,4 +1250,5 @@ def test_run_agg_zero_decode_steps_do_not_change_energy_coverage(
     )
     assert summary.get_aggregate_energy_breakdown()["genonly_step"].latency_ms == 0
     assert summary.get_power_data_coverage() == pytest.approx(expected)
-    assert (_apply_power_coverage_gate(summary, summary.get_result_dict())["power_w"] is not None) is published
+    watts = summary.get_result_dict()["power_w"]
+    assert (watts is not None and bool(summary.has_sufficient_power_data())) is published

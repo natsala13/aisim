@@ -29,6 +29,10 @@ means missing energy evidence, not a zero-power operation.
 | `EMPIRICAL` | Use the implemented data-calibrated empirical path. Calibration is still required for table-backed operations. |
 | `SOL` / `SOL_FULL` | Analytical speed-of-light paths where implemented; detailed decomposition can have narrower support. |
 
+For SGLang MoE dispatch and combine with pure tensor parallelism, `SOL_FULL`
+reports the scaled all-reduce ring latency with source `sol`. The math and
+device-memory components are both zero because the bound comes from link bandwidth.
+
 Data-source inheritance and empirical transfer are different. A row inherited
 from an approved measured donor is still collected data. An estimated
 cross-shape or cross-precision transfer must retain its transfer provenance.

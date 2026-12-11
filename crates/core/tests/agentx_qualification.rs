@@ -778,3 +778,140 @@ fn snapshot_warmup_and_profile_reports_are_pinned() {
     ];
     assert_eq!(actual, expected);
 }
+
+/// [`g2_spec`] whose two-block G2 holds one prompt's complete blocks, over an
+/// eight-block G3 on the aggregated or prefill workers. A read restores G3
+/// into G2 and then into G1.
+fn g3_spec(disaggregated: bool, write_gbps: f64, read_gbps: f64) -> ReplaySpec {
+    let mut spec = g2_spec(disaggregated, false, Some(2), 1.0);
+    let role = if disaggregated {
+        spec.engine["prefill"] = serde_json::json!({"rank": spec.engine["rank"]});
+        &mut spec.engine["prefill"]["rank"]
+    } else {
+        &mut spec.engine["rank"]
+    };
+    role["g3_offload"] = serde_json::json!({
+        "scope": "worker_local",
+        "num_g3_blocks": 8,
+        "latency_to_first_byte_ms": 0.0,
+        "write_bandwidth_gbps": write_gbps,
+        "read_bandwidth_gbps": read_gbps,
+        "shared_read_bandwidth_gbps": 0.0,
+        "shared_write_bandwidth_gbps": 0.0,
+    });
+    spec
+}
+
+#[rstest]
+fn agentx_g3_restores_the_parent_g2_evicted(#[values(false, true)] disaggregated: bool) {
+    let run = |spec| {
+        run_g2(
+            spec,
+            WorkloadDriver::new_agentic_trace_with_lanes(g2_graph(), 4, 1).unwrap(),
+        )
+    };
+    let g2_only = run(g2_spec(disaggregated, false, Some(2), 1.0));
+    let g3 = run(g3_spec(disaggregated, 1.0, 1.0));
+    let slow = run(g3_spec(disaggregated, 1.0, 0.01));
+    // The child's two blocks fill G2, so only G3 still holds the parent.
+    let reused = |report: &ReplayReport| {
+        g2_request(report, "restore").first_admission_host_reused_input_tokens
+    };
+    assert_eq!(reused(&g2_only), Some(0));
+    assert_eq!(reused(&g3), Some(8));
+    let stats = g3.g3_offload.as_ref().unwrap();
+    assert_eq!((stats.lookup_hits, stats.read.completed_jobs), (2, 1));
+    assert_eq!(stats.read.completed_bytes, 2_000_000);
+    assert!(g3.committed_prefill_tokens < g2_only.committed_prefill_tokens);
+    let admission_wait = |report: &ReplayReport| {
+        let request = g2_request(report, "restore");
+        request.first_admit_ms.unwrap() - request.dispatched_at_ms.unwrap()
+    };
+    // The two 1 MB blocks need 200 ms on the slow G3 read link.
+    assert!(admission_wait(&slow) >= admission_wait(&g3) + 190.0);
+    assert_eq!(slow.request_counts.completed_requests, 4);
+}
+
+#[rstest]
+fn agentx_g3_warmup_waits_for_writes_and_reports_only_the_profile(
+    #[values(false, true)] disaggregated: bool,
+) {
+    // The primer's two-block G3 write takes 80 ms, longer than the warmup.
+    let spec = g3_spec(disaggregated, 0.025, 1.0);
+    let warm = run_g2(spec, g2_snapshot_driver(true, false));
+    let phases = warm.agentic_phases.as_ref().unwrap();
+    let settled = phases
+        .requests
+        .iter()
+        .filter_map(|row| row.quiescent_at_ms)
+        .max_by(f64::total_cmp)
+        .unwrap();
+    assert!(
+        phases.profile_start_ms.unwrap() >= settled + 20.0,
+        "{phases:?}"
+    );
+    // The primer's blocks stay in G3 for the profile; its write is not counted.
+    assert_eq!(
+        g2_request(&warm, "restore").first_admission_host_reused_input_tokens,
+        Some(8)
+    );
+    let stats = warm.g3_offload.as_ref().unwrap();
+    assert_eq!(
+        (stats.write.completed_jobs, stats.read.completed_jobs),
+        (2, 1)
+    );
+    assert_eq!(stats.resident_blocks, 6);
+}
+
+#[test]
+fn agentx_g3_recycled_plays_restore_only_their_own_prefix_and_cancel_cleanly() {
+    let profile = |seconds, spec: ReplaySpec| {
+        let mut driver = g2_snapshot_driver(false, true);
+        driver
+            .enable_agentic_profile(AgenticProfileOptions {
+                duration_seconds: seconds,
+                response_grace_seconds: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        run_g2(
+            ReplaySpec {
+                max_sim_time_ms: None,
+                ..spec
+            },
+            driver,
+        )
+    };
+    // A store that finds G2 full of in-flight copies is skipped, so unlimited
+    // store links let every play's seed reach G2 and G3.
+    let mut spec = g3_spec(false, 0.0, 1.0);
+    spec.engine["rank"]["native_host_offload"]["d2h_bandwidth_gbps"] = serde_json::json!(0.0);
+    let report = profile(0.3, spec);
+    assert!(report.agentic_profile.as_ref().unwrap().plays_started >= 4);
+    for row in &report.per_request {
+        let own_prefix = row.request_id.as_deref() == Some("restore");
+        assert_eq!(
+            row.first_admission_host_reused_input_tokens,
+            Some(if own_prefix { 8 } else { 0 }),
+            "{row:?}"
+        );
+    }
+    // Every block written is still resident or was evicted.
+    let stats = report.g3_offload.as_ref().unwrap();
+    assert_eq!(stats.pending_blocks, 0);
+    assert_eq!(
+        stats.write.completed_bytes,
+        1_000_000 * (stats.evictions + stats.resident_blocks as u64)
+    );
+    // The restored parent's G3 read outlasts the profile.
+    let report = profile(0.1, g3_spec(false, 1.0, 0.001));
+    let outcome = report.agentic_profile.as_ref().unwrap();
+    assert_eq!(outcome.canceled_requests, 1, "{outcome:?}");
+    assert_eq!(outcome.server_unsettled_requests, 0);
+    assert_eq!(outcome.finished_at_ms, Some(100.0));
+    let stats = report.g3_offload.as_ref().unwrap();
+    assert_eq!(
+        (stats.read.submitted_jobs, stats.read.completed_jobs),
+        (1, 0)
+    );
+}

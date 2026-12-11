@@ -8,8 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 AISim predicts LLM serving behavior and searches for deployment
 configurations offline, without bringing up a GPU serving cluster. The Python
 package includes the simulation engine, performance estimator and profiles,
-Replay, Sweeper, and deployment generation through the compatibility CLI and
-generator SDK.
+Replay, Sweeper, and deployment generation through the generator API.
 
 [Website](https://ai-dynamo.org/aisim/) ·
 [Repository](https://github.com/ai-dynamo/aisim) ·
@@ -117,8 +116,7 @@ Inspect `recommendation/recommendation.json` for search results and
 `recommendation/recommendations/` for concrete prediction YAML files to replay.
 The [CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/reference/cli.md)
 covers workload inputs, latency constraints, and detailed output. To create
-deployment manifests and launch scripts, use the bundled compatibility CLI or
-generator SDK; see the
+deployment manifests and launch scripts, use the generator API; see the
 [deployment generation guide](https://github.com/ai-dynamo/aisim/blob/main/docs/sweeper/deployment-generation.md).
 
 ## Documentation and coverage
@@ -145,21 +143,19 @@ Estimator coverage is separate from serving-accuracy and deployment validation.
 Use the published evidence for your workload and verify deployment choices with
 real benchmarks.
 
-## Legacy CLI compatibility
+## Migrating from AIConfigurator
 
-The wheel provides the legacy `aiconfigurator` command through AISim 0.13.0.
-Removal is targeted for AISim 0.14.0, after every remaining workflow has a
-verified replacement in the unified CLI. Use `aisim` for new prediction and
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
+it, the wheel installs no `aiconfigurator` command. Use `aisim` for prediction and
 recommendation workflows. The
 [migration guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/migration.md)
-explains replacements and remaining differences; the
-[legacy CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/cli.md)
-documents retained commands.
+maps each AIC command to its replacement and lists the workflows that have
+none.
 
 The canonical Python imports are `aisim` and `aisim_core`. AISim
 0.13.0 removes the `aiconfigurator` and `aiconfigurator_core` import namespaces;
 see the [Python source migration guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/migration.md#python-imports-and-resources)
-for replacement imports. The legacy executable remains available as described above.
+for replacement imports.
 
 When upgrading from standalone AIConfigurator, remove the old distributions first
 so that AISim owns the installed files:

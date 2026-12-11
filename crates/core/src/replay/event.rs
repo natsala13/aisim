@@ -43,6 +43,7 @@ pub(crate) struct WorkerCompletionPayload<Events: EngineEventBatch = ()> {
     pub(crate) artifact_pass_end_kv_events: Option<Box<[KvEvent]>>,
     pub(crate) progress: EngineProgress,
     pub(crate) fpm: Option<ForwardPassSnapshot>,
+    pub(crate) sampled_prompt_tokens: u64,
     pub(crate) accept_length_output_tokens: usize,
     pub(crate) accept_length_decode_forwards: usize,
 }

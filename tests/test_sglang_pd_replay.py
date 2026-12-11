@@ -82,20 +82,60 @@ def test_round_robin_decode_keeps_the_default_placement():
     assert runtime.execution_spec["spec"]["adapters"]["placement"]["config"] is None
 
 
-def test_load_balance_method_is_a_disaggregated_decode_setting():
-    with pytest.raises(ValueError, match="only for the disaggregated decode role"):
+def test_load_balance_method_is_an_aggregated_or_decode_setting():
+    with pytest.raises(ValueError, match="and the disaggregated decode role"):
         CorePredictionConfig.model_validate(_public(prefill={"load_balance_method": "total_tokens"}))
     aggregated = _public()
     aggregated["engine"]["mode"] = "aggregated"
     aggregated["engine"]["workers"] = {"aggregated": _worker(load_balance_method="total_tokens")}
-    with pytest.raises(ValueError, match="only for the disaggregated decode role"):
-        CorePredictionConfig.model_validate(aggregated)
+    CorePredictionConfig.model_validate(aggregated)
 
 
 def test_replay_spec_rejects_load_balance_method_outside_decode():
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(_public()))
     spec.backend_deployment.prefill_engine_args["load_balance_method"] = "total_tokens"
-    with pytest.raises(ValueError, match="applies only to the decode role"):
+    with pytest.raises(ValueError, match="applies only to the aggregated and decode roles"):
+        EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
+
+
+def test_session_affinity_pins_both_disaggregated_pools_and_must_match():
+    both = _public(prefill={"session_affinity": True}, decode={"session_affinity": True})
+    for source, expected in (
+        (
+            {
+                "type": "synthetic-session",
+                "new_input_tokens_per_turn": 128,
+                "output_tokens_per_turn": 1,
+                "session": {"turns": 2},
+            },
+            True,
+        ),
+        (both["traffic"]["source"], False),  # one request per session: nothing to pin
+    ):
+        both["traffic"] = {
+            "source": source,
+            "load": {"type": "concurrency", "concurrency": 1},
+            "stop": {"sessions": 1} if expected else {"requests": 1},
+        }
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(both))
+        runtime = RecordingRuntime()
+        EngineReplayRunnerFactory(runtime=runtime).create(0).run(spec)
+        execution = runtime.execution_spec.get("spec", runtime.execution_spec)
+        assert execution["adapters"]["placement"]["config"] == ({"session_affinity": True} if expected else None)
+        assert "session_affinity" not in json.dumps(execution["engine"])
+
+    with pytest.raises(ValueError, match="session_affinity must match"):
+        CorePredictionConfig.model_validate(_public(prefill={"session_affinity": True}))
+    del spec.backend_deployment.decode_engine_args["session_affinity"]
+    with pytest.raises(ValueError, match="prefill and decode session_affinity must match"):
+        EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
+
+
+@pytest.mark.parametrize("value", [0, None])
+def test_replay_spec_rejects_non_boolean_session_affinity(value):
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(_public()))
+    spec.backend_deployment.prefill_engine_args["session_affinity"] = value
+    with pytest.raises(ValueError, match=f"prefill session_affinity must be a boolean, got {value!r}"):
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
 
 

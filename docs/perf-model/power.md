@@ -10,8 +10,8 @@ schema-v8 FPM component energy. Unified prediction and recommendation display
 `power_w` and `power_coverage`. Use `predict --detail energy` for the
 breakdown. Combined EPD power remains unavailable.
 
-SDK static, aggregate, and disaggregated results and legacy `cli_estimate()`
-use the same 90% coverage threshold. For mixed FPM, measured prefill energy
+SDK static, aggregate, and disaggregated results use the same 90% coverage
+threshold. For mixed FPM, measured prefill energy
 is retained and decode marginal energy subtracts the measured KV-floor
 baseline. A marginal with zero latency or missing target or floor power
 contributes zero energy. A positive-latency marginal with zero energy is
@@ -259,10 +259,8 @@ or direct method over a schema-8 vLLM self-benchmark table, on these paths:
 - the SDK `InferenceSession.run_static` (`static`, `static_ctx`,
   `static_gen`), `InferenceSession.run_agg` and
   `DisaggInferenceSession.run_disagg`;
-- `aiconfigurator cli estimate` with `--estimate-mode static`, `static_ctx`,
-  `static_gen`, `agg` or `disagg`, and the aggregated and disaggregated rows
-  of the `default` and `exp` sweeps, all without `--enable-epd` (EPD rows are
-  [withheld](#withheld-or-unsupported)).
+- the aggregated and disaggregated rows of SDK `Task` sweeps, all without
+  `enable_epd` (EPD rows are [withheld](#withheld-or-unsupported)).
 
 An aggregated run combines mixed steps with pure-decode steps. Non-speculative
 mixed steps retain measured prefill energy and subtract measured KV-floor
@@ -281,7 +279,7 @@ unchanged. A disaggregated row weights each worker's watts by its time:
 with `decode_ms = tpot * (osl - 1)`.
 
 The SDK applies the 0.9 [publication gate](#publication-gate) to FPM models
-itself, so direct SDK callers and the legacy CLI see the same result: below
+itself, so every direct SDK caller sees the same result: below
 the gate, `power_w` and the context, generation and end-to-end power getters
 return `None`, while latency, energy and the true coverage stay available.
 A disaggregated row has no watts when either worker withheld its own.
@@ -295,6 +293,120 @@ even on a powered table.
 A static or disaggregated FPM run over a schema-6 or 7 table now reports
 `power_w: None` instead of `0.0`. Its latency is unchanged.
 
+### Try the published H200 profile
+
+Schema-8 tables with measured power are published for Qwen/Qwen3-32B-FP8,
+TP2, vLLM 0.34.0 on H200 SXM, B200 SXM and GB200. The pins are marked as
+development, so
+`fetch` requires `--allow-unqualified`. To collect a measured-power profile, follow
+[Example F](fpm-self-service/examples.md#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power).
+
+Fetch the profile. The command prints the local folder and the
+`systems_paths` line for it:
+
+```bash
+aisim perf-model fetch qwen3_32b_fpm h200_sxm-vllm-fp8-tp2 --allow-unqualified
+```
+
+Run the prediction from the repository root, with the printed folder in place
+of `FOLDER`:
+
+```bash
+aisim predict --stack engine -c examples/cli/fpm-power-predict.yaml \
+  --set 'engine.ais_perf_model.systems_paths=["FOLDER"]' \
+  --detail energy --output-dir ./fpm-power-prediction
+```
+
+**Expected:** the summary reports `power_w` 546.13 W per GPU and
+`power_coverage` 100%, and `--detail energy` adds the prefill and decode
+breakdown. The workload is 256 synthetic requests of 2,048 input and 256
+output tokens at concurrency 8. Adding `--set traffic.load.concurrency=1`
+gives 461.74 W, and `--set traffic.load.concurrency=32` gives 658.56 W.
+
+The example file names the table's exact identity under
+`workers.aggregated`: MoE TP 2, a `bfloat16` KV cache and attention backend
+`default`. With another value the run stops with `No FPM cell matches`. See
+[`perf-model fetch`](../reference/cli.md#perf-model-fetch) for the cache and
+offline options.
+
+### Compare against captured H200 arrivals
+
+The measurement used a shared H200 SXM GPU pair with Qwen/Qwen3-32B-FP8
+(checkpoint `aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`), TP2/PP1/DP1, and
+vLLM 0.34.0 from Dynamo `c2dba18c6db916153db553925e1da51ccda0ef99`.
+The vLLM runtime OCI digest was
+`sha256:62d85e8a01c7739bc271bdb59f14b44b43ce2b581799ac51bd1083caf53f9653`.
+
+The comparison used the staged Linux x86-64 AISim 0.15.0 review wheel,
+`aisim-0.15.0-cp311-abi3-manylinux_2_34_x86_64.whl`. To reproduce it, set
+`wheel` to the local review wheel and run these commands from the repository
+root with `uv` installed.
+
+```bash
+wheel=/absolute/path/to/aisim-0.15.0-cp311-abi3-manylinux_2_34_x86_64.whl
+printf '%s  %s\n' e8ef1dc2d1da17fb2a9cc25ecd9b843ae6523c60da407f6b6597fb8d773477c5 "$wheel" | sha256sum -c
+uv venv --python 3.12 .venv-h200-power
+uv pip install --python .venv-h200-power/bin/python "$wheel"
+.venv-h200-power/bin/python examples/cli/fpm-power-prepare-h200.py ./fpm-h200
+for concurrency in 1 4 8; do
+  AIC_ALLOW_UNLISTED_VERSIONS=1 .venv-h200-power/bin/aisim predict \
+    --stack engine -c "fpm-h200/h200-c${concurrency}.yaml" \
+    --detail energy --capture-per-request \
+    --output-dir "fpm-h200/h200-c${concurrency}"
+done
+```
+
+The preparation script checks the Parquet and metadata hashes in the
+[packaged pin manifest](../../python/aisim/src/aisim_core/systems/profiles/qwen3_32b_fpm/hf_dataset.json).
+It turns the captured submit offsets into three timestamped Mooncake traces.
+Each trace has 64 requests with 2,048 input and 256 output tokens and no
+shared prefixes. Replay uses the same offered arrivals and request lengths.
+In-flight concurrency can differ when Replay completion times differ.
+
+Measured watts are the two GPUs' NVML energy over scheduler busy intervals,
+normalized per GPU. Replay reports its modeled active-forward `power_w`.
+Latency uses submit, first visible token, and last visible token timestamps
+on both sides. Paired values are measured / Replay.
+
+| Captured concurrency | Active-forward W/GPU | Power error | `power_coverage` | Mean TTFT (ms) | Mean TPOT (ms) | Mean request latency (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 461.58 / 463.33 | +0.38% | 100% | 89.18 / 98.60 | 7.70 / 8.08 | 2052.77 / 2158.61 |
+| 4 | 510.79 / 509.16 | −0.32% | 100% | 231.71 / 240.05 | 8.16 / 9.50 | 2312.80 / 2663.53 |
+| 8 | 553.57 / 550.95 | −0.47% | 100% | 437.26 / 447.01 | 8.89 / 9.24 | 2703.02 / 2802.67 |
+
+All three cases passed the 90% coverage and 10% aggregate active-forward
+power error criteria across the NVML energy-attribution bounds. At
+captured concurrency 4, Replay reached eight in-flight requests and mean
+request latency was 15.2% high. The aggregate results include 32 mixed
+prefill/decode steps at concurrency 4 and 16 at concurrency 8. NVML sampling
+could not isolate their energy tightly enough to evaluate the separate
+10% mixed-step power criterion.
+
+### Compare against captured B200 SXM and GB200 arrivals
+
+Use the environment above, then prepare and run each hardware case. The
+[dataset pin](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f3a67509673fafa379ccbda4192fc6085ea51d15)
+covers both sets of profile files. The preparation script checks their hashes
+and reconstructs the three original request traces from relative submit times.
+
+```bash
+for hardware in b200_sxm gb200; do
+  gpu=${hardware%_sxm}
+  output_dir="./fpm-${gpu}"
+  .venv-h200-power/bin/python examples/cli/fpm-power-prepare-h200.py \
+    "$output_dir" --hardware "$hardware"
+  for concurrency in 1 4 8; do
+    case_name="${gpu}-c${concurrency}"
+    AIC_ALLOW_UNLISTED_VERSIONS=1 .venv-h200-power/bin/aisim predict \
+      --stack engine -c "$output_dir/$case_name.yaml" \
+      --detail energy --capture-per-request --output-dir "$output_dir/$case_name"
+  done
+done
+```
+
+See the [B200 SXM and GB200 benchmark evidence](../../benchmarks/evidence/fpm-power-b200-gb200.md)
+for measured and Replay power, latency, and the mixed-step qualification limits.
+
 ### Withheld or unsupported
 
 These report no numeric FPM watts in V1. Latency is unaffected.
@@ -306,7 +418,7 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | Draft-scheme FPM (FPM target with operation-level draft, such as EAGLE-3) | Watts withheld pending qualification. |
 | Speculative Option 1 (`draft_length`) and Option 2 (measured SD-round tables) | Latency-only. |
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
-| EPD (`--enable-epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
+| EPD (`enable_epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
 | GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables | Latency-only. V1 covers the vLLM self-benchmark only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |

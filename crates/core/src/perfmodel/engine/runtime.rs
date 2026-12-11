@@ -5,7 +5,7 @@
 
 //! `Engine`: the compiled-spec execution core.
 //!
-//! Mirrors `aisim.sdk.backends.base_backend`'s static orchestration
+//! Mirrors `aisim_core.sdk.backends.base_backend`'s static orchestration
 //! (`run_static` / `run_static_latency_only` / `_run_static_breakdown` /
 //! `_run_context_phase` / `_run_generation_phase`) but executes a precompiled
 //! [`EngineSpec`] — Python no longer walks the op list per call. The per-phase
@@ -220,6 +220,28 @@ fn extend_per_op_fallbacks(
     }
 }
 
+/// The fallbacks `r` executed in `inference_phase`, as one op's metadata.
+fn per_op_fallbacks(
+    inference_phase: &'static str,
+    r: &PerformanceResult,
+) -> Option<MoeCommFallbackValues> {
+    let mut fallbacks = None;
+    for fallback in r.moe_comm_fallbacks.iter() {
+        insert_per_op_fallback(
+            &mut fallbacks,
+            (
+                inference_phase,
+                fallback.comm_backend,
+                fallback.requested_ep_size,
+                fallback.requested_node_num,
+                fallback.measurement_ep_size,
+                fallback.measurement_node_num,
+            ),
+        );
+    }
+    fallbacks
+}
+
 impl PerOpFold {
     fn new(inference_phase: &'static str) -> Self {
         Self {
@@ -254,20 +276,7 @@ impl PerOpFold {
     fn add_at(&mut self, position: Option<usize>, op: &Op, r: &PerformanceResult) {
         let name = op.name();
         let source = r.source.as_str();
-        let mut fallbacks = None;
-        for fallback in r.moe_comm_fallbacks.iter() {
-            insert_per_op_fallback(
-                &mut fallbacks,
-                (
-                    self.inference_phase,
-                    fallback.comm_backend,
-                    fallback.requested_ep_size,
-                    fallback.requested_node_num,
-                    fallback.measurement_ep_size,
-                    fallback.measurement_node_num,
-                ),
-            );
-        }
+        let fallbacks = per_op_fallbacks(self.inference_phase, r);
         if let Some(entry) = position.map(|position| &mut self.entries[position]) {
             entry.1 += r.latency_ms;
             entry.2 += r.energy_wms;
@@ -408,8 +417,14 @@ impl SolQueryMemo {
 /// executed values, sources and fallbacks folded like [`PerOpFold`], plus the
 /// SOL comparison [`Engine::static_phase_diagnostics`] reports, priced at each
 /// operation's own runtime context. A name's SOL stops at its first failure.
+/// Entry `k` folds name slot `k`, so a slotted walk copies no name.
 struct RankOperationFold {
-    fold: PerOpFold,
+    /// The walk's slot names; `None` folds by name.
+    names: Option<Arc<[String]>>,
+    /// The names a walk without slots met, in order: its slots.
+    own_names: Vec<String>,
+    values: PerOpSlotFold,
+    fallbacks: Vec<Option<MoeCommFallbackValues>>,
     sols: Vec<Option<Result<super::diagnostics::SolDiagnostics, AicError>>>,
     sol_db: PerfDatabase,
     sol_queries: SolQueryMemo,
@@ -418,7 +433,13 @@ struct RankOperationFold {
 impl RankOperationFold {
     fn new(db: &PerfDatabase) -> Self {
         Self {
-            fold: PerOpFold::new("context"),
+            names: None,
+            own_names: Vec::new(),
+            values: PerOpSlotFold {
+                entries: Vec::new(),
+                misordered: false,
+            },
+            fallbacks: Vec::new(),
             sols: Vec::new(),
             sol_db: db.sol_full_view(),
             sol_queries: SolQueryMemo::default(),
@@ -427,7 +448,13 @@ impl RankOperationFold {
 
     /// Start a walk over `names`' slots, or by name without them.
     fn begin(&mut self, names: Option<&Arc<[String]>>) {
-        self.fold.slots = vec![None; names.map_or(0, |names| names.len())];
+        debug_assert!(self.sols.is_empty());
+        // A walk folds one entry per name slot.
+        let slots = names.map_or(0, |names| names.len());
+        self.values.entries.reserve_exact(slots);
+        self.fallbacks.reserve_exact(slots);
+        self.sols.reserve_exact(slots);
+        self.names = names.cloned();
     }
 
     /// Fold `op`'s `result` executed in `inference_phase` at the `runtime`
@@ -450,19 +477,36 @@ impl RankOperationFold {
             result.latency_ms /= divisor;
             result.energy_wms /= divisor;
         }
-        let position = match slot {
-            Some(slot) => self.fold.slots[slot],
-            None => self.fold.entries.iter().position(|e| e.0 == op.name()),
-        };
-        let entry = position.unwrap_or(self.sols.len());
-        if position.is_none() {
-            if let Some(slot) = slot {
-                self.fold.slots[slot] = Some(entry);
+        let entry = match (&self.names, slot) {
+            (Some(names), Some(slot)) => {
+                debug_assert_eq!(names[slot], op.name());
+                slot
             }
+            (Some(_), None) => {
+                // A slotted walk reported an operation without a slot.
+                self.values.misordered = true;
+                return;
+            }
+            (None, _) => match self.own_names.iter().position(|name| name == op.name()) {
+                Some(known) => known,
+                None => {
+                    self.own_names.push(op.name().to_owned());
+                    self.own_names.len() - 1
+                }
+            },
+        };
+        let value = (result.latency_ms, result.energy_wms, result.source.as_str());
+        self.values.add_value(entry, value);
+        if self.values.misordered {
+            // The walk reports no operations ([`Engine::rank_diagnostics`]).
+            return;
+        }
+        if entry == self.sols.len() {
+            self.fallbacks.push(None);
             self.sols.push(None);
         }
-        self.fold.inference_phase = inference_phase;
-        self.fold.add_at(position, op, &result);
+        let fallbacks = per_op_fallbacks(inference_phase, &result);
+        extend_per_op_fallbacks(&mut self.fallbacks[entry], fallbacks);
         let sol = &mut self.sols[entry];
         if matches!(sol, Some(Err(_))) {
             return;
@@ -484,15 +528,6 @@ impl RankOperationFold {
             (_, next) => next,
         });
     }
-
-    fn into_operations(self) -> Vec<super::diagnostics::StaticOperationDiagnostics> {
-        self.fold
-            .into_values()
-            .into_iter()
-            .zip(self.sols)
-            .map(|(entry, sol)| operation_diagnostics(entry, sol))
-            .collect()
-    }
 }
 
 /// Name-folded operation values of one operation-graph rank: each name's
@@ -502,6 +537,51 @@ impl RankOperationFold {
 pub(crate) struct RankOperationValues {
     pub(crate) names: Arc<[String]>,
     pub(crate) values: Vec<PerOpSlotValue>,
+}
+
+/// Diagnostics of one operation-graph rank: its operations' names and values,
+/// as [`RankDetail::Values`] reports them, and operation `k`'s `details[k]`.
+#[derive(Debug)]
+pub(crate) struct RankDiagnostics {
+    operations: RankOperationValues,
+    details: Vec<super::diagnostics::OperationDetails>,
+}
+
+/// One operation of [`RankDiagnostics`]: `(name, latency_ms, energy_wms,
+/// source, details)`.
+pub(crate) type RankOperation<'a> = (
+    &'a str,
+    f64,
+    f64,
+    &'a str,
+    &'a super::diagnostics::OperationDetails,
+);
+
+impl RankDiagnostics {
+    /// The operations, in fold order.
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = RankOperation<'_>> + Clone {
+        let values = self.operations.names.iter().zip(&self.operations.values);
+        values
+            .zip(&self.details)
+            .map(|((name, &(latency_ms, energy_wms, source)), details)| {
+                (name.as_str(), latency_ms, energy_wms, source, details)
+            })
+    }
+
+    /// The operations as [`Engine::forward_pass_estimate`] reports them.
+    pub(crate) fn static_operations(&self) -> Vec<super::diagnostics::StaticOperationDiagnostics> {
+        let operations = self.iter();
+        let operations = operations.map(|(name, latency_ms, energy_wms, source, details)| {
+            super::diagnostics::StaticOperationDiagnostics {
+                name: name.to_owned(),
+                latency_ms,
+                energy_wms,
+                source: source.into(),
+                details: details.clone(),
+            }
+        });
+        operations.collect()
+    }
 }
 
 /// What an operation-graph rank of [`Engine::forward_pass_ranks`] reports
@@ -543,7 +623,7 @@ pub(crate) struct RankPricing {
     /// A whole-model FPM rank's phase terms; empty for an operation graph.
     pub(crate) fpm_terms: FpmRankTerms,
     /// [`RankDetail::Diagnostics`] of an operation graph.
-    pub(crate) diagnostics: Option<Vec<super::diagnostics::StaticOperationDiagnostics>>,
+    pub(crate) diagnostics: Option<RankDiagnostics>,
     /// What a caller derives from this pricing ([`Self::derived`]).
     derived: OnceLock<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -581,9 +661,12 @@ pub(crate) struct NativeIteration {
 /// latency.
 enum RankObserver<'a> {
     Latency,
-    /// Diagnostics: a whole-model rank's direct FPM lookups or an operation
+    /// Diagnostics: a whole-model rank's direct FPM lookups, or an operation
     /// graph's operations with their SOL comparison.
-    Diagnostics(&'a mut crate::FpmRankEstimate),
+    Diagnostics(
+        &'a mut crate::FpmRankEstimate,
+        &'a mut Option<RankDiagnostics>,
+    ),
     /// An operation graph's operation values; whole-model FPM leaves `None`.
     Values(&'a mut Option<RankOperationValues>),
 }
@@ -973,7 +1056,22 @@ fn operation_diagnostics(
     (name, latency_ms, energy_wms, source, fallbacks): PerOpValueWithMetadata,
     sol: Option<Result<super::diagnostics::SolDiagnostics, AicError>>,
 ) -> super::diagnostics::StaticOperationDiagnostics {
-    use super::diagnostics::{ExecutedFallback, OperationDetails, StaticOperationDiagnostics};
+    super::diagnostics::StaticOperationDiagnostics {
+        name,
+        latency_ms,
+        energy_wms,
+        source: source.into(),
+        details: operation_details(fallbacks, sol),
+    }
+}
+
+/// Public details of one name-folded operation: the fallbacks it executed
+/// and its SOL comparison.
+fn operation_details(
+    fallbacks: Option<MoeCommFallbackValues>,
+    sol: Option<Result<super::diagnostics::SolDiagnostics, AicError>>,
+) -> super::diagnostics::OperationDetails {
+    use super::diagnostics::{ExecutedFallback, OperationDetails};
     let (sol, sol_unavailable_reason) = match sol {
         Some(Ok(sol)) if sol.is_valid() => (Some(sol), None),
         Some(Err(error)) => (None, Some(error.to_string())),
@@ -1003,17 +1101,11 @@ fn operation_diagnostics(
             },
         )
         .collect();
-    StaticOperationDiagnostics {
-        name,
-        latency_ms,
-        energy_wms,
-        source: source.into(),
-        details: OperationDetails {
-            fpm_estimates: Vec::new(),
-            sol,
-            sol_unavailable_reason,
-            fallbacks,
-        },
+    OperationDetails {
+        fpm_estimates: Vec::new(),
+        sol,
+        sol_unavailable_reason,
+        fallbacks,
     }
 }
 
@@ -1274,6 +1366,7 @@ impl Engine {
                 "fpm_fmha_dtype requires forward_model='fpm'".into(),
             ));
         }
+        crate::operators::kimi_fused_allreduce::validate_spec(&spec, &db)?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         Self::validate_engine_database_mode(db.database_mode)?;
         if spec.engine.database_mode != db.database_mode {
@@ -1872,6 +1965,14 @@ impl Engine {
         serde_json::to_value(modes).expect("string map")
     }
 
+    pub(crate) fn validate_decode_prefill_timing(&self) -> Result<(), AicError> {
+        self.check_profile_phase(true)
+            .and_then(|()| self.validate_forward_pass_readiness(crate::ForwardPassWorkerType::Prefill))
+            .map_err(|reason| AicError::InvalidEngineConfig(format!(
+                "warm grouped decode can recompute a prompt suffix and requires prefill and decode timing on the destination. Supply matching destination data or turn off decode prefix caching: {reason}"
+            )))
+    }
+
     pub(crate) fn validate_forward_pass_readiness(
         &self,
         worker_type: crate::ForwardPassWorkerType,
@@ -2156,7 +2257,15 @@ impl Engine {
         while i < upper {
             // Python `s = isl + i + 1`. NOTE the `+1` — distinct from the FPM
             // bridge's `context_length = isl + i` packing convention.
-            let s = runtime.isl + i + 1;
+            let past = runtime.isl + i;
+            let ctx = generation_op_runtime(
+                bs,
+                runtime.beam_width,
+                past + 1,
+                runtime.gen_seq_imbalance_correction_scale,
+                0,
+                None,
+            );
             let repeat_count = stride.min(upper - i);
             // Per-step name fold FIRST (Python's per-iteration dict), with
             // the phase-dict source merge (mismatch -> Mixed, no
@@ -2166,10 +2275,8 @@ impl Engine {
                 Some(plan),
                 op_memo,
                 &self.db,
-                bs,
-                runtime.beam_width,
-                s,
-                runtime.gen_seq_imbalance_correction_scale,
+                &ctx,
+                past,
                 false,
                 |index, op, r| {
                     let r = r.into_owned();
@@ -3639,7 +3746,7 @@ impl Engine {
     }
 
     /// Evaluate an index-addressed sublist of the compiled GENERATION op list
-    /// at the decode-step shape (see [`Self::evaluate_context_ops`]).
+    /// at the decode-step shape. `s` includes the current decode token.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_generation_ops(
         &self,
@@ -3675,6 +3782,24 @@ impl Engine {
         Ok(strip_per_op_metadata(out.into_values()))
     }
 
+    fn validate_ad_hoc_ops(ops: &[Op]) -> Result<(), AicError> {
+        fn contains_kimi_curve(op: &Op) -> bool {
+            matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_))
+                || op
+                    .child_groups()
+                    .into_iter()
+                    .flatten()
+                    .any(contains_kimi_curve)
+        }
+        Self::reject_sd_round_ops(ops)?;
+        if ops.iter().any(contains_kimi_curve) {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi graph calibration requires a qualified compiled decode op".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Evaluate an ad-hoc op list (a JSON array of `OpSpec` objects, the same
     /// externally-tagged encoding `EngineSpec` uses) against this engine's
     /// database. Serves op lists that are deliberately NOT in the compiled
@@ -3695,7 +3820,7 @@ impl Engine {
         let ops: Vec<Op> = serde_json::from_str(ops_json).map_err(|e| {
             AicError::InvalidEngineConfig(format!("evaluate_ops_json: invalid op list JSON: {e}"))
         })?;
-        Self::reject_sd_round_ops(&ops)?;
+        Self::validate_ad_hoc_ops(&ops)?;
         let mut out = PerOpFold::new(if is_context { "context" } else { "generation" });
         for op in &ops {
             let r = if is_context {
@@ -3803,7 +3928,7 @@ impl Engine {
                 "evaluate_ops_sol_json: invalid op list JSON: {e}"
             ))
         })?;
-        Self::reject_sd_round_ops(&ops)?;
+        Self::validate_ad_hoc_ops(&ops)?;
         let sol_db = self.db.sol_full_view();
         let mut out = PerOpSolFold::default();
         for op in &ops {
@@ -3885,14 +4010,21 @@ impl Engine {
                     // An operation graph reports only its operations, which
                     // the memo keeps.
                     let priced = self.rank_pricing(metrics, Some(RankDetail::Diagnostics), None)?;
-                    evidence.operations = priced.diagnostics.clone().unwrap_or_default();
+                    let diagnostics = priced.diagnostics.as_ref();
+                    let operations = diagnostics.map(RankDiagnostics::static_operations);
+                    evidence.operations = operations.unwrap_or_default();
                     priced.latency_ms
                 } else {
-                    self.rank_latency_ms(
+                    let mut diagnostics = None;
+                    let rank_latency = self.rank_latency_ms(
                         metrics,
-                        RankObserver::Diagnostics(&mut evidence),
+                        RankObserver::Diagnostics(&mut evidence, &mut diagnostics),
                         coverage.as_deref_mut(),
-                    )?
+                    )?;
+                    if let Some(diagnostics) = diagnostics {
+                        evidence.operations = diagnostics.static_operations();
+                    }
+                    rank_latency
                 };
                 evidence.latency_ms = rank_latency;
                 ranks.push(evidence);
@@ -3922,8 +4054,8 @@ impl Engine {
     /// that runs the same walk, or the diagnostics the detailed estimate
     /// reports. Whole-model FPM ranks report their phase terms as values;
     /// their direct-lookup evidence needs [`Self::forward_pass_estimate`].
-    /// A lone operation-graph rank is priced without the rank memo: its key
-    /// is the whole iteration's, which the caller memoizes.
+    /// A lone rank is priced without the rank memo: its key is the whole
+    /// iteration's, which the caller memoizes.
     pub(crate) fn forward_pass_ranks(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
@@ -3931,7 +4063,7 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
-        let lone = metrics_by_rank.len() == 1 && self.fpm_split().is_none();
+        let lone = metrics_by_rank.len() == 1;
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
         for metrics in metrics_by_rank {
@@ -4003,16 +4135,16 @@ impl Engine {
         let whole_model = self.fpm_split().is_some();
         let mut values = None;
         let mut evidence = crate::FpmRankEstimate::default();
+        // Only an operation graph's diagnostics dispatch fills these.
+        let mut diagnostics = None;
         let observer = match detail {
             None => RankObserver::Latency,
             // A whole-model rank's values are the phase terms of its estimate.
             Some(RankDetail::Values) if !whole_model => RankObserver::Values(&mut values),
-            Some(_) => RankObserver::Diagnostics(&mut evidence),
+            Some(_) => RankObserver::Diagnostics(&mut evidence, &mut diagnostics),
         };
         let latency_ms = self.rank_latency_ms(metrics, observer, coverage)?;
         let fpm_terms = evidence.terms();
-        let diagnostics = (detail == Some(RankDetail::Diagnostics) && !whole_model)
-            .then_some(evidence.operations);
         Ok(RankPricing {
             latency_ms,
             operations: values,
@@ -4072,6 +4204,24 @@ impl Engine {
         Ok(RankOperationValues { names, values })
     }
 
+    /// The diagnostics a [`RankOperationFold`] folded: its values, reported
+    /// as without diagnostics, and each one's details.
+    fn rank_diagnostics(&self, fold: RankOperationFold) -> Result<RankDiagnostics, AicError> {
+        let operations = self.rank_operation_values(RankValueFold {
+            names: Some(fold.names.unwrap_or_else(|| fold.own_names.into())),
+            slots: Some(fold.values),
+            by_name: None,
+        })?;
+        let details = fold.fallbacks.into_iter().zip(fold.sols);
+        let details = details
+            .map(|(fallbacks, sol)| operation_details(fallbacks, sol))
+            .collect();
+        Ok(RankDiagnostics {
+            operations,
+            details,
+        })
+    }
+
     /// Dispatch one rank's FPM on its scheduled workload. Literal port of
     /// `SessionEstimator::rank_latency_ms` (520dcfff `session.rs:308`):
     /// prefill+decode -> mix step ([`get_mix_step_ops`]); prefill-only ->
@@ -4086,10 +4236,12 @@ impl Engine {
         observer: RankObserver<'_>,
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<f64, AicError> {
-        let (mut evidence, values) = match observer {
-            RankObserver::Latency => (None, None),
-            RankObserver::Diagnostics(evidence) => (Some(evidence), None),
-            RankObserver::Values(values) => (None, Some(values)),
+        let (mut evidence, diagnostics, values) = match observer {
+            RankObserver::Latency => (None, None, None),
+            RankObserver::Diagnostics(evidence, diagnostics) => {
+                (Some(evidence), Some(diagnostics), None)
+            }
+            RankObserver::Values(values) => (None, None, Some(values)),
         };
         let sched = &metrics.scheduled_requests;
         // Token-based dispatch, aligned with `IterationFeatures` (fpm/model.rs):
@@ -4203,16 +4355,16 @@ impl Engine {
             return Ok(total);
         }
 
-        let mut operations = match (&evidence, &values) {
+        let mut operations = match (&diagnostics, &values) {
             (Some(_), _) => OperationObserver::Diagnostics(RankOperationFold::new(&self.db)),
             (None, Some(_)) => OperationObserver::Values(RankValueFold::default()),
             (None, None) => OperationObserver::Latency,
         };
         let latency_ms =
             self.operation_rank_latency_ms(sched, has_prefill, has_decode, &mut operations)?;
-        match (operations, evidence, values) {
-            (OperationObserver::Diagnostics(operations), Some(evidence), _) => {
-                evidence.operations = operations.into_operations();
+        match (operations, diagnostics, values) {
+            (OperationObserver::Diagnostics(operations), Some(diagnostics), _) => {
+                *diagnostics = Some(self.rank_diagnostics(operations)?);
             }
             (OperationObserver::Values(fold), _, Some(values)) => {
                 *values = Some(self.rank_operation_values(fold)?);
@@ -4397,10 +4549,8 @@ impl Engine {
                 Some(&self.generation_plan),
                 Some(op_memo),
                 &self.db,
-                n_decode,
-                1,
+                &runtime,
                 kv_per_req,
-                1.0,
                 false,
                 |index, op, result| {
                     let slot = Some(self.generation_plan.name_slot(index));
@@ -5614,6 +5764,10 @@ pub(crate) mod tests {
         assert!(records.iter().all(|r| r.measurement_ep_size == 4
             && r.measurement_node_num == 1
             && r.inference_phase == "generation"));
+        // A decode-only rank folds the same step, fallbacks included.
+        let rank = [rank_fpm(0, 0, 0, 1, 1025)];
+        let detailed = engine.forward_pass_estimate(&rank, true, None).unwrap();
+        assert_eq!(detailed.ranks[0].operations, diagnostics);
         assert_eq!(generation.len(), 1, "same-name ops must remain name-folded");
         assert_eq!(
             generation[0].4,
@@ -5707,6 +5861,278 @@ pub(crate) mod tests {
             .expect("formula-only empirical mode must not require a perf-data directory");
 
         assert_eq!(engine.database().database_mode, DatabaseMode::Empirical);
+    }
+
+    #[test]
+    fn saved_kimi_allreduce_rejects_wrong_model_database_or_tensor_parallelism() {
+        use crate::operators::OverlapOp;
+        use crate::perfmodel::DataType::*;
+
+        let mut config = fixture_engine_config(None);
+        config.model_name = "moonshotai/Kimi-K3.1-Pro".into();
+        config.system_name = "gb300".into();
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.21".into());
+        config.tolerate_dirless_version = true;
+        config.parallel.moe_tp_size = Some(8);
+        config.parallel.moe_ep_size = Some(1);
+        config.quantization.weight_dtype = Some(Bfloat16);
+        config.quantization.activation_dtype = Some(Bfloat16);
+        config.quantization.kv_cache_dtype = Some(Fp8);
+        config.quantization.moe_dtype = Some(W4a8Mxfp4Mxfp8);
+        config.extra = BTreeMap::from([
+            ("attention_backend".into(), "flashmla".into()),
+            ("comm_quant_mode".into(), "half".into()),
+        ]);
+        let curve = Op::KimiK31FusedAllReduce(serde_json::from_str(
+            r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":1024,"exposed_ms":0.75},{"batch":1,"past":6144,"exposed_ms":1.25}]}"#,
+        ).unwrap());
+        let op = Op::Overlap(OverlapOp::new("overlap", vec![], vec![curve.clone()]));
+        let spec = EngineSpec::new(config, vec![], vec![op]);
+        let root = systems_root();
+        let restore = |s: &EngineSpec| Engine::from_spec_bytes(&s.to_bincode().unwrap(), &root);
+        let engine = restore(&spec).unwrap();
+        for (past, expected) in [(1024, 0.75), (6144, 1.25)] {
+            assert_eq!(
+                engine.predict_decode_latency_total(1, past).unwrap(),
+                expected
+            );
+            assert_eq!(engine.predict_decode_latency(1, past, 2).unwrap(), expected);
+        }
+        let last_two = engine.predict_decode_latency_total(1, 6143).unwrap() + 1.25;
+        assert_eq!(
+            engine
+                .run_generation_phase(&runtime(1, 6143, 3), 1)
+                .unwrap(),
+            last_two
+        );
+        let norm = ElementwiseOp::new("norm", 8192.0);
+        let component_ms = norm.query(engine.database(), 1).unwrap().latency_ms;
+        let fallback =
+            crate::operators::FallbackOp::new("fused", curve.clone(), vec![Op::Elementwise(norm)]);
+        let mut wrapped = spec.clone();
+        wrapped.generation_ops = vec![Op::Fallback(fallback)];
+        let wrapped_engine = restore(&wrapped).unwrap();
+        let empty = Op::Overlap(OverlapOp::new("empty", vec![], vec![]));
+        let broken = |primary, components| {
+            Op::Fallback(crate::operators::FallbackOp::new(
+                "fused", primary, components,
+            ))
+        };
+        let primary = &spec.generation_ops[0];
+        let component = Op::Elementwise(ElementwiseOp::new("norm", 8192.0));
+        let mixed = Op::Overlap(OverlapOp::new(
+            "mixed",
+            vec![component.clone()],
+            vec![primary.clone()],
+        ));
+        for invalid in [
+            broken(primary.clone(), vec![primary.clone()]),
+            broken(primary.clone(), vec![primary.clone(), component.clone()]),
+            broken(primary.clone(), vec![mixed]),
+            broken(primary.clone(), vec![]),
+            broken(primary.clone(), vec![empty.clone()]),
+            broken(broken(primary.clone(), vec![]), vec![empty]),
+        ] {
+            let mut malformed = wrapped.clone();
+            malformed.generation_ops = vec![invalid];
+            assert!(matches!(restore(&malformed),
+                Err(AicError::InvalidEngineConfig(s)) if s.contains("requires component operations")));
+        }
+        let mut nested = wrapped.clone();
+        nested.generation_ops = vec![broken(primary.clone(), wrapped.generation_ops.clone())];
+        assert_eq!(
+            restore(&nested)
+                .unwrap()
+                .predict_decode_latency_total(2, 2048)
+                .unwrap(),
+            wrapped_engine
+                .predict_decode_latency_total(2, 2048)
+                .unwrap()
+        );
+        for (past, expected) in [(6144, 1.25), (6145, component_ms)] {
+            let ctx = RuntimeContext {
+                s: past + 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                wrapped.generation_ops[0]
+                    .query(wrapped_engine.database(), &ctx)
+                    .unwrap()
+                    .latency_ms,
+                expected
+            );
+            let indexed = wrapped_engine
+                .evaluate_generation_ops(&[0], 1, past + 1, 1.0, 0, None)
+                .unwrap();
+            assert_eq!(indexed[0].1, expected);
+            assert_eq!(
+                wrapped_engine.predict_decode_latency(1, past, 2).unwrap(),
+                expected
+            );
+        }
+        let row = wrapped_engine
+            .static_phase_diagnostics(1, 1024, 0, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.latency_ms, 0.75);
+        let sol = row.details.sol.as_ref().unwrap();
+        assert!(sol.memory_ms > 0.0);
+        assert_eq!((sol.latency_ms, sol.math_ms), (sol.memory_ms, 0.0));
+
+        let Op::Fallback(group) = &mut wrapped.generation_ops[0] else {
+            unreachable!()
+        };
+        group.primary = Box::new(Op::TokenScale(crate::operators::op::TokenScaleOp {
+            op: Box::new(spec.generation_ops[0].clone()),
+            numerator: 1,
+            denominator: 1,
+        }));
+        let wrapped_row = restore(&wrapped)
+            .unwrap()
+            .static_phase_diagnostics(1, 1024, 0, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(wrapped_row, row);
+
+        let invalid =
+            |r: Result<Engine, AicError>| matches!(r, Err(AicError::InvalidEngineConfig(_)));
+        let db =
+            PerfDatabase::load_resolved(&root, "b300_sxm", "sglang", "0.5.21", false, false, true)
+                .unwrap();
+        let wrong_sol_db = db.sol_full_view();
+        assert!(invalid(Engine::build(spec.clone(), Arc::new(db))));
+        let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
+            .into_iter()
+            .find_map(|op| match op {
+                Op::KimiK31FusedMoe(moe) => Some(moe),
+                _ => None,
+            })
+            .unwrap();
+        moe.expert.scale_factor = 92.0;
+        moe.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
+        moe.cells[0].past = 1024;
+        moe.cells.push(crate::operators::kimi_fused_moe::MoeCell {
+            past: 6144,
+            ..moe.cells[0].clone()
+        });
+        let moe = Op::KimiK31FusedMoe(moe);
+        let wrapped_moe = broken(moe.clone(), vec![component.clone()]);
+        wrapped.generation_ops.push(wrapped_moe.clone());
+        restore(&wrapped).expect("identity-wrapped all-reduce owns the matching MoE finalize");
+        let mut unpaired = spec.clone();
+        let pair = vec![curve.clone(), moe.clone()];
+        let router = Op::Gemm(GemmOp::new("router", 8, 16, GemmQuantMode::Bfloat16));
+        let expert = Op::Gemm(GemmOp::new("expert", 32, 16, GemmQuantMode::Bfloat16));
+        let weighted = Op::Overlap(OverlapOp::new(
+            "serial",
+            vec![curve.clone(), moe.clone(), router.clone()],
+            vec![],
+        ));
+        let complete = broken(weighted, vec![router.clone(), expert]);
+        assert_eq!(
+            broken(complete, vec![router]).weight_bytes(),
+            (8.0 + 32.0) * 16.0 * 2.0
+        );
+        let serial = Op::Overlap(OverlapOp::new("serial", pair.clone(), vec![]));
+        let enclosing = broken(serial, vec![component.clone()]);
+        let other = Op::Elementwise(ElementwiseOp::new("outer", 16384.0));
+        for op in [enclosing.clone(), broken(enclosing, vec![other])] {
+            unpaired.generation_ops = vec![op];
+            let engine = restore(&unpaired).unwrap();
+            assert_eq!(
+                engine.predict_decode_latency_total(2, 2048).unwrap(),
+                wrapped_engine
+                    .predict_decode_latency_total(2, 2048)
+                    .unwrap()
+            );
+            let db = engine.database().sol_full_view();
+            let ctx = RuntimeContext {
+                s: 1025,
+                ..Default::default()
+            };
+            let op = &engine.generation_ops[0];
+            assert_eq!(
+                op.query(&db, &ctx).unwrap(),
+                component.query(&db, &ctx).unwrap()
+            );
+            assert!(matches!(
+                op.query(&wrong_sol_db, &ctx),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+            let fpm = |op| {
+                crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 1025.0, 0.0)
+                    .unwrap()
+            };
+            assert_eq!(fpm(op), fpm(&component));
+        }
+        for ops in [
+            vec![wrapped.generation_ops[0].clone(), moe.clone()],
+            vec![curve.clone(), wrapped_moe],
+            pair.clone(),
+            vec![broken(component, pair)],
+        ] {
+            unpaired.generation_ops = ops;
+            assert!(
+                matches!(restore(&unpaired), Err(AicError::InvalidEngineConfig(msg))
+                if msg.contains("requires component operations"))
+            );
+        }
+        let conditional = Op::Fallback(crate::operators::FallbackOp::new(
+            "conditional",
+            Op::Elementwise(ElementwiseOp::new("norm", 8192.0)),
+            vec![curve.clone()],
+        ));
+        let mut scaled = curve.clone();
+        scaled.set_scale_factor(2.0);
+        for ops in [
+            vec![Op::Overlap(OverlapOp::new(
+                "nested",
+                vec![],
+                vec![moe.clone()],
+            ))],
+            vec![moe.clone(), moe.clone(), curve.clone()],
+            vec![moe.clone(), curve.clone(), curve.clone()],
+            vec![moe.clone(), scaled],
+            vec![moe.clone(), conditional],
+            vec![Op::Overlap(OverlapOp::new(
+                "parallel",
+                vec![moe],
+                vec![curve],
+            ))],
+        ] {
+            unpaired.generation_ops = ops;
+            assert!(
+                matches!(restore(&unpaired), Err(AicError::InvalidEngineConfig(msg))
+                if msg.contains("one serial all-reduce/MoE pair"))
+            );
+        }
+        let mut other_model = spec.clone();
+        other_model.engine.model_name = TEST_MODEL.into();
+        assert!(invalid(restore(&other_model)));
+        let mut wrong_tp = spec;
+        wrong_tp.engine.parallel.tp_size = 4;
+        assert!(invalid(restore(&wrong_tp)));
+
+        wrong_tp.generation_ops.clear();
+        wrong_tp.engine.model_name = TEST_MODEL.into();
+        wrong_tp.engine.parallel.moe_tp_size = Some(4);
+        let engine = restore(&wrong_tp).unwrap();
+        for op in &wrapped.generation_ops {
+            let injected = serde_json::to_string(std::slice::from_ref(op)).unwrap();
+            for error in [
+                engine
+                    .evaluate_ops_json(&injected, false, 1, 1024, 0, 1.0, None)
+                    .unwrap_err(),
+                engine
+                    .evaluate_ops_sol_json(&injected, false, 1, 1024, 0, 1.0, None)
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, AicError::InvalidEngineConfig(msg) if msg.contains("qualified compiled decode op"))
+                );
+            }
+        }
     }
 
     #[test]
@@ -6019,8 +6445,14 @@ pub(crate) mod tests {
                 rank_fpm(2, 100, 50, 2 * width, 2 * width * 4097),
             ];
             let iteration = assert_rank_values_match_diagnostics(&engine, &ranks);
+            let detailed = engine
+                .forward_pass_ranks(&ranks, RankDetail::Diagnostics, None)
+                .unwrap();
+            let diagnostics = |rank: usize| detailed.ranks[rank].diagnostics.as_ref().unwrap();
             // Every rank that runs the same walk shares its name list: the
             // phase plans' for pure ranks, the mix step's for mixed ranks.
+            // Its diagnostics name their operations by the same list, and a
+            // rank memo keeps their two lists at the size they hold.
             for (rank, names) in [
                 (0, engine.context_plan.slot_names()),
                 (4, engine.context_plan.slot_names()),
@@ -6030,9 +6462,14 @@ pub(crate) mod tests {
                 (6, &engine.mix_plan.names),
             ] {
                 assert!(Arc::ptr_eq(rank_names(&iteration, rank), names), "{rank}");
+                let kept = diagnostics(rank);
+                assert!(Arc::ptr_eq(&kept.operations.names, names), "{rank}");
+                let sizes = [kept.operations.values.capacity(), kept.details.capacity()];
+                assert_eq!(sizes, [names.len(); 2], "{rank}");
             }
             let idle = iteration.ranks[3].operations.as_ref().unwrap();
             assert!(idle.names.is_empty() && idle.values.is_empty());
+            assert_eq!(diagnostics(3).iter().len(), 0);
         }
         // GLM-5.3 names attention alike in both attention passes: the mix
         // step folds both into one name, as diagnostics do.
@@ -6185,7 +6622,10 @@ pub(crate) mod tests {
             let fresh = engine
                 .price_rank(metrics, Some(RankDetail::Diagnostics), None)
                 .unwrap();
-            assert_eq!(Some(&rank.operations), fresh.diagnostics.as_ref());
+            assert_eq!(
+                rank.operations,
+                fresh.diagnostics.unwrap().static_operations()
+            );
             assert_eq!(rank.latency_ms.to_bits(), fresh.latency_ms.to_bits());
         }
         assert_rank_operations_sum(&engine, &ranks);
@@ -6257,6 +6697,11 @@ pub(crate) mod tests {
         assert_eq!(iteration.latency_ms, covered);
     }
 
+    /// The rank workloads `engine`'s memo keeps.
+    pub(crate) fn rank_memo_len(engine: &Engine) -> usize {
+        engine.rank_memo.get().map_or(0, |memo| memo.len())
+    }
+
     #[test]
     fn whole_model_rank_memo_keeps_independent_phase_terms() {
         use crate::perf_database::fpm_forward::{
@@ -6300,26 +6745,23 @@ pub(crate) mod tests {
             (7.0, [(None, None), (Some(7.0), Some(2800.0))]),
             (0.0, [(None, None), (None, None)]),
         ];
-        let mut stored = Vec::new();
-        // Price each shape alone on a miss and a hit, then together using
-        // the same entries. Compare to the oracle, never the detailed route.
+        // Price each shape alone, then together on a miss and two hits.
+        // Compare to the oracle, never the detailed route.
         for (metrics, (latency, terms)) in ranks.iter().zip(expected) {
-            let first = engine
+            let iteration = engine
                 .forward_pass_ranks(std::slice::from_ref(metrics), RankDetail::Values, None)
                 .unwrap();
-            for _ in 0..2 {
-                let iteration = engine
-                    .forward_pass_ranks(std::slice::from_ref(metrics), RankDetail::Values, None)
-                    .unwrap();
-                let rank = &iteration.ranks[0];
-                assert_eq!(iteration.latency_ms, latency);
-                assert_eq!(rank.latency_ms, latency);
-                assert_eq!(rank.fpm_terms, terms);
-                assert!(rank.operations.is_none());
-                assert!(Arc::ptr_eq(&first.ranks[0], rank));
-            }
-            stored.push(Arc::clone(&first.ranks[0]));
+            let rank = &iteration.ranks[0];
+            assert_eq!(iteration.latency_ms, latency);
+            assert_eq!(rank.latency_ms, latency);
+            assert_eq!(rank.fpm_terms, terms);
+            assert!(rank.operations.is_none());
         }
+        assert!(engine.rank_memo.get().is_none());
+        let stored = engine
+            .forward_pass_ranks(&ranks, RankDetail::Values, None)
+            .unwrap()
+            .ranks;
         for _ in 0..2 {
             let iteration = engine
                 .forward_pass_ranks(&ranks, RankDetail::Values, None)

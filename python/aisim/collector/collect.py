@@ -1204,9 +1204,12 @@ class ReplaySpec:
     campaign observes. The run leaves ``collector_replay.json`` in the output root. It is
     a diagnosis, not a dataset: main() refuses an output root that already holds results
     and never finalizes a replay's CSV staging into parquet or ``collection_meta.yaml``,
-    so its rows cannot replace or extend a table. This is a selection mechanism like
-    ``--case-filter``: it decides WHICH planned cases run, never whether a case may be
-    skipped once queued.
+    so its rows cannot replace or extend a table. The marker is written before the first
+    case runs, so staging left by a replay that never finished is still identified, and
+    main() refuses a normal run in a directory that holds the marker and staging: ``log_perf``
+    appends, so such a run would finalize the replay's rows into its own table. This is a
+    selection mechanism like ``--case-filter``: it decides WHICH planned cases run, never
+    whether a case may be skipped once queued.
     """
 
     MARKER = "collector_replay.json"
@@ -1302,10 +1305,44 @@ def _require_replay_output_root_without_results(
         )
 
 
+def _require_output_root_without_replay_staging(
+    spec: "ReplaySpec | None", output_root: Path, existing_perf_outputs
+) -> None:
+    """A normal run must not start where a failure replay left CSV staging.
+
+    ``log_perf`` appends to the staging table and finalization converts the whole file, so a
+    normal run that touches a table a replay already staged would publish the replay's rows in
+    its parquet, under a ``collection_meta.yaml`` that attests only its own plan. The marker
+    is the replay's identity (written before its first case), the staging tables are what
+    would be mixed. Nothing is deleted or moved here: the replay's measurements stay for the
+    person who ran it to keep or discard.
+    """
+    if spec is not None or not existing_perf_outputs or not (output_root / ReplaySpec.MARKER).exists():
+        return
+    staged = ", ".join(sorted(path.name for path in existing_perf_outputs))
+    raise SystemExit(
+        f"{output_root} holds CSV staging left by a --cases-from failure replay ({ReplaySpec.MARKER}): "
+        f"{staged}. A normal run appends to the staging table and finalizes the whole file, so the "
+        "replay's rows would be published in this run's parquet and attested by its collection_meta.yaml. "
+        "Nothing was run and nothing was deleted. Move "
+        f"{ReplaySpec.MARKER} and the staging files to another directory to keep the diagnosis (or delete "
+        "them if it is no longer needed), or run in an empty directory."
+    )
+
+
+def _start_replay(spec: "ReplaySpec | None", output_root: Path) -> None:
+    """Mark the output root as a replay's before its first case can stage a row, so staging
+    left by a replay that crashed or was killed is still identified as foreign."""
+    if spec is None:
+        return
+    marker = {"source": spec.source, "requested": len(spec.wanted), "complete": False}
+    (output_root / ReplaySpec.MARKER).write_text(json.dumps(marker, indent=1) + "\n", encoding="utf-8")
+
+
 def _finish_replay(spec: "ReplaySpec | None", output_root: Path, log) -> None:
     if spec is None:
         return
-    report = spec.report()
+    report = {**spec.report(), "complete": True}
     (output_root / ReplaySpec.MARKER).write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     if report["unmatched"]:
         log.warning(
@@ -6532,7 +6569,8 @@ def main():
         "collection_summary_*.json[.gz] from an earlier run, a JSON list of case strings, or one case per "
         "line — matched by exact case string. Writes collector_replay.json beside the results. A replay "
         "is a diagnosis: it needs an output directory without collector results and keeps its rows as CSV "
-        "staging (no parquet, no collection_meta.yaml).",
+        "staging (no parquet, no collection_meta.yaml). A normal run refuses to start in a directory that "
+        "holds that marker and staging; move them away first.",
     )
     parser.add_argument(
         "--replay-control",
@@ -6817,6 +6855,8 @@ def main():
 
     replay = _load_replay_spec(args, logger)
     _require_replay_output_root_without_results(replay, output_root, existing_perf_outputs)
+    _require_output_root_without_replay_staging(replay, output_root, existing_perf_outputs)
+    _start_replay(replay, output_root)
 
     # Use profiling context manager
     with ProfilerContext(args.backend, enabled=args.profile):

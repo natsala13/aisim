@@ -82,7 +82,8 @@ def _apply_k8s_passthrough(docs: list[Any], context: dict[str, Any]) -> None:
     so output stays byte-identical:
 
     - ``extra_env``: list of env entries appended to each WORKER's main
-      container env (after the hardware/transport fact env). Network-style
+      container env (after the hardware/transport fact env, replacing any
+      fact entry of the same name, so explicit values win). Network-style
       customization is a worker concern; the frontend is left untouched.
     - ``worker_extra_pod_spec`` / ``frontend_extra_pod_spec``: dicts deep-merged
       into the worker / frontend ``extraPodSpec`` respectively (user values win;
@@ -112,7 +113,14 @@ def _apply_passthrough_to_service(svc: DGDService, eps_overlay: Any, extra_env: 
         eps = ExtraPodSpec.from_dict(_deep_merge(eps.to_dict(), eps_overlay))
     if extra_env:
         mc = eps.main_container or MainContainer()
-        mc.env = (mc.env or []) + copy.deepcopy(list(extra_env))
+        # Explicit extra_env takes precedence over the generated (hardware/
+        # transport fact) env: drop same-named generated entries rather than
+        # emitting duplicate names whose winner depends on the consumer.
+        explicit = {entry.get("name") for entry in extra_env if isinstance(entry, dict)}
+        generated = [
+            entry for entry in mc.env or [] if not isinstance(entry, dict) or entry.get("name") not in explicit
+        ]
+        mc.env = generated + copy.deepcopy(list(extra_env))
         eps.main_container = mc
     svc.extra_pod_spec = eps
 
@@ -247,13 +255,18 @@ def _populate_vllm(context: dict[str, Any], resolved_facts: Any = None) -> list[
     dgd_name = context.get("name")
     any_multinode = [False]
 
-    def worker_main_env(role: str | None) -> list[dict[str, str]] | None:
+    def worker_main_env(role: str | None, multinode: bool = False) -> list[dict[str, str]] | None:
         # NCCL (hardware) first, then transport env not already set (hardware wins).
         if not isinstance(hw_facts, dict):
             return None
         out: list[dict[str, str]] = []
         seen: set[str] = set()
         for k, v in (hw_facts.get("nccl_env") or {}).items():
+            # MNNVL needs the ComputeDomain IMEX channel that only multinode
+            # workers claim; forcing it on a single-node worker makes NCCL
+            # fail ncclCommInitRank. NVLink P2P covers the single node.
+            if k == "NCCL_MNNVL_ENABLE" and not multinode and str(v).strip() == "1":
+                v = "0"
             out.append({"name": k, "value": str(v)})
             seen.add(k)
         tr_env = tr_facts.get("env") if isinstance(tr_facts, dict) else None
@@ -357,7 +370,17 @@ def _populate_vllm(context: dict[str, Any], resolved_facts: Any = None) -> list[
         # transport profile carries a `pod` block; non-efa transports emit
         # nothing. Replicated per backend (no shared helper, per PR#314->#340).
         efa_pod = tr_facts.get("pod") if isinstance(tr_facts, dict) else None
-        resources = {"limits": {"gpu": str(gpu)}}
+        # `gpu` is the worker's total; a multinode worker runs one Pod per node
+        # and the DGD GPU limit is per Pod, so split the total over the nodes.
+        try:
+            gpu_count = int(gpu)
+        except (TypeError, ValueError):
+            gpu_count = 0
+        node_count = math.ceil(gpu_count / gpn) if gpu_count > gpn else 1
+        if gpu_count % node_count:
+            raise ValueError(f"{gpu_count} worker GPUs do not split evenly over {node_count} nodes of {gpn} GPUs")
+        pod_gpu = gpu_count // node_count if node_count > 1 else gpu
+        resources = {"limits": {"gpu": str(pod_gpu)}}
         security_context = None
         host_ipc = None
         if isinstance(efa_pod, dict):
@@ -366,18 +389,14 @@ def _populate_vllm(context: dict[str, Any], resolved_facts: Any = None) -> list[
             if efa_pod.get("host_ipc"):
                 host_ipc = True
             if efa_pod.get("efa_resource"):
-                resources = {"limits": {"gpu": str(gpu), "custom": {efa_pod["efa_resource"]: str(gpu)}}}
+                resources = {"limits": {"gpu": str(pod_gpu), "custom": {efa_pod["efa_resource"]: str(pod_gpu)}}}
 
         # Multinode worker: emit ComputeDomain wiring (resourceClaims + channel).
         multinode = None
         resource_claims = None
-        try:
-            gpu_count = int(gpu)
-        except (TypeError, ValueError):
-            gpu_count = 0
-        if gpu_count > gpn:
+        if node_count > 1:
             any_multinode[0] = True
-            multinode = {"nodeCount": math.ceil(gpu_count / gpn)}
+            multinode = {"nodeCount": node_count}
             resources = copy.deepcopy(resources)
             resources["claims"] = [{"name": "compute-domain-channel"}]
             resource_claims = [
@@ -407,7 +426,7 @@ def _populate_vllm(context: dict[str, Any], resolved_facts: Any = None) -> list[
                     volume_mounts=volume_mounts,
                     command=["python3", "-m", "dynamo.vllm"],
                     args=args,
-                    env=worker_main_env(role),
+                    env=worker_main_env(role, multinode=multinode is not None),
                     security_context=security_context,
                 ),
             ),
@@ -555,12 +574,17 @@ def _populate_sglang(context: dict[str, Any], resolved_facts: Any = None) -> lis
     dgd_name = context.get("name")
     any_multinode = [False]
 
-    def worker_main_env(role: str | None) -> list[dict[str, str]] | None:
+    def worker_main_env(role: str | None, multinode: bool = False) -> list[dict[str, str]] | None:
         if not isinstance(hw_facts, dict):
             return None
         out: list[dict[str, str]] = []
         seen: set[str] = set()
         for k, v in (hw_facts.get("nccl_env") or {}).items():
+            # MNNVL needs the ComputeDomain IMEX channel that only multinode
+            # workers claim; forcing it on a single-node worker makes NCCL
+            # fail ncclCommInitRank. NVLink P2P covers the single node.
+            if k == "NCCL_MNNVL_ENABLE" and not multinode and str(v).strip() == "1":
+                v = "0"
             out.append({"name": k, "value": str(v)})
             seen.add(k)
         tr_env = tr_facts.get("env") if isinstance(tr_facts, dict) else None
@@ -652,7 +676,17 @@ def _populate_sglang(context: dict[str, Any], resolved_facts: Any = None) -> lis
         # transport profile carries a `pod` block; non-efa transports emit
         # nothing. Replicated per backend (no shared helper, per PR#314->#340).
         efa_pod = tr_facts.get("pod") if isinstance(tr_facts, dict) else None
-        resources = {"limits": {"gpu": str(gpu)}}
+        # `gpu` is the worker's total; a multinode worker runs one Pod per node
+        # and the DGD GPU limit is per Pod, so split the total over the nodes.
+        try:
+            gpu_count = int(gpu)
+        except (TypeError, ValueError):
+            gpu_count = 0
+        node_count = math.ceil(gpu_count / gpn) if gpu_count > gpn else 1
+        if gpu_count % node_count:
+            raise ValueError(f"{gpu_count} worker GPUs do not split evenly over {node_count} nodes of {gpn} GPUs")
+        pod_gpu = gpu_count // node_count if node_count > 1 else gpu
+        resources = {"limits": {"gpu": str(pod_gpu)}}
         security_context = None
         host_ipc = None
         if isinstance(efa_pod, dict):
@@ -661,18 +695,14 @@ def _populate_sglang(context: dict[str, Any], resolved_facts: Any = None) -> lis
             if efa_pod.get("host_ipc"):
                 host_ipc = True
             if efa_pod.get("efa_resource"):
-                resources = {"limits": {"gpu": str(gpu), "custom": {efa_pod["efa_resource"]: str(gpu)}}}
+                resources = {"limits": {"gpu": str(pod_gpu), "custom": {efa_pod["efa_resource"]: str(pod_gpu)}}}
 
         # Multinode worker: emit ComputeDomain wiring (resourceClaims + channel).
         multinode = None
         resource_claims = None
-        try:
-            gpu_count = int(gpu)
-        except (TypeError, ValueError):
-            gpu_count = 0
-        if gpu_count > gpn:
+        if node_count > 1:
             any_multinode[0] = True
-            multinode = {"nodeCount": math.ceil(gpu_count / gpn)}
+            multinode = {"nodeCount": node_count}
             resources = copy.deepcopy(resources)
             resources["claims"] = [{"name": "compute-domain-channel"}]
             resource_claims = [
@@ -702,7 +732,7 @@ def _populate_sglang(context: dict[str, Any], resolved_facts: Any = None) -> lis
                     volume_mounts=volume_mounts,
                     command=["/bin/bash", "-c"],
                     args=[script],
-                    env=worker_main_env(role),
+                    env=worker_main_env(role, multinode=multinode is not None),
                     security_context=security_context,
                 ),
             ),
@@ -883,12 +913,17 @@ def _populate_trtllm(context: dict[str, Any], resolved_facts: Any = None) -> lis
     dgd_name = context.get("name")
     any_multinode = [False]
 
-    def worker_main_env(role: str | None) -> list[dict[str, str]] | None:
+    def worker_main_env(role: str | None, multinode: bool = False) -> list[dict[str, str]] | None:
         if not isinstance(hw_facts, dict):
             return None
         out: list[dict[str, str]] = []
         seen: set[str] = set()
         for k, v in (hw_facts.get("nccl_env") or {}).items():
+            # MNNVL needs the ComputeDomain IMEX channel that only multinode
+            # workers claim; forcing it on a single-node worker makes NCCL
+            # fail ncclCommInitRank. NVLink P2P covers the single node.
+            if k == "NCCL_MNNVL_ENABLE" and not multinode and str(v).strip() == "1":
+                v = "0"
             out.append({"name": k, "value": str(v)})
             seen.add(k)
         tr_env = tr_facts.get("env") if isinstance(tr_facts, dict) else None
@@ -1032,7 +1067,17 @@ def _populate_trtllm(context: dict[str, Any], resolved_facts: Any = None) -> lis
         # transport profile carries a `pod` block; non-efa transports emit
         # nothing. Replicated per backend (no shared helper, per PR#314->#340).
         efa_pod = tr_facts.get("pod") if isinstance(tr_facts, dict) else None
-        resources = {"limits": {"gpu": str(gpu)}}
+        # `gpu` is the worker's total; a multinode worker runs one Pod per node
+        # and the DGD GPU limit is per Pod, so split the total over the nodes.
+        try:
+            gpu_count = int(gpu)
+        except (TypeError, ValueError):
+            gpu_count = 0
+        node_count = math.ceil(gpu_count / gpn) if gpu_count > gpn else 1
+        if gpu_count % node_count:
+            raise ValueError(f"{gpu_count} worker GPUs do not split evenly over {node_count} nodes of {gpn} GPUs")
+        pod_gpu = gpu_count // node_count if node_count > 1 else gpu
+        resources = {"limits": {"gpu": str(pod_gpu)}}
         security_context = None
         host_ipc = None
         if isinstance(efa_pod, dict):
@@ -1041,18 +1086,14 @@ def _populate_trtllm(context: dict[str, Any], resolved_facts: Any = None) -> lis
             if efa_pod.get("host_ipc"):
                 host_ipc = True
             if efa_pod.get("efa_resource"):
-                resources = {"limits": {"gpu": str(gpu), "custom": {efa_pod["efa_resource"]: str(gpu)}}}
+                resources = {"limits": {"gpu": str(pod_gpu), "custom": {efa_pod["efa_resource"]: str(pod_gpu)}}}
 
         # Multinode worker: emit ComputeDomain wiring (resourceClaims + channel).
         multinode = None
         resource_claims = None
-        try:
-            gpu_count = int(gpu)
-        except (TypeError, ValueError):
-            gpu_count = 0
-        if gpu_count > gpn:
+        if node_count > 1:
             any_multinode[0] = True
-            multinode = {"nodeCount": math.ceil(gpu_count / gpn)}
+            multinode = {"nodeCount": node_count}
             resources = copy.deepcopy(resources)
             resources["claims"] = [{"name": "compute-domain-channel"}]
             resource_claims = [
@@ -1085,7 +1126,7 @@ def _populate_trtllm(context: dict[str, Any], resolved_facts: Any = None) -> lis
                     startup_probe=probes["startup_probe"],
                     liveness_probe=probes["liveness_probe"],
                     readiness_probe=probes["readiness_probe"],
-                    env=worker_main_env(sub_component_type),
+                    env=worker_main_env(sub_component_type, multinode=multinode is not None),
                     security_context=security_context,
                 ),
             ),

@@ -10,7 +10,6 @@ automatically. The deployed paths remain stable across the move from docs.
 - `fpe-support-matrix/`: current forward-pass support matrix.
 - `feature-support-matrix/`: serving techniques per engine, rendered from
   `features.toml`.
-- `support-matrix/`: legacy compatibility matrix.
 - `universe/`: unpublished architecture explorer, retained for local use.
 
 Prose documentation remains in docs. The Rust design HTML remains at

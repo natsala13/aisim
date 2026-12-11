@@ -51,6 +51,20 @@ _SYSTEM_TO_HW: dict[str, str] = {
     "l40s": "l40s",
 }
 
+# Systems that borrow another product's profile above but are a different GPU
+# product on the node. The shared profile's ``nvidia.com/gpu.product`` node
+# selector names the other product, so a generated DGD would only schedule on
+# those nodes; these systems select their own product instead. Labels follow
+# the collector's node selectors (collector/sglang/dsv4_megamoe/
+# run_k8s_full_collection.sh) and the GPU's NVML product name.
+_SYSTEM_GPU_PRODUCT: dict[str, str] = {
+    "h100_pcie": "NVIDIA-H100-PCIe",
+    "b300_sxm": "NVIDIA-B300",
+    "b300": "NVIDIA-B300",
+    "gb300": "NVIDIA-GB300",
+}
+_GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
+
 # Sections of the params dict that may carry the SDK system id.
 _SYSTEM_SECTIONS = ("K8sConfig", "NodeConfig", "ServiceConfig")
 # Default transport profile when the request does not specify one.
@@ -95,6 +109,16 @@ def model_profile_for_path(model_path: str | None) -> str | None:
         if fnmatch.fnmatch(model_path, pattern):
             return profile_id
     return None
+
+
+def _with_system_gpu_product(facts: ResolvedFacts, system_name: str) -> ResolvedFacts:
+    """Point the shared profile's GPU product node selector at ``system_name``'s own product."""
+    product = _SYSTEM_GPU_PRODUCT.get(system_name)
+    selector = facts.hardware.get("node_selector") if isinstance(facts.hardware, dict) else None
+    if product is None or not isinstance(selector, dict) or _GPU_PRODUCT_LABEL not in selector:
+        return facts
+    hardware = {**facts.hardware, "node_selector": {**selector, _GPU_PRODUCT_LABEL: product}}
+    return dataclasses.replace(facts, hardware=hardware)
 
 
 def _system_name(params: dict[str, Any]) -> str | None:
@@ -157,15 +181,18 @@ def resolve_facts_for_request(
     # (ResolvedFacts.hardware is the profile dict and carries no key inside it).
     matrix = load_backend_version_matrix(str(_FACTS_DIR / "runtimes" / "dynamo.yaml"))
     if version and backend in matrix.get(version, {}):
-        return dataclasses.replace(
-            resolve_facts(
-                model_profile_id=model_profile_id,
-                hardware=hardware,
-                transport=transport,
-                dynamo_version=version,
-                backend=backend,
+        return _with_system_gpu_product(
+            dataclasses.replace(
+                resolve_facts(
+                    model_profile_id=model_profile_id,
+                    hardware=hardware,
+                    transport=transport,
+                    dynamo_version=version,
+                    backend=backend,
+                ),
+                hardware_key=hardware,
             ),
-            hardware_key=hardware,
+            system_name,
         )
 
     pivot = next((v for v, b in matrix.items() if backend in b), None)
@@ -178,4 +205,7 @@ def resolve_facts_for_request(
     )
     # Reflect the request's (possibly blank/unknown) version, drop the pivot's
     # backend_version since it does not correspond to the requested version.
-    return dataclasses.replace(facts, dynamo_version=version, backend_version="", hardware_key=hardware)
+    return _with_system_gpu_product(
+        dataclasses.replace(facts, dynamo_version=version, backend_version="", hardware_key=hardware),
+        system_name,
+    )

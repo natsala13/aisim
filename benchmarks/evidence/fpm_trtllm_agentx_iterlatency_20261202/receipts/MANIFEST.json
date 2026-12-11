@@ -1,0 +1,183 @@
+{
+ "files": [
+  {
+   "path": "receipts/6762899/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6762899/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6762900/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6751332/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/timing-check.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/timing-check.json",
+   "bytes": 474,
+   "sha256": "a13bbdd726d60b855f4f008bea97dfb5b83eac3f4fab0703da096e38465247ee",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/reuse-check.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/reuse-check.json",
+   "bytes": 612,
+   "sha256": "5644273ecdbd476ef8a8164aeb2527f78a61044bdf05cfed3d611814a405cea2",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6751333/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/timing-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/timing-check.json",
+   "bytes": 423,
+   "sha256": "2508cc20d0ca4b19c298cf24717e9acbb47eb57cf0b599501d1665500266b8bd",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/reuse-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/reuse-check.json",
+   "bytes": 609,
+   "sha256": "de98b40fa067f82f33b4ec1701b829a0aeb7975ada21f441390a11fcb780ccee",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/timing-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/timing-check.json",
+   "bytes": 375,
+   "sha256": "17bf012e4b5e04d0e94aa3504ae8dfb4d22477597fa870006c5c7cc1b71b7cfe",
+   "edited": false
+  },
+  {
+   "path": "receipts/gpu-label-control/6418388/aggregated.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-nowarmup-gpu-label-control/6418388/receipts/aggregated.selfservice.json",
+   "bytes": 5174,
+   "sha256": "d987090221e30b467df980e209c6d9e08007853e79eafbd4acd4d5935ac94cae",
+   "edited": true,
+   "source_sha256": "9991d88301c2c98b62234047d4f3f1604b09630b0b5f17ff0e89fd09c0e0f63c",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/gpu-label-control/6418391/prefill.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-nowarmup-gpu-label-control/6418391/receipts/prefill.selfservice.json",
+   "bytes": 4186,
+   "sha256": "ed037f64e600507f9cb23413782e8ac58ac3f18040f42ab53d05b5c21c630ae5",
+   "edited": true,
+   "source_sha256": "4f5f96179db679c70f136b2bf3ec5c6ca5412821af347d0ef638d09374376a16",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/gpu-label-control/6418391/decode.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-nowarmup-gpu-label-control/6418391/receipts/decode.selfservice.json",
+   "bytes": 4192,
+   "sha256": "4824c48355fc1dfc8f66b779d23c0cb318b8e38964f6b3fd570bb6105867e939",
+   "edited": true,
+   "source_sha256": "174cb5338319c23d9af3506c84d2c60c8e7d9bfb40c7ef11e9d55c1767bc6c76",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762899/receipts/aggregated.selfservice.json",
+   "bytes": 5166,
+   "sha256": "191a619b14ae0c8c4fce32e123be45517393a633fff6375b074c59cc7f980aca",
+   "edited": true,
+   "source_sha256": "583faf234e1fcbbaa3098982f86cedfadcd4b10120ae9f6b75023aab8f21a624",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762899/receipts/aggregated.after-idle.json",
+   "bytes": 11901,
+   "sha256": "e7bcce994bf6a0bdf796b2eb63ebc57193ba49eece4a6e7b1b3bc9ff97ae3665",
+   "edited": true,
+   "source_sha256": "139f5cae05b2f2cb1ea0672dc2cdbf5a723ab23644852d4725ff09b46664f1b0",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.after-idle-by-tier.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762899/receipts/aggregated.after-idle-by-tier.json",
+   "bytes": 1088,
+   "sha256": "32088d6e88314370e0e0ff32e111ca63c99b329e30c035dffb71558b012027fc",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762900/receipts/prefill.selfservice.json",
+   "bytes": 4185,
+   "sha256": "90f682fbc92c12d217392649e008bb6d78a4291e340843326e2b5b1850d0ef49",
+   "edited": true,
+   "source_sha256": "bcb28d7f655d004774339840966219367f7a113df1d42f5f44a1782671918c07",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762900/receipts/prefill.after-idle.json",
+   "bytes": 7054,
+   "sha256": "c1d7cefc4e59e3d136f185c48a4ca783e9e61b8534df26395364c3803b002ad6",
+   "edited": true,
+   "source_sha256": "0c1b1629effe04befe821902db29803a12c99b24c4b71b6ce3b6e1ea8f5a1350",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.after-idle-by-tier.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762900/receipts/prefill.after-idle-by-tier.json",
+   "bytes": 2998,
+   "sha256": "a94928b9999a5584c4ca4cde33e0fbe5948e6beec0803067aaa46e525a205b9f",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.first-chunk-example.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762900/receipts/prefill.first-chunk-example.json",
+   "bytes": 1102,
+   "sha256": "7da9050f95f5097af1b44dd58131fc0ccb908b67118ab9bb257d71a8ffcff4ec",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762900/receipts/decode.selfservice.json",
+   "bytes": 4182,
+   "sha256": "29977fdee473abc41f02f44ca698ddebb618a9c5faa19fe589afb2d911ab3352",
+   "edited": true,
+   "source_sha256": "b29d23ec17f8b60c4692909044093e28d506bba8fa97460df3b227b9966f190b",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/decode.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/6762900/receipts/decode.after-idle.json",
+   "bytes": 8915,
+   "sha256": "68c56a9cfc48e788dddbd9d53973107bf00d6f2b147ebcffc4e939da49799df2",
+   "edited": true,
+   "source_sha256": "521925678ad403e5bdd099d6220132c697d03fa956aed5944727ac44fcb36981",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "tables.md",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/tables.md",
+   "bytes": 6319,
+   "sha256": "1e02853c17b2b48a6a6e1f595d59cd400f55e15720e12a75f6c9c8426b504606",
+   "edited": false
+  },
+  {
+   "path": "label-comparison.md",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency-nowarmup/label-comparison.md",
+   "bytes": 3588,
+   "sha256": "331d8d61919b8abb7dd2342306c75903eaeedd24d12fabb2bfac5121b6014dd0",
+   "edited": false
+  }
+ ]
+}

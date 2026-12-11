@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import json
+import warnings
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -581,7 +584,6 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
-        ("trtllm", "async_scheduling", False, "vllm"),
         (
             "sglang",
             "launch",
@@ -641,14 +643,269 @@ def test_prediction_rejects_launch_outside_a_one_gpu_async_aggregated_worker(rol
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
 @pytest.mark.parametrize("value", [1, 0, "true", "false"])
-def test_prediction_rejects_non_boolean_async_scheduling(value) -> None:
+def test_prediction_rejects_non_boolean_async_scheduling(backend, value) -> None:
     engine = _engine()
-    engine["backend"] = "vllm"
+    engine["backend"] = backend
     engine["workers"]["aggregated"] = {"scheduler": {"async_scheduling": value}}
 
     with pytest.raises(ValidationError, match="async_scheduling"):
         CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("value", [None, False, True])
+def test_trtllm_async_scheduling_compiles_to_the_shared_rank_field(value) -> None:
+    from aisim.compiler import _worker_engine_args
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    scheduler = {} if value is None else {"async_scheduling": value}
+    engine["workers"]["aggregated"] = {"scheduler": scheduler}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    config = CorePredictionConfig.model_validate(config.model_dump(mode="json"))
+
+    worker = config.engine.workers.aggregated
+    assert worker.scheduler.async_scheduling is value
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    if value is None:
+        assert "async_scheduling" not in payload
+    else:
+        assert payload["async_scheduling"] is value
+
+
+def test_trtllm_adp_placement_is_aggregated_trtllm_only() -> None:
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {
+        "parallelism": {"attention_data": 2},
+        "scheduler": {"load_balance_method": "trtllm_adp"},
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.load_balance_method == "trtllm_adp"
+
+    engine["backend"] = "vllm"
+    with pytest.raises(
+        ValidationError, match="trtllm_adp is supported only for aggregated workers with backend=trtllm"
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["mode"] = "disaggregated"
+    engine["workers"] = {"prefill": {}, "decode": {"scheduler": {"load_balance_method": "trtllm_adp"}}}
+    with pytest.raises(ValidationError, match="trtllm_adp is supported only for aggregated workers"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def _forced_acceptance_engine() -> dict:
+    engine = _engine()
+    engine.update(backend="trtllm", nextn=3, nextn_accepted=1.5, nextn_acceptance_sampling="trtllm_forced")
+    engine["workers"]["aggregated"] = {"parallelism": {"attention_data": 2}}
+    return engine
+
+
+@pytest.mark.parametrize("sampling", ["independent", "trtllm_forced"])
+def test_trtllm_acceptance_sampling_compiles_and_round_trips(sampling) -> None:
+    from aisim.compiler import _worker_engine_args
+    from aisim.runner import _accept_rates_for_expected
+
+    engine = _forced_acceptance_engine()
+    engine["nextn_acceptance_sampling"] = sampling
+    engine["extra_cpu_overhead"] = {"jitter_ms": 2.0}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    worker = config.engine.workers.aggregated
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    saved = config.model_dump(mode="json")
+    expected = None if sampling == "independent" else sampling
+    assert payload.get("nextn_acceptance_sampling") == saved["engine"].get("nextn_acceptance_sampling") == expected
+    assert CorePredictionConfig.model_validate(saved).engine.nextn_acceptance_sampling == sampling
+    rates = _accept_rates_for_expected(payload["aic_nextn"], payload["aic_nextn_accepted"], role="aggregated")
+    assert [float(rate) for rate in rates.split(",")] == [1.0, 0.5, 0.0]
+
+
+@pytest.mark.parametrize(
+    ("output_tokens", "last_token_times"),
+    [
+        (3, (2.0, 3.0)),
+        (4, (3.0, 4.0)),
+        (6, (4.0, 4.0)),
+        (7, (4.0, 5.0)),
+        (9, (5.0, 5.0)),
+        (10, (5.0, 6.0)),
+    ],
+)
+def test_compiled_trtllm_forced_acceptance_reaches_native_replay(output_tokens, last_token_times) -> None:
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.sweeper.replay import ReplayOutputRequirements
+
+    engine = _forced_acceptance_engine()
+    engine.update(backend_version="1.4.0rc6", context_length=1024, nextn_accepted=1.6)
+    engine["workers"]["aggregated"].update(
+        scheduler={"async_scheduling": False},
+        kv_cache={"block_size": 16, "prefix_caching": False, "capacity": {"type": "fixed", "blocks": 64}},
+    )
+    with pytest.warns(UserWarning, match="zero request-path jitter"):
+        config = CorePredictionConfig.model_validate(
+            {
+                "engine": engine,
+                "traffic": {
+                    "source": {"type": "synthetic", "input_tokens": 32, "output_tokens": output_tokens},
+                    "load": {"type": "constant_rate", "requests_per_second": 1000},
+                    "stop": {"requests": 2},
+                },
+            }
+        )
+    spec = prediction_to_replay_spec(config)
+    deployment = spec.backend_deployment
+    # Isolate scheduler behavior from operation data with one millisecond per forward.
+    fixed_args = {
+        **deployment.agg_engine_args,
+        "timing_model": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+    }
+    spec = replace(spec, backend_deployment=replace(deployment, agg_engine_args=fixed_args))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        report = runner.run(
+            spec, output_requirements=ReplayOutputRequirements(include_raw_report=True, capture_per_request=True)
+        )
+    finally:
+        runner.close()
+
+    records = sorted(report.metadata["native_report"]["per_request"], key=lambda row: row["arrival_time_ms"])
+    assert [row["routing_history"][0]["dp_rank"] for row in records] == [0, 1]
+    assert [row["first_token_ms"] for row in records] == [1.0, 2.0]
+    assert [row["output_length"] for row in records] == [output_tokens, output_tokens]
+    # Rank 1 is idle on forward 1. From forward 3 both ranks draw at slot 0.
+    # The 2, 3, 3, 3 draws on forwards 2 through 5 give cumulative token counts
+    # (3, 1), (6, 4), (9, 7), (12, 10) at times 2 through 5 ms. Output caps
+    # on either side of those thresholds expose the correlation in completion times.
+    assert tuple(row["last_token_ms"] for row in records) == last_token_times
+
+
+@pytest.mark.parametrize(
+    ("attention_data", "overhead", "expected"),
+    [
+        (2, None, True),
+        (2, {"base_ms": 1.0, "jitter_ms": 0.0}, True),
+        (2, {"jitter_ms": 2.0}, False),
+        (1, None, False),
+    ],
+)
+def test_trtllm_forced_acceptance_warns_on_attention_dp_without_jitter(attention_data, overhead, expected) -> None:
+    engine = _forced_acceptance_engine()
+    engine["workers"]["aggregated"]["parallelism"]["attention_data"] = attention_data
+    engine["extra_cpu_overhead"] = overhead
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        CorePredictionConfig.model_validate({"engine": engine})
+    assert any("zero request-path jitter" in str(warning.message) for warning in recorded) == expected
+
+
+@pytest.mark.parametrize(("prefill_dp", "decode_dp", "expected"), [(2, 1, False), (1, 2, True)])
+def test_trtllm_forced_acceptance_disaggregated_warns_only_for_decode_attention_dp(
+    prefill_dp, decode_dp, expected
+) -> None:
+    engine = _forced_acceptance_engine()
+    engine["mode"] = "disaggregated"
+    engine["workers"] = {
+        "prefill": {"parallelism": {"attention_data": prefill_dp}},
+        "decode": {"parallelism": {"attention_data": decode_dp}},
+    }
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        CorePredictionConfig.model_validate({"engine": engine})
+    assert any("zero request-path jitter" in str(warning.message) for warning in recorded) == expected
+
+
+@pytest.mark.parametrize(
+    ("update", "match"),
+    [
+        ({"backend": "vllm"}, "requires backend=trtllm"),
+        ({"nextn": 0, "nextn_accepted": None}, "requires nextn > 0 and nextn_accepted"),
+        (
+            {
+                "nextn": 0,
+                "nextn_accepted": None,
+                "speculation": {
+                    "kind": "mtp",
+                    "params": {"depth": 3},
+                    "expected_accepted_tokens": 1.5,
+                },
+            },
+            "speculation",
+        ),
+        ({"nextn_acceptance_sampling": "shared"}, "nextn_acceptance_sampling"),
+        (
+            {
+                "workers": {
+                    "aggregated": {
+                        "type": "afd",
+                        "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    }
+                }
+            },
+            "unsupported for AFD",
+        ),
+    ],
+)
+def test_trtllm_forced_acceptance_rejects_other_inputs(update, match) -> None:
+    engine = _forced_acceptance_engine()
+    engine.update(update)
+    with pytest.raises(ValidationError, match=match):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize(
+    ("overhead", "matched", "expected"),
+    [
+        ({"jitter_ms": 2.0}, True, {"base_ms": 3.0, "per_input_token_ms": 0.4, "jitter_ms": 2.0}),
+        ({"jitter_ms": 0.0}, True, {"base_ms": 3.0, "per_input_token_ms": 0.4}),
+        ({"jitter_ms": 2.0}, False, {"base_ms": 0.0, "per_input_token_ms": 0.0, "jitter_ms": 2.0}),
+        (
+            {"jitter_ms": 2.0, "base_ms": 0.0},
+            True,
+            {"base_ms": 0.0, "per_input_token_ms": 0.0, "jitter_ms": 2.0},
+        ),
+        (
+            {"jitter_ms": 2.0, "per_input_token_us": 300.0},
+            True,
+            {"base_ms": 0.0, "per_input_token_ms": 0.3, "jitter_ms": 2.0},
+        ),
+    ],
+)
+def test_jitter_only_preserves_measured_cpu_overhead_after_yaml_round_trip(
+    tmp_path, monkeypatch, overhead, matched, expected
+):
+    from aisim.compiler import prediction_to_replay_spec
+
+    monkeypatch.setattr(
+        "aisim_core.host_cost.replay.measured_overhead",
+        lambda **_: SimpleNamespace(extra_cpu_overhead={"base_ms": 3.0, "per_input_token_us": 400.0})
+        if matched
+        else None,
+    )
+    engine = {
+        **_engine(),
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "context_length": 1024,
+        "tokenization": {"base_ms": 1.0},
+        "extra_cpu_overhead": overhead,
+        "workers": {
+            "aggregated": {
+                "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+                "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            }
+        },
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    path = tmp_path / "prediction.yaml"
+    path.write_text(yaml.safe_dump(config.model_dump(mode="json")), encoding="utf-8")
+    spec = prediction_to_replay_spec(
+        CorePredictionConfig.from_yaml(path), cpu_overhead_endpoint="chat", cpu_overhead_host_cpu="fixture CPU"
+    )
+    assert spec.backend_deployment.extra_cpu_overhead == expected
 
 
 def test_prediction_accepts_trtllm_disaggregated_dp1() -> None:
@@ -1069,6 +1326,84 @@ def test_disagg_mixed_parallel_presets_preserve_each_role_semantics(pinned_role,
         )
         assert branch.parallel_configs == (expected,)
         assert expected.total_gpus == 3
+
+
+@pytest.mark.model("Qwen/Qwen3-32B-FP8")
+def test_disagg_cartesian_parallel_presets_filter_over_budget_pairs() -> None:
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    def entry(replicas: int, tensor: int = 4) -> dict[str, int]:
+        return {
+            "replicas": replicas,
+            "tensor": tensor,
+            "pipeline": 1,
+            "attention_data": 1,
+            "moe_tensor": 1,
+            "moe_expert": 1,
+        }
+
+    def build_config(
+        prefill_presets: list[dict[str, int]],
+        decode_presets: list[dict[str, int]],
+        *,
+        max_gpus: int,
+        min_gpus: int | None = None,
+    ) -> CoreRecommendationConfig:
+        constraints: dict[str, int] = {"max_candidate_gpus": max_gpus}
+        if min_gpus is not None:
+            constraints["min_candidate_gpus"] = min_gpus
+        return CoreRecommendationConfig.model_validate(
+            {
+                "engine": {
+                    "mode": "disaggregated",
+                    "model": "Qwen/Qwen3-32B-FP8",
+                    "hardware": "h200_sxm",
+                    "backend": "vllm",
+                    "context_length": 4096,
+                    "workers": {
+                        "prefill": {"parallelism": {"preset": prefill_presets}},
+                        "decode": {"parallelism": {"preset": decode_presets}},
+                    },
+                },
+                "optimization": {"constraints": constraints},
+            }
+        )
+
+    presets = [entry(1), entry(2), entry(3)]
+    lowered = recommendation_to_sweeper(build_config(presets, presets, max_gpus=16))
+    assert lowered.search_space.flat_parallel_modes == ["disagg"]
+    assert len(lowered.search_space.parallel_configs_by_mode["disagg"]) == 9
+
+    (branch,) = enumerate_branches(lowered, max_seq_len=4096)
+    assert [(cfg.prefill.replicas, cfg.decode.replicas) for cfg in branch.parallel_configs] == [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (2, 2),
+        (3, 1),
+    ]
+
+    exact_16 = recommendation_to_sweeper(build_config(presets, presets, min_gpus=16, max_gpus=16))
+    (exact_branch,) = enumerate_branches(exact_16, max_seq_len=4096)
+    assert [(cfg.prefill.replicas, cfg.decode.replicas) for cfg in exact_branch.parallel_configs] == [
+        (1, 3),
+        (2, 2),
+        (3, 1),
+    ]
+
+    # When every Cartesian pair exceeds max_candidate_gpus, enumerate_branches
+    # still raises NoViableParallelConfig naming the smallest required GPU count.
+    all_over = recommendation_to_sweeper(build_config([entry(3), entry(2)], [entry(3), entry(2)], max_gpus=12))
+    with pytest.raises(NoViableParallelConfig, match="used_gpus=16 exceeds gpu_budget=12"):
+        enumerate_branches(all_over, max_seq_len=4096)
+
+    # When every pair within max_candidate_gpus falls below min_candidate_gpus,
+    # enumerate_branches raises NoViableParallelConfig naming min_gpu_budget.
+    all_under = recommendation_to_sweeper(build_config([entry(1)], [entry(1)], min_gpus=12, max_gpus=16))
+    with pytest.raises(NoViableParallelConfig, match="used_gpus=8 is below min_gpu_budget=12"):
+        enumerate_branches(all_under, max_seq_len=4096)
 
 
 def test_backend_specific_block_size_validation() -> None:
@@ -2457,7 +2792,9 @@ def test_imported_agentic_snapshot_requires_one_selection_per_lane(selection_cou
 
 
 @pytest.mark.parametrize("warmup", [False, True])
-@pytest.mark.parametrize("profile", [{}, {"duration_seconds": 2.0, "response_grace_seconds": 0.0}])
+@pytest.mark.parametrize(
+    "profile", [{}, {"duration_seconds": 2.0, "response_grace_seconds": 0.0, "burst_phase_starts": True}]
+)
 def test_agentic_profile_roundtrip_and_compiler_preserve_controls(warmup: bool, profile: dict) -> None:
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config import AgenticProfileOptions, TrafficPredictionConfig, TrafficRecommendationConfig

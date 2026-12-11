@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aisim-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -44,7 +44,10 @@ dependencies = [
  "fixedbitset",
  "flate2",
  "indicatif",
+ "libc",
  "log",
+ "num-bigint",
+ "num-integer",
  "parquet",
  "pep440_rs",
  "pyo3",

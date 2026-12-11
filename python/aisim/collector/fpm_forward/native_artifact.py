@@ -99,8 +99,9 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     }
     reasons = set(row["point"].get("sample_reasons") or [])
     observed_stamps = reasons.intersection(stamps.values())
+    mismatch = KvWarmProtocolError if row["point"]["point_type"] == "decode" else ValueError
     if regime in stamps and observed_stamps != {stamps[regime]}:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     if regime in {"real_prefix", "fake_prefix"} and row["point"]["point_type"] != "prefill":
         raise ValueError(f"native prefix seed regime requires prefill: {path}")
     # Real-seed staging stamps the path before checking whether any KV needs
@@ -109,8 +110,12 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     if regime == "fake_prefix" and row["point"]["total_kv_read_tokens"] <= 0:
         raise ValueError(f"native fake prefix seed regime requires cached prefill: {path}")
     if regime not in stamps and observed_stamps:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     return regime
+
+
+class KvWarmProtocolError(ValueError):
+    """The native decode receipt contradicts its required warm-up protocol."""
 
 
 def _validate_kvwarm_contract(cell: FPMCell, kvwarm: object, path: Path) -> dict[str, Any] | None:
@@ -123,26 +128,26 @@ def _validate_kvwarm_contract(cell: FPMCell, kvwarm: object, path: Path) -> dict
     requires_warm = cell.parallel_strategy in KVWARM_STRATEGIES
     if kvwarm is None:
         if requires_warm:
-            raise ValueError(
+            raise KvWarmProtocolError(
                 f"native decode result lacks required KV warm-up metadata for strategy "
                 f"{cell.parallel_strategy!r}: {path}"
             )
         return None
     if not isinstance(kvwarm, dict):
-        raise TypeError(f"native kvwarm block is not a mapping: {path}")
+        raise KvWarmProtocolError(f"native kvwarm block is not a mapping: {path}")
     enabled = kvwarm.get("enabled")
     warm_eligible = kvwarm.get("warm_eligible")
     skip_reason = kvwarm.get("skip_reason")
     if not isinstance(enabled, bool):
-        raise TypeError(f"native kvwarm.enabled must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.enabled must be a boolean: {path}")
     if not isinstance(warm_eligible, bool):
-        raise TypeError(f"native kvwarm.warm_eligible must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.warm_eligible must be a boolean: {path}")
     if warm_eligible and skip_reason is not None:
-        raise ValueError(f"native warm-eligible result must not declare kvwarm.skip_reason: {path}")
+        raise KvWarmProtocolError(f"native warm-eligible result must not declare kvwarm.skip_reason: {path}")
     if not warm_eligible and (not isinstance(skip_reason, str) or not skip_reason):
-        raise ValueError(f"native warm-ineligible result must declare a non-empty kvwarm.skip_reason: {path}")
+        raise KvWarmProtocolError(f"native warm-ineligible result must declare a non-empty kvwarm.skip_reason: {path}")
     if requires_warm and (not enabled or not warm_eligible):
-        raise ValueError(
+        raise KvWarmProtocolError(
             f"native KV warm-up protocol mismatch for strategy {cell.parallel_strategy!r}: "
             f"enabled={enabled!r}, skip_reason={skip_reason!r}: {path}"
         )
@@ -161,6 +166,8 @@ class NativeCollection:
     # None only for artifacts predating the kvwarm-enabled runtime.
     kvwarm_meta: dict[str, Any] | None = None
     input_provenance: dict[str, Any] | None = None
+    # Retain every rank's strategy: the first envelope cannot attest its peers.
+    kvwarm_initialization_strategies: tuple[str | None, ...] = ()
     # Envelope schema shared by every rank artifact; 3 carries power blocks.
     artifact_schema_version: int = FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION
     # The execution mode of the producer contract that the frozen cell selected: "eager" for DeepSeek V4.1,
@@ -429,7 +436,9 @@ def _glm_contract(cell: FPMCell) -> bool:
     return dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))["engram_residency"] == "none"
 
 
-def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str) -> Path | None:
+def write_producer_receipt(
+    cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str, update=None
+) -> Path | None:
     """Write the producer receipt of a cell whose rank artifacts passed the strict comparison of this checkout.
 
     A new or recovered attempt without a receipt must match the running producer. Its digests must also match the
@@ -450,16 +459,24 @@ def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, a
         "schema_version": 1,
     }
     path = cell_dir / PRODUCER_RECEIPT_FILENAME
-    temporary = cell_dir / f".{path.name}.{secrets.token_hex(16)}"
+    content = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+    if update is not None:
+        update(path, content)
+        return path
+    _replace_producer_receipt(path, content, staging_dir=cell_dir)
+    return path
+
+
+def _replace_producer_receipt(path: Path, content: bytes, *, staging_dir: Path) -> None:
+    temporary = staging_dir / f".{path.name}.{secrets.token_hex(16)}"
     # Shared campaigns use the umask to grant read and group write access to these provenance identifiers and digests.
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 & ~stat.S_IWOTH)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return path
 
 
 def _producer_receipt(cell: FPMCell, raw_root: Path, *, plan_sha256: str, attempt_id: str) -> dict[str, str] | None:
@@ -3515,14 +3532,114 @@ def _without_sidecar_names(evidence: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+TRTLLM_RUNTIME_VERSION = "1.3.0rc29"
+TRTLLM_TIMING_BOUNDARY = "trtllm_pyexecutor_completion_interval"
+# Native rank-artifact schemas admitted per backend. Dynamo's vLLM producer
+# writes schema 2 (latency) or 3 (power); the pinned TRT-LLM observer writes
+# schema 3 only. Any other backend has no native producer this reader trusts.
+_NATIVE_SCHEMAS_BY_BACKEND = {
+    "vllm": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION, FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
+    "trtllm": frozenset({FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
+    # The SGLang producer writes latency-only rank artifacts (sglang_native_fpm.py, "schema_version": 2).
+    "sglang": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION}),
+}
+_TRTLLM_SETTINGS = {
+    "enable_iter_perf_stats": True,
+    "disable_overlap_scheduler": True,
+    "cuda_graph_config": None,
+    "enable_block_reuse": False,
+    "enable_chunked_prefill": False,
+    "max_num_tokens": 8192,
+    "beam_width": 1,
+    "speculation_enabled": False,
+}
+
+
+def _validate_trtllm_producer(cell: FPMCell, payload: dict[str, Any], path: Path, bundle_sha256: str | None) -> None:
+    """Bind the observer's schema-3 artifact to the frozen collector attempt."""
+    topology = cell.topology
+    if (topology.tp, topology.dp, topology.pp, topology.cp, topology.total_gpus) != (2, 1, 1, 1, 2):
+        raise ValueError(f"TRT-LLM FPM requires TP2/DP1 on two GPUs: {path}")
+    if payload.get("timing_boundary") != TRTLLM_TIMING_BOUNDARY:
+        raise ValueError(f"TRT-LLM FPM timing boundary mismatch: {path}")
+    if not _is_hex(bundle_sha256, 64) or payload.get("producer") != {
+        "trtllm_package_version": TRTLLM_RUNTIME_VERSION,
+        "bundle_sha256": bundle_sha256,
+    }:
+        raise ValueError(f"TRT-LLM FPM producer does not match the frozen runtime bundle: {path}")
+    settings = payload.get("serving_config")
+    if not isinstance(settings, dict) or any(
+        key not in settings or not _same(settings[key], value) for key, value in _TRTLLM_SETTINGS.items()
+    ):
+        raise ValueError(f"TRT-LLM FPM pinned serving settings mismatch: {path}")
+    batch_size = settings.get("max_batch_size")
+    if type(batch_size) is not int or batch_size < 4:
+        raise ValueError(f"TRT-LLM FPM requires max_batch_size >= 4: {path}")
+
+
+def _validate_trtllm_attempt(
+    raw_root: Path,
+    rank_payloads: list[tuple[Path, dict[str, Any]]],
+    *,
+    container_sha256: str | None,
+    grid_digest: str | None,
+) -> None:
+    """Bind each TRT-LLM rank file to the attempt that its pod's Collector provenance records.
+
+    The observer copies ``run_id``, ``grid_digest`` and the image digest from the runner's frozen attempt context
+    into ``collector-provenance.json`` and records the SHA-256 of every rank file that it publishes beside it.
+    A rank file from another attempt of the same cell therefore fails here even when its observer bundle matches.
+    """
+    if not _is_hex(container_sha256, 64):
+        raise ValueError("TRT-LLM FPM aggregation requires the plan's pinned container SHA-256")
+    if not isinstance(grid_digest, str) or not grid_digest:
+        raise ValueError("TRT-LLM FPM aggregation requires the plan's frozen benchmark-point digest")
+    by_pod: dict[str, dict[str, dict[str, Any]]] = {}
+    for path, payload in rank_payloads:
+        relative = path.relative_to(raw_root)
+        by_pod.setdefault(relative.parts[0], {})["/".join(relative.parts[1:])] = payload
+    for pod_name, ranks in sorted(by_pod.items()):
+        pod_dir = raw_root / pod_name
+        provenance_path = pod_dir / COLLECTOR_PROVENANCE_FILENAME
+        provenance = json.loads(provenance_path.read_text())
+        if provenance["runtime"].get("image_digest") != f"sha256:{container_sha256}":
+            raise ValueError(
+                "TRT-LLM Collector provenance image digest differs from the plan's container pin: "
+                f"actual={provenance['runtime'].get('image_digest')!r} expected={'sha256:' + container_sha256!r}: "
+                f"{provenance_path}"
+            )
+        run_id, recorded_grid = provenance.get("run_id"), provenance.get("grid_digest")
+        if not isinstance(run_id, str) or not run_id or recorded_grid != grid_digest:
+            raise ValueError(
+                f"TRT-LLM Collector provenance does not record this attempt's run and grid: {provenance_path}"
+            )
+        recorded = provenance.get("rank_artifacts")
+        if not isinstance(recorded, dict) or set(recorded) != set(ranks):
+            raise ValueError(
+                f"TRT-LLM Collector provenance rank_artifacts must name exactly the published rank files: "
+                f"actual={sorted(recorded) if isinstance(recorded, dict) else recorded!r} "
+                f"expected={sorted(ranks)}: {provenance_path}"
+            )
+        for name, payload in sorted(ranks.items()):
+            path = pod_dir / name
+            if not _is_hex(recorded[name], 64) or hashlib.sha256(path.read_bytes()).hexdigest() != recorded[name]:
+                raise ValueError(f"TRT-LLM rank artifact is not the file its attempt recorded: {path}")
+            if (payload.get("run_id"), payload.get("grid_digest")) != (run_id, grid_digest):
+                raise ValueError(
+                    "TRT-LLM rank run identity differs from its attempt: "
+                    f"actual={(payload.get('run_id'), payload.get('grid_digest'))!r} "
+                    f"expected={(run_id, grid_digest)!r}: {path}"
+                )
+
+
 def _validate_collector_provenance(
     cell: FPMCell,
     raw_root: Path,
     rank_payloads: list[tuple[Path, dict[str, Any]]],
     *,
+    expected_backend: str,
     expected_plan_sha256: str | None,
     expected_attempt_id: str | None,
-    expected_backend: str = "vllm",
 ) -> tuple[str, str, str]:
     pod_names = set()
     for path, _payload in rank_payloads:
@@ -3568,9 +3685,10 @@ def _validate_collector_provenance(
         ):
             raise ValueError(f"Collector provenance has invalid runtime identity: {path}")
         # Dynamo package/release strings are provenance only. Backend identity
-        # and every attempt binding still have to agree across all ranks.
+        # and every attempt binding still have to agree across all ranks. The
+        # rank-file digests are per pod and are checked against each pod's files.
         comparable = {
-            **{key: value for key, value in payload.items() if key != "dynamo_version"},
+            **{key: value for key, value in payload.items() if key not in {"dynamo_version", "rank_artifacts"}},
             "runtime": {key: value for key, value in runtime.items() if key != "dynamo_version"},
         }
         if canonical is None:
@@ -3579,7 +3697,10 @@ def _validate_collector_provenance(
             raise ValueError(f"Collector provenance differs across pods: {path}")
 
     assert canonical is not None
-    return str(canonical["runtime"]["backend_version"]), str(canonical["attempt_id"]), str(canonical["plan_sha256"])
+    version = str(canonical["runtime"]["backend_version"])
+    if expected_backend == "trtllm" and version != TRTLLM_RUNTIME_VERSION:
+        raise ValueError(f"TRT-LLM FPM requires runtime version {TRTLLM_RUNTIME_VERSION}: found {version!r}")
+    return version, str(canonical["attempt_id"]), str(canonical["plan_sha256"])
 
 
 def _require_int(point: dict[str, Any], key: str) -> int:
@@ -3847,9 +3968,9 @@ def plan_points_source(plan: object) -> SglangPointsSource | None:
     None for a plan of another backend, whose rank files are not held against it, and for a plan that does
     not say: the options of a plan are optional for the callers that hand over a stand-in.
 
-    A saved plan keeps the points and not their digest (runtime_memory.py ``saved_plan_identity``). The
-    digest is then made here as the freezer makes it (config.py ``_freeze_benchmark_points``): of the
-    canonical text of the points, which is the text the runner stages.
+    A saved plan keeps the points and the frozen digest (runtime_memory.py ``saved_plan_identity``). For a
+    stand-in without a digest, it is made here as the freezer makes it (config.py ``_freeze_benchmark_points``):
+    of the canonical text of the points, which is the text the runner stages.
     """
     options = getattr(plan, "options", None)
     if getattr(plan, "backend", None) != "sglang" or not hasattr(options, "benchmark_points_json"):
@@ -4242,9 +4363,12 @@ def validate_native_collection(
     cell: FPMCell,
     raw_root: Path,
     *,
+    expected_backend: str = "vllm",
+    expected_bundle_sha256: str | None = None,
+    expected_container_sha256: str | None = None,
+    expected_grid_digest: str | None = None,
     expected_plan_sha256: str | None = None,
     expected_attempt_id: str | None = None,
-    expected_backend: str = "vllm",
     expected_moe: bool | None = None,
     expected_points: SglangPointsSource | None = None,
     deployment: FpmDeploymentProfile | None = None,
@@ -4270,6 +4394,9 @@ def validate_native_collection(
     KV-cache label of the cell (``_validate_sglang_kv_cache_dtype``).
     """
 
+    admitted_schemas = _NATIVE_SCHEMAS_BY_BACKEND.get(expected_backend)
+    if admitted_schemas is None:
+        raise ValueError(f"no native FPM producer is admitted for backend {expected_backend!r}")
     rank_payloads = _rank_artifacts(raw_root)
     if not rank_payloads:
         raise ValueError(f"integrated runtime emitted no benchmark results for {cell.cell_id}")
@@ -4277,9 +4404,9 @@ def validate_native_collection(
         cell,
         raw_root,
         rank_payloads,
+        expected_backend=expected_backend,
         expected_plan_sha256=expected_plan_sha256,
         expected_attempt_id=expected_attempt_id,
-        expected_backend=expected_backend,
     )
     producer_digests = None
     expected_hash_block = None
@@ -4289,6 +4416,13 @@ def validate_native_collection(
         )
         memory = deployment.resources.runtime_memory if deployment is not None else None
         expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
+    if expected_backend == "trtllm":
+        _validate_trtllm_attempt(
+            raw_root,
+            rank_payloads,
+            container_sha256=expected_container_sha256,
+            grid_digest=expected_grid_digest,
+        )
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None
@@ -4296,6 +4430,7 @@ def validate_native_collection(
     run_identity: tuple[str, str] | None = None
     kvwarm_meta: dict[str, Any] | None = None
     kvwarm_seen: object = _KVWARM_UNSEEN
+    initialization_strategies = []
     checkpoint_evidence: list[object] = []
     input_provenance: dict[str, Any] | None = None
     execution_mode: str | None = None
@@ -4312,6 +4447,10 @@ def validate_native_collection(
             or payload.get("artifact_type") != "rank"
         ):
             raise ValueError(f"result is not a PR11509 native rank artifact: {path}")
+        if version not in admitted_schemas:
+            raise ValueError(
+                f"native schema-{version} artifacts are not admitted for backend {expected_backend!r}: {path}"
+            )
         if schema_version is None:
             schema_version = version
         elif version != schema_version:
@@ -4338,6 +4477,8 @@ def validate_native_collection(
             raise ValueError(f"native result is missing coverage/results/iteration_groups: {path}")
         if any(not isinstance(row, dict) or not isinstance(row.get("point"), dict) for row in rows):
             raise ValueError(f"native result has malformed result points: {path}")
+        if expected_backend == "trtllm":
+            _validate_trtllm_producer(cell, payload, path, expected_bundle_sha256)
         evidence = _validate_execution_provenance(
             cell, payload, path, producer_digests=producer_digests, expected_hash_block=expected_hash_block
         )
@@ -4415,6 +4556,7 @@ def validate_native_collection(
         # (warm_eligible/skip_reason) must agree across DP ranks -- they
         # describe one shared measurement protocol, not per-rank state.
         kvwarm = _validate_kvwarm_contract(cell, payload.get("kvwarm"), path)
+        initialization_strategies.append(kvwarm.get("initialization_strategy") if kvwarm else None)
         kvwarm_regime = (
             None if kvwarm is None else (kvwarm.get("enabled"), kvwarm.get("warm_eligible"), kvwarm.get("skip_reason"))
         )
@@ -4469,7 +4611,7 @@ def validate_native_collection(
                 and kvwarm is not None
                 and (not kvwarm["enabled"] or not kvwarm["warm_eligible"])
             ):
-                raise ValueError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
+                raise KvWarmProtocolError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
             if benchmark_id in seed_regimes and seed_regimes[benchmark_id] != seed_regime:
                 raise ValueError(f"native DP ranks disagree on per-point KV seed regime: {path}")
             seed_regimes[benchmark_id] = seed_regime
@@ -4589,6 +4731,7 @@ def validate_native_collection(
         runtime_grid_digest=run_identity[1],
         kvwarm_meta=kvwarm_meta,
         input_provenance=input_provenance,
+        kvwarm_initialization_strategies=tuple(initialization_strategies),
         artifact_schema_version=schema_version,
         execution_mode=execution_mode,
     )

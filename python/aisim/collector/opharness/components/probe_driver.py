@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serving probes: given a generator-rendered config, what does the framework deploy?
 
-A campaign is one system. targets.yaml (the roster overlay) -> golden `cli generate`
-renders for that system -> one ``probe.serving`` shard per run for the collection
-pipeline -> the job's raws -> records. A campaign lives in
+A campaign is one system. targets.yaml (the roster overlay) -> golden naive renders for that
+system (the generator's API, through naive_render.py) -> one ``probe.serving`` shard per run
+for the collection pipeline -> the job's raws -> records. A campaign lives in
 ``<workspace>/campaigns/<name>/`` on the control machine and is never committed:
 
   --plan --system S                     print the runs (--backends, --only, --full, --isl, --version)
@@ -44,7 +44,7 @@ from dummies import dummy_leaf  # the one name of a dummy directory, shared with
 # The workspace holds everything generated: configs/, dummy_models/, campaigns/, results/.
 ROOT = Path(os.environ.get("AIS_PROBE_WORKSPACE") or HARNESS / "workspace")
 # generator source: this repo by default; override to pin a specific checkout
-AIS_SRC = os.environ.get("AIS_GENERATOR_SRC") or str(HARNESS.parents[1] / "src")
+AIS_SRC = os.path.abspath(os.environ.get("AIS_GENERATOR_SRC") or HARNESS.parents[1] / "src")
 SYSTEMS = HARNESS.parents[1] / "src" / "aisim_core" / "systems"
 # A probe's argv names its inputs under BUNDLE (the unpacked bundle in the job) and its raw
 # under OUT (the shard directory); collector/probes/serving.py substitutes both.
@@ -52,9 +52,14 @@ WORK = "{BUNDLE}"
 OUT = "{OUT}"
 
 GOLDEN_TARGET = {"sglang": "dynamo-python", "vllm": "fpm", "trtllm": "dynamo-python"}
-# The golden renderer is THIS repository's generator, run through its console script from an
-# environment that has the native runtime built (uv sync). AIS_GENERATOR_CLI overrides it.
-GEN_CLI = Path(os.environ.get("AIS_GENERATOR_CLI") or ROOT / "venv_ais" / "bin" / "aiconfigurator")
+# The golden renderer uses the AIS_SRC checkout: naive_render.py calls its API, run by the
+# interpreter of an environment that has that checkout's native runtime built (uv sync).
+# AIS_GENERATOR_PYTHON overrides that interpreter.
+GEN_PYTHON = os.environ.get("AIS_GENERATOR_PYTHON") or str(ROOT / "venv_ais" / "bin" / "python")
+# Select PATH executables now so saved commands survive environment deactivation.
+# Anchor paths before render_golden changes cwd; retain virtualenv symlinks.
+GEN_PYTHON = shutil.which(GEN_PYTHON) or GEN_PYTHON
+GEN_PYTHON = Path(os.path.abspath(GEN_PYTHON) if os.path.dirname(GEN_PYTHON) else GEN_PYTHON)
 
 
 def campaign_dir(name: str) -> Path:
@@ -100,14 +105,14 @@ _RENDERED: dict[str, tuple[Path | None, dict, str | None]] = {}
 
 
 def render_golden(run: dict, cdir: Path) -> Path | None:
-    """Invoke the REAL user-facing generator command for the run's system and keep its
-    artifacts untouched under ``<campaign>/golden/``; every probe-side adaptation happens
-    later as a recorded post-process. Per-checkpoint extra args (targets.yaml
-    cli_extra_args) are spliced into the command."""
+    """Render the run's system through the generator's own naive path (naive_render.py: the
+    API call the legacy ``cli generate`` command made) and keep its artifacts untouched under
+    ``<campaign>/golden/``; every probe-side adaptation happens later as a recorded
+    post-process. Per-checkpoint extra args (targets.yaml cli_extra_args) are spliced into
+    the command."""
     cmd = [
-        str(GEN_CLI),
-        "cli",
-        "generate",
+        str(GEN_PYTHON),
+        str(_HERE / "naive_render.py"),
         "--model-path",
         run["repo"],
         "--total-gpus",
@@ -127,14 +132,16 @@ def render_golden(run: dict, cdir: Path) -> Path | None:
         gdir = cdir / "golden" / key
         shutil.rmtree(gdir, ignore_errors=True)
         gdir.mkdir(parents=True)
-        env = {**os.environ, "PYTHONPATH": AIS_SRC}
+        cmd += ["--save-dir", str(gdir)]
+        render_env = {"AIS_GENERATOR_SRC": AIS_SRC, "PYTHONPATH": AIS_SRC}
+        env = {**os.environ, **render_env}
         # cwd = the WORKSPACE: aic-core's safe_mkdir accepts paths under cwd / $HOME / tmp only, so a
         # save dir on another mount rendered every run as a silent 'generator rejects' (2026-09-20).
-        r = subprocess.run(
-            [*cmd, "--save-dir", str(gdir)], capture_output=True, text=True, env=env, timeout=900, cwd=str(ROOT)
-        )
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=900, cwd=str(ROOT))
         output = (r.stdout or "") + (r.stderr or "")
-        (gdir / "command.txt").write_text(shlex.join(cmd) + f"\n# exit={r.returncode}\n")
+        replay_cmd = ["env", *(f"{k}={v}" for k, v in render_env.items()), *cmd]
+        replay = f"cd {shlex.quote(os.path.abspath(ROOT))} && {shlex.join(replay_cmd)}"
+        (gdir / "command.txt").write_text(replay + f"\n# exit={r.returncode}\n")
         (gdir / "render.log").write_text(output[-16000:])
         art = next((d for d in gdir.iterdir() if d.is_dir()), None) if r.returncode == 0 else None
         error = None if art else ((output.strip().splitlines() or ["no output"])[-1][:200])
@@ -517,13 +524,17 @@ def gate_runs(
 
 def _generator_src_commit() -> dict:
     """Record WHICH generator code rendered the engine args."""
-    repo = str(Path(AIS_SRC).parent)
+    source = Path(AIS_SRC).resolve()
+    repo = str(source.parent)
     try:
         rev = subprocess.run(
             ["git", "-C", repo, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10
         ).stdout.strip()
         dirty = subprocess.run(
-            ["git", "-C", repo, "status", "--porcelain", "--", AIS_SRC], capture_output=True, text=True, timeout=10
+            ["git", "-C", repo, "status", "--porcelain", "--", str(source)],
+            capture_output=True,
+            text=True,
+            timeout=10,
         ).stdout.strip()
     except Exception:
         rev, dirty = "unknown", ""
@@ -1194,6 +1205,8 @@ def main() -> None:
         return
     if not args.url_base:
         ap.error("--emit-shards needs --url-base (the share the job fetches the bundles from)")
+    if os.environ.get("AIS_GENERATOR_CLI"):  # ignoring it would render in another environment than the one named
+        ap.error("AIS_GENERATOR_CLI is no longer read: set AIS_GENERATOR_PYTHON to that environment's interpreter")
     ROOT.mkdir(parents=True, exist_ok=True)
     emit_shards(runs, cdir, args.url_base.rstrip("/"), upload=not args.no_upload)
 

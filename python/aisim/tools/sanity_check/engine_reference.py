@@ -82,7 +82,7 @@ class EngineReference:
 
     def __init__(self, database: Any) -> None:
         self._database = database
-        self._engine = EngineHandle.for_database(database)
+        self._engine = EngineHandle.for_database(database, systems_path=database.systems_root)
 
     def _eval(
         self,

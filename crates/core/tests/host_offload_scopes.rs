@@ -674,6 +674,95 @@ fn each_replay_starts_with_a_cold_cluster_pool() {
 }
 
 #[test]
+fn attention_dp_ranks_share_their_workers_g3_blocks_and_links() {
+    // Two 1 MB blocks take 200 ms alone on the worker's 0.01 GB/s read link.
+    let mut rank = rank(host("dp_rank_local"));
+    rank["g3_offload"] = json!({
+        "scope": "worker_local", "num_g3_blocks": 8, "latency_to_first_byte_ms": 0.0,
+        "read_bandwidth_gbps": 0.01, "write_bandwidth_gbps": 1.0,
+    });
+    let request = |id: &str, at: f64, first: u32, dp_rank: usize| {
+        let mut request = trace(&[(id, at, first, 9, 1)]).remove(0);
+        request["dp_rank"] = json!(dp_rank);
+        request
+    };
+    let wait = |requests: Vec<Value>, id: &str| {
+        let engine = json!({"dp_size": 2, "rank": rank});
+        let report = run(aggregated(1), engine, requests).unwrap();
+        let mut records = report.per_request.iter();
+        let record = records
+            .find(|record| record.request_id.as_deref() == Some(id))
+            .unwrap();
+        assert_eq!(record.first_admission_host_reused_input_tokens, Some(8));
+        (record.first_admit_ms.unwrap() - record.arrival_time_ms).round()
+    };
+    // Each rank restores the prefix only the other rank wrote.
+    let stored = || vec![request("a", 0.0, 1, 0), request("b", 0.0, 101, 1)];
+    let alone = [stored(), vec![request("c", 1_000.0, 1, 1)]].concat();
+    assert_eq!(wait(alone.clone(), "c"), 200.0);
+    // Two ranks reading at once halve the worker's link.
+    let both = [alone.clone(), vec![request("d", 1_000.0, 101, 0)]].concat();
+    assert_eq!(wait(both.clone(), "c"), 400.0);
+    assert_eq!(wait(both, "d"), 400.0);
+}
+
+#[test]
+fn g3_restores_what_g2_evicted_under_mtp_and_on_prefill_workers() {
+    // `b` evicts `a`'s prefix from four-block G1 and from a two-block G2; `c`
+    // repeats `a`, on the second attention-DP rank where there is one.
+    let requests = |rank_field: &str, dp_size: usize| {
+        let mut requests = trace(&[
+            ("a", 0.0, 1, 9, 1),
+            ("b", 100.0, 101, 9, 1),
+            ("c", 200.0, 1, 9, 1),
+        ]);
+        for (request, rank) in requests.iter_mut().zip([0, 0, dp_size - 1]) {
+            request[rank_field] = json!(rank);
+        }
+        requests
+    };
+    for (pd, mtp, scope, dp_size) in [
+        (false, true, "dp_rank_local", 1),
+        (false, true, "cluster_shared", 2),
+        (true, false, "dp_rank_local", 1),
+        (true, true, "cluster_shared", 2),
+    ] {
+        let reuse = |host_blocks: usize, g3: bool| {
+            let mut pool = host(scope);
+            pool["num_host_blocks"] = json!(host_blocks);
+            let offload = json!({"native_host_offload": pool});
+            let mut cached = small_rank(4, 1, 16, offload);
+            let mut plain = small_rank(4, 1, 16, json!({}));
+            if g3 {
+                cached["g3_offload"] = json!({"scope": "worker_local", "num_g3_blocks": 8});
+            }
+            if mtp {
+                canonical_mtp(&mut cached, 2);
+                canonical_mtp(&mut plain, 2);
+            }
+            let cached = json!({"dp_size": dp_size, "rank": cached});
+            let (topology, engine, rank_field) = if pd {
+                let roles = json!({"rank": plain, "prefill": cached, "decode": {"rank": plain}});
+                (disaggregated(1), roles, "prefill_dp_rank")
+            } else {
+                (aggregated(1), cached, "dp_rank")
+            };
+            let requests = requests(rank_field, dp_size);
+            let report = run_with(&timed_factory(), topology, engine, requests).unwrap();
+            assert_eq!(report.request_counts.completed_requests, 3);
+            let reads = (report.g3_offload.as_ref()).map(|stats| stats.read.completed_jobs);
+            (host_reuse(&report)[2].unwrap(), reads)
+        };
+        // G3 gives back exactly what a G2 large enough to keep `a` does.
+        let kept = reuse(8, false).0;
+        let shape = format!("pd={pd} mtp={mtp} {scope} dp_size={dp_size}");
+        assert!(kept > 0, "{shape}");
+        assert_eq!(reuse(2, false), (0, None), "{shape}");
+        assert_eq!(reuse(2, true), (kept, Some(1)), "{shape}");
+    }
+}
+
+#[test]
 fn incompatible_shared_roles_and_unsupported_g3_topologies_fail_explicitly() {
     let g3 = json!({"scope": "worker_local", "num_g3_blocks": 8});
     let with_g3 = |mut rank: Value| {
@@ -698,14 +787,9 @@ fn incompatible_shared_roles_and_unsupported_g3_topologies_fail_explicitly() {
             "cluster_shared host_offload participants are incompatible",
         ),
         (
-            aggregated(1),
-            json!({"dp_size": 2, "rank": with_g3(rank(host("dp_rank_local")))}),
-            "g3_offload supports only dp_size=1",
-        ),
-        (
             disaggregated(1),
             json!({"rank": with_g3(rank(host("dp_rank_local")))}),
-            "g3_offload supports only aggregated replay",
+            "g3_offload supports aggregated and prefill workers only",
         ),
         (
             aggregated(1),

@@ -23,7 +23,7 @@ used directly, not wrapped.
 | Path | What it does |
 |---|---|
 | `targets.yaml` | the probe roster's overlay: per-model generate args (each with its fact), dummy overrides, owner exclusions, topologies. Versions and images come from `collector/framework_manifest.yaml` (`probe_driver.load_targets`) |
-| `components/probe_driver.py` | a campaign for one system: golden `cli generate` render -> `probe.serving` shards -> raws -> `records.jsonl` |
+| `components/probe_driver.py` | a campaign for one system: golden render through the generator API (`components/naive_render.py`) -> `probe.serving` shards -> raws -> `records.jsonl` |
 | `components/probes/` | in-container probes: in-process for tp1, the real server (`probe_*_server.py`) for tp>1 |
 | `components/dummies.py`, `fetch_inputs.py` | depth-cut, width-true dummy checkpoints from fetched configs |
 | `components/kernel_taxonomy.yaml` | kernel name -> backend label and role, one file for every SM (`sms:` scopes a rule) |
@@ -58,7 +58,7 @@ when a test or script reads it; otherwise cite the run at the code.
 ## Running
 
 Everything runs from one control machine; GPU work goes through the collection
-pipeline (the `aic-auto-collect` skill). Nothing generated is committed.
+pipeline (the `aisim-onboard-op-data-collect` skill). Nothing generated is committed.
 
 - **What needs a GPU.** The source check, `gates.py paths` and both `run_diff.py`
   views need none: they read two framework releases, the op plans, and tables or
@@ -70,6 +70,20 @@ pipeline (the `aic-auto-collect` skill). Nothing generated is committed.
 
 - **Workspace.** `AIS_PROBE_WORKSPACE` (default `collector/opharness/workspace/`,
   git-ignored) holds `configs/`, `dummy_models/`, `campaigns/<name>/` and `results/`.
+- **Golden renders.** A golden render is the generator's naive render
+  (`aisim.generator.api.generate_naive_config`), not a command: `probe_driver.py` runs
+  `components/naive_render.py` with the interpreter `AIS_GENERATOR_PYTHON` names (default
+  `<workspace>/venv_ais/bin/python`, an environment built with `uv sync`) on the generator
+  source `AIS_GENERATOR_SRC` names (default this checkout's `src`). Relative source and
+  interpreter paths are anchored to the invoking directory before entering the workspace;
+  interpreter symlinks retain their virtualenv. Each golden render's `command.txt` records
+  `AIS_GENERATOR_SRC` and `PYTHONPATH` with the command so it can replay the same source pin.
+  Pre-rename pins use
+  their `aisimulate.generator` and `aisimulate_core.sdk` namespaces together. The legacy
+  `--top-n`, `--engine-step-backend` and `--forward-model` overlay flags remain accepted
+  as no-ops for naive renders. `AIS_GENERATOR_CLI`,
+  which named the `aiconfigurator` console script, is no longer read: `--emit-shards`
+  stops when it is set.
 - **Releases.** A gate runs at the release its op is collected with
   (`collector/framework_manifest.yaml`: the framework default or a family pin, e.g. vLLM
   gemm/moe/kda at 0.31.0 next to a 0.30.0 default). `probe.trace_case` refuses any other

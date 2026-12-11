@@ -76,6 +76,7 @@ The sizes of a cell with data-parallel ranks (DEP)
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 import shlex
 from collections.abc import Callable
@@ -84,6 +85,7 @@ from typing import Any
 
 from aisim.fpm_contract import FPM_ENV_FILENAME, FPM_MANIFEST_FILENAME, FPM_RUN_SCRIPT_FILENAME
 
+from .config import CONTENT_MODES
 from .planner import FPMCell, FPMCollectionPlan
 
 # The same values as runner.py ``RUNTIME_ENV_FILENAME`` and ``REMOTE_WORKDIR``. The runner imports this module,
@@ -572,7 +574,7 @@ def _check_content_word(value: object, source: str, *, is_moe: bool) -> None:
         )
 
 
-def _check_overrides(plan: FPMCollectionPlan, cell: FPMCell, generator_overrides: dict[str, Any]) -> None:
+def _check_overrides(plan: FPMCollectionPlan, cell: FPMCell, generator_overrides: dict[str, Any]) -> bool:
     """Refuse, before anything is rendered, what the deployment inputs of the cell already show."""
     # The backend policy of a cell is merged over the inputs of the campaign (runner.py
     # ``_cell_generator_overrides``).
@@ -584,6 +586,7 @@ def _check_overrides(plan: FPMCollectionPlan, cell: FPMCell, generator_overrides
         deployment.get("k8s_image") for deployment in deployments
     ):
         raise _refused("K8sConfig.k8s_image must name the SGLang image; the Generator's default is a Dynamo vLLM image")
+    bound_content = False
     for deployment in deployments:
         for item in deployment.get("extra_env") or []:
             if not isinstance(item, dict):
@@ -591,7 +594,21 @@ def _check_overrides(plan: FPMCollectionPlan, cell: FPMCell, generator_overrides
             if item.get("name") in _REAL_STATE_SWITCHES:
                 _check_real_state_switch(item["name"], item.get("value"), "K8sConfig.extra_env")
             elif item.get("name") == _CONTENT_VARIABLE:
-                _check_content_word(item.get("value"), "K8sConfig.extra_env", is_moe=plan.capability.is_moe)
+                value = item.get("value")
+                if "value_from_env" in item:
+                    # Historical archives bind the selection by digest. Validate its
+                    # finite vocabulary even when inspecting a plan without credentials.
+                    bound_content = True
+                    value = next(
+                        (
+                            word
+                            for word in CONTENT_MODES
+                            if hashlib.sha256(word.encode()).hexdigest() == item.get("value_sha256")
+                        ),
+                        None,
+                    )
+                _check_content_word(value, "K8sConfig.extra_env", is_moe=plan.capability.is_moe)
+    return bound_content
 
 
 def _require_one_node(env_script: str) -> None:
@@ -641,7 +658,7 @@ def _require_known_array_lines(lines: list[str], command_line: int) -> None:
             )
 
 
-def _sglang_run_script(run_script: str, *, is_moe: bool) -> str:
+def _sglang_run_script(run_script: str, *, is_moe: bool, bound_content: bool = False) -> str:
     """``run.sh`` with the command translated and inherited content selection cleared before plan exports.
 
     ``is_moe`` says whether the model of the plan has expert layers; the content variable is tested with it.
@@ -691,12 +708,19 @@ def _sglang_run_script(run_script: str, *, is_moe: bool) -> str:
     # that looks like an export of the variable is taken for one. Such a cell can be refused here although
     # the launcher would run it, or pass here and be refused by the launcher in the pod.
     content_words = re.findall(rf"^export {_CONTENT_VARIABLE}=(.*)$", run_script, flags=re.MULTILINE)
-    if content_words:
+    if content_words and not bound_content:
         _check_content_word(_shell_word(content_words[-1]), FPM_RUN_SCRIPT_FILENAME, is_moe=is_moe)
     lines[found[0]] = f"{_COMMAND_LINE_START}{shlex.join(_translate_command(tokens))})"
     # The empty default leaves selection to the model, without reading an image's inherited value.
     # Keep the shebang first and apply this before the exports of the hashed deployment inputs.
-    lines.insert(1, f"export {_CONTENT_VARIABLE}=''")
+    if bound_content:
+        # A historical reference is supplied directly to the worker. Preserve
+        # its precedence over any lower-priority pod-spec exports.
+        if content_words:
+            lines[found[0]] = f'export {_CONTENT_VARIABLE}="${{_aisim_fpm_bound_content}}"\n' + lines[found[0]]
+            lines.insert(1, f'_aisim_fpm_bound_content="${{{_CONTENT_VARIABLE}}}"')
+    else:
+        lines.insert(1, f"export {_CONTENT_VARIABLE}=''")
     return "\n".join(lines)
 
 
@@ -724,7 +748,7 @@ def render_cell(
     ``render_vllm_cell`` is ``runner._render_cell``. It gets the same plan with the backend ``vllm``; the
     plan's hash is kept, so the labels of the resource Pod carry the hash of the SGLang plan.
     """
-    _check_overrides(plan, cell, generator_overrides)
+    bound_content = _check_overrides(plan, cell, generator_overrides)
     artifacts = render_vllm_cell(
         dataclasses.replace(plan, backend="vllm"), cell, cell_dir, generator_overrides, smoke=smoke
     )
@@ -739,7 +763,7 @@ def render_cell(
     generator_wait = gate_wait_seconds(env_script)
     gate_wait = generator_wait + _FINAL_POINT_CALLS[cell.workload_kind] * _STAGE_BUDGET_SECONDS
     env_script = _GATE_WAIT_EXPORT.sub(f"export FPM_WAIT_TIMEOUT_SECONDS={gate_wait}", env_script)
-    run_script = _sglang_run_script(run_path.read_text(), is_moe=plan.capability.is_moe)
+    run_script = _sglang_run_script(run_path.read_text(), is_moe=plan.capability.is_moe, bound_content=bound_content)
     manifest = _without_working_dir(manifest_path.read_text())
     runtime_env = runtime_env_path.read_text()
     if not runtime_env.endswith("\n"):

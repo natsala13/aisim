@@ -1,0 +1,108 @@
+{
+  "hardware": "GB300 TP8 NVL72",
+  "checkpoint": "d9e99b0792a5e93b78ea9bea62a68167e36ddd9e",
+  "sglang_commit": "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae",
+  "counts": {
+    "all_reduce_1shot_push_kernel": 2,
+    "all_reduce_pull_res_kernel": 92,
+    "all_reduce_push_res_kernel": 93,
+    "all_reduce_push_norm_cluster_kernel": 92
+  },
+  "job": 2576267,
+  "n_traces": 144,
+  "plan_sha256": "4f38eccdd759a133d39bba1e70f5dd6fa52d485109040a62b994a4d13dba072d",
+  "estimator_contract_sha256": "609f56b3e7751567f9aafb848adc4064f585e7e3e27bc31a38808110c5823874",
+  "extractor_sha256": "00fcabee1d319383cc215786c0f9c41465de0316adc1dd3aa41e8fd0d96ebaee",
+  "harness_sha256": "e2b957f8f7ddc2a4f29329bd69b93b47e76503ade4bd22f40631afdbf2bfad39",
+  "rank_seed_sha256": "206431e86da8f16fadfe750d58243377aed3377e0c2b3755797d65ec3c8e546b",
+  "schema_version": 1,
+  "native_version": "0.0.0.dev1+ge79de62d2.d20261104",
+  "model": "moonshotai/Kimi-K3.1-Pro",
+  "config_sha256": "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202",
+  "native_image_digest": "sha256:3c2b577c398ea3557009b2001fac542473443e86997deb8360bf85a980cda240",
+  "execution_mode": "cuda_graph",
+  "phase": "single-step decode",
+  "price": "Per-rank union of graph all-reduce intervals minus overlap with other graph activity. Median across TP ranks per seed, then median across seeds.",
+  "lookup": "Linear in past tokens per request inside the exact measured graph batch. No extrapolation.",
+  "generation_inventory_sha256": "fab8a5c8ee1c9a0f359bff094715aba96179d8e1f9ebb040edd09864682c6c84",
+  "source_receipt_sha256": "81050baf37c355124d4ec7c2273c49f593ac8198916dead39eeda12c15e63651",
+  "rows": [
+    {
+      "batch": 1,
+      "past": 512,
+      "calls": 279,
+      "inclusive_ms": 2.6801240234375,
+      "union_ms": 2.680124023437502,
+      "overlap_ms": 1.857494140625,
+      "exposed_ms": 0.8226298828125012
+    },
+    {
+      "batch": 1,
+      "past": 2048,
+      "calls": 279,
+      "inclusive_ms": 2.48776025390625,
+      "union_ms": 2.4877602539062504,
+      "overlap_ms": 1.9028598632812497,
+      "exposed_ms": 0.5849003906250008
+    },
+    {
+      "batch": 1,
+      "past": 6144,
+      "calls": 279,
+      "inclusive_ms": 2.3869047851562497,
+      "union_ms": 2.386904785156248,
+      "overlap_ms": 1.8600556640625012,
+      "exposed_ms": 0.5268491210937503
+    },
+    {
+      "batch": 4,
+      "past": 512,
+      "calls": 279,
+      "inclusive_ms": 2.553625,
+      "union_ms": 2.5536249999999985,
+      "overlap_ms": 1.958953124999999,
+      "exposed_ms": 0.5946718750000002
+    },
+    {
+      "batch": 4,
+      "past": 2048,
+      "calls": 279,
+      "inclusive_ms": 2.5668017578125,
+      "union_ms": 2.5668017578125,
+      "overlap_ms": 1.9400766601562514,
+      "exposed_ms": 0.6267250976562504
+    },
+    {
+      "batch": 4,
+      "past": 6144,
+      "calls": 279,
+      "inclusive_ms": 2.6847075195312495,
+      "union_ms": 2.6847075195312478,
+      "overlap_ms": 2.0313867187500008,
+      "exposed_ms": 0.6533208007812503
+    }
+  ],
+  "native_deployment": {
+    "physical_hosts": 2,
+    "gpus_per_host": 4,
+    "same_nvlink_fabric": true,
+    "tp": 8,
+    "pp": 1,
+    "ep": 1,
+    "moe_tp": 8,
+    "attention_dp": 1,
+    "cp": 1,
+    "dcp": 1,
+    "speculative_tokens": 0,
+    "dense_dtype": "bfloat16",
+    "routed_moe_dtype": "w4a8_mxfp4_mxfp8",
+    "attention_backend": "flashmla",
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_layout": "flashmla_packed",
+    "radix_cache": false,
+    "prefill_cuda_graph": false,
+    "decode_cuda_graph": true,
+    "overlap_schedule": false,
+    "activity_overlap": "other GPU kernels, copies and sets within the same decode graph"
+  }
+}

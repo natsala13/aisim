@@ -84,6 +84,8 @@ identities must be quoted to preserve their exact spelling:
 | --- | --- | --- |
 | `model` | Required | String model name or path; write a numeric identifier as `model: "123"`. |
 | `backend_version` | `null` | Optional string version; write `backend_version: "0.10"` to preserve the trailing zero. |
+| `fpm_checkpoint_source` | Filled when resolving a profile | Exact Hub repository ID or absolute local checkpoint directory used for metadata and graph construction. Saved configurations reuse this source. |
+| `fpm_profile.model_revision` | Required with a profile | Checkpoint revision. A Hub alias is resolved to one immutable commit before eligibility validation; the resolved commit is saved and used for all metadata reads and replay. Full commit IDs and local paths require no Hub resolution. |
 | `attention_backend` | absent | Runtime attention selector. Kimi K3.1 accepts `flashmla` or `trtllm_mla`; FP8 KV requires one of these explicit physical cache layouts. The theoretical BF16 mode also permits the default; the pinned native runtime requires FP8 KV. |
 | `system`, `backend_version`, `tp`, `pp`, `attention_dp`, `moe_tp_size`, `moe_ep_size`, `gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `kvcache_quant_mode`, `comm_quant_mode`, `attention_backend` | As above | With `estimation_mode` `fpm_regression` or `fpm_learned`, each may be the literal `"unknown"` for a fact the saver did not know. Every other mode, a `fallback_policy` other than `deny` and an `fpm_profile` reject it. The integer fields accept only the string spelling. |
 | `deployment_limits` | absent | Optional mapping of the calibrated deployment's `num_gpus` (GPUs of one worker, `tp * pp * attention_dp`), `max_num_batched_tokens`, `max_num_seqs`, `max_kv_tokens` (KV capacity of one attention-DP rank, in tokens) and `context_length`. Each is a positive integer or `"unknown"`; an omitted entry is `"unknown"`. Absent, it is omitted from the serialized configuration. Accepted in every mode. |
@@ -137,7 +139,7 @@ The canonical configuration also carries quantization overrides and `attention_b
 
 `moe_kernel_source` selects an exact, nonblank collected `kernel_source` label for fused MoE compute. It is distinct from the existing `moe_backend` graph/backend control; source labels are not backend aliases and are preserved without trimming. `None` keeps the existing default source-selection policy, including eligible low-latency NVFP4 selection. `SILICON` reads only the requested source's table; `EMPIRICAL` derives its estimate from that same source; `HYBRID` may fall back to empirical estimation within that source, but does not substitute a different source. Missing source data remains an error. An explicit `moe_torch_flow_min_latency` requires gated NVFP4 and at most 128 tokens after attention-DP gathering. Pure-roofline `SOL` remains table-independent and does not claim measured support for the requested source.
 
-`moe_perf.parquet` may include Boolean selection metadata `default_eligible`. An absent column preserves legacy automatic selection; when present, every value must be a non-null Boolean. A `false` row requires a nonblank string `kernel_source`, preserved exactly, and is available only through that named source. It cannot enter automatic standard or low-latency grids, including empirical cross-shape and cross-quant reference selection. Among eligible rows, existing source priority and first-row precedence remain unchanged. Default table views, coverage, and readiness use those same eligible grids; raw Parquet enumeration retains all measured rows. Malformed eligibility metadata is an invalid-data error, never a missing-data fallback. The flag is not a measurement identity dimension. Collector finalization preserves it during merges, including existing annotations when a legacy recollection omits the column; genuinely new legacy keys remain eligible.
+`moe_perf.parquet` may include Boolean selection metadata `default_eligible`. Without the column, automatic selection includes legacy kernels and excludes the two Kimi K3.1 native SiTU graph kernels by name. An explicit `true` opts a native row into automatic selection. Every value in the column must be a non-null Boolean. A `false` row requires a nonblank string `kernel_source`, preserved exactly, and is available only through that named source. It cannot enter automatic standard or low-latency grids, including empirical cross-shape and cross-quant reference selection. Among eligible rows, existing source priority and first-row precedence remain unchanged. Default table views, coverage, and readiness use those same eligible grids; raw Parquet enumeration retains all measured rows. Malformed eligibility metadata is an invalid-data error, never a missing-data fallback. The flag is not a measurement identity dimension. Collector finalization preserves it during merges, including existing annotations when a legacy recollection omits the column. New keys use the same selection defaults.
 
 An explicit source is rejected for dense graphs, MegaMoE modules, large-EP expert-compute graphs, and any non-AFD timing phase with no compatible fused MoE operator. In AFD, the A pool retains the selector in its canonical configuration but emits no routed MoE operation; the F pool applies it to routed MoE operations. It is also incompatible with whole-forward FPM, including the legacy Task `forward_model='fpm'` rewrite. Invalid graph/source combinations fail as invalid configuration rather than triggering estimator fallback. An untrained `fpm_regression` model remains not-ready; retaining a source in its configuration is not evidence of source-specific prediction support.
 
@@ -240,6 +242,13 @@ API uses each scheme's parameter validation rather than a shared 1–5 draft-tok
 limit. The existing n-gram contract retains vLLM and 1–5 draft tokens. Replay's
 backend, scheme, and scheduling limits remain separate.
 
+For ordinary SGLang tensor-parallel DSA models, enabling MTP preserves the
+checkpoint's target dense-prefix layers and their projection precision. The
+legacy draft approximation adds separate MoE layers; it does not replace target
+dense layers or add fractional dense layers. This remains an approximate draft
+cost, including its inherited quantization. It does not represent GLM's measured
+BF16 draft module or its separate draft/extension forwards exactly.
+
 Rust callers now construct the public struct instead of the former
 `ForwardPassSpeculationConfig::Ngram` enum variant:
 
@@ -334,7 +343,7 @@ layer, not this cost configuration. The returned model continues to estimate
 iteration latency; the existing calls remain supported. For
 prediction and AgentX, the [registered-scheme Replay input](../replay/engine/speculation.md#registered-schemes)
 adds acceptance and a seed while retaining this cost identity. That path uses
-the existing linear 1–5-token executor and requires fixed KV capacity; broader
+the linear executor (up to seven MTP tokens, or five for other schemes) and requires fixed KV capacity; broader
 cost-model support does not imply broader scheduler support.
 
 ### Estimator controls
@@ -375,10 +384,16 @@ fields report their nested paths. The supported namespaces are:
   (5), `factor_bounds` (min 0.5, max 2.0), and the existing `max_num_tokens`
   (8192), `max_batch_size` (512), and `max_kv_tokens` (2000000) fixed-policy ranges.
 - `fpm_interpolation.method`: `auto` (default), `sol`, or `direct`. Rust selects
-  SOL for a registered architecture, or direct interpolation for a verified
-  architecture without a registered class when a profile is supplied. Without
-  a profile, auto retains SOL. Explicit SOL requires a registered analytical
-  model; direct requires a profile and also supports registered architectures.
+  SOL for a registered architecture with supported SOL rooflines, or direct
+  interpolation for other verified profile architectures. Qwen3.5 profiles,
+  including text-only wrapper profiles, use direct interpolation because their
+  GDN graph has no SOL roofline. Without a profile, auto retains SOL. Explicit
+  SOL requires a supported registered analytical model; direct requires a
+  profile and also supports registered architectures. K3.1 SOL requires observed
+  BF16 convolution state. With that graph, explicit `sol` can construct a model
+  with BF16 or unrecorded recurrent state and serve measured hits, but a query
+  needing KDA SOL transfer fails unless effective FP32 recurrence is established.
+  Inner `auto` selects `direct` when FP32 recurrence is not established.
 - `fpm_interpolation.collect_coverage`: `false` (default). Opt in to bounded
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
@@ -434,7 +449,7 @@ rejected; measured DCP profiles without `fpm_profile` retain their existing rout
 Profile/schema and precision conflicts fail before estimator fallback. Omitted precision fields are filled
 from the profile and preserved in the resolved canonical configuration.
 
-A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6`) may declare an
+A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6` or `/v7`) may declare an
 optional `resources` block in its `fpm_forward_perf.metadata.json` sidecar. The block uses the deployment
 `resources` schema (`runtime_memory`, `cache_layout`, `cache_groups`, `mamba_cache`, `max_num_tokens`,
 `max_batch_size`, `provenance`). When the data library loads an entry it resolves each deployment's resources as
@@ -446,6 +461,10 @@ A sidecar with no selector applies to the single deployment the load requests; i
 A selector's `system`, `backend` and `backend_version` must equal the library's verified identity; a contradicting
 selector leaves the resources pending. In a library that holds several models, the selector must name `model_path`,
 otherwise the sidecar resources attach to no model.
+Schema 7 additionally requires the table's `model_config_sha256`, `execution_profile`, `engram_residency` and
+`input_modality` columns. Its sidecar must record the coordinate system and runtime identity; it is never
+reconstructed using the historical schema-6 recovery policy. The manifest schema and sidecar version must agree.
+Schema-8 libraries remain unsupported by this data-library route.
 The selector and verified library identity must identify one distinct deployment. An absent or partial selector
 matching several deployments (for example, `tp: 1` matching both DEP4 and DEP8) leaves their resources pending.
 Supplying resources explicitly for one deployment does not disambiguate the sidecar evidence for the others.
@@ -521,6 +540,15 @@ mismatched declarations fail explicitly. This check reads configuration only:
 no weights or analytical graph are required. An architecture with verified
 metadata remains valid for direct interpolation without a registered analytical
 class. Schema-only profile and application configuration parsing remain lightweight.
+For remote profiles, construction resolves an alias once and retains its immutable
+commit in `fpm_profile.model_revision`. Architecture, quantization and processor
+metadata are read at that commit, including after saving and reloading the model.
+The resolved configuration also saves `fpm_checkpoint_source`. A Hub profile
+therefore stays on its recorded repository and commit if a local directory of
+the same name appears. A relative local checkpoint stays bound to its original
+absolute directory after a working-directory change. Configurations saved
+before this field existed select their source at their next resolution.
+An already supplied full commit ID requires no separate Hub-resolution request.
 
 For measured-only timing, pass `estimation_mode="fpm_interpolation"`,
 `fallback_policy="deny"`, and
@@ -532,8 +560,18 @@ require timing data or a native timing model.
 
 Direct readiness requires genuine measurements for the request's `worker_type`:
 prefill requires prefill rows, decode requires decode rows, and aggregated
-requires both phases. Querying an absent phase still fails explicitly. Construction
-continues to later systems roots when a required phase is unavailable. Query
+requires both phases. Construction continues to later systems roots when the
+worker role lacks a required phase.
+
+A warm grouped P/D destination with cacheable full attention and Mamba state
+can resume at a shorter state prefix. When its context exceeds the prefix
+lookup alignment, replay and recommendation require prefill and decode timing
+on the selected destination. Direct interpolation needs genuine measurements
+for both phases at that identity. A fitted decode-role estimator accepts only
+decode work. Turning off decode prefix caching permits decode-only timing for
+this handoff.
+
+Querying an absent phase still fails explicitly. Query
 coverage still needs an exact point or supported interpolation. Cross-KV prefill
 uses the nearest same-batch lower and upper KV curves that both cover the
 requested token count, without a KV distance limit. SOL's site-distance guard
@@ -836,6 +874,18 @@ raise with the launch's own message instead. The Rust equivalent is
 `EngineLaunchConfig::timing_config_mismatches`.
 
 ### Engine replay timing
+
+The low-level native replay schema accepts external timing providers through
+each rank's `timing_model` block:
+
+| Native field | Default | Behavior |
+| --- | --- | --- |
+| `timing_model.config` with `type: external` | `{}` | Provider configuration. Grouped replay with `provider: ais` or `aic` requires a JSON object, including with an injected timing implementation. |
+
+Omitting `config` preserves the provider defaults, and an empty object is valid.
+Grouped `ais` and `aic` validation rejects arrays, scalars and explicit `null`
+before resolving the profile identity. The public `predict` schema uses
+`engine.workers.<role>.timing` and the [unified perf-model input](#unified-perf-model-input).
 
 Engine replay prices each forward pass of a worker with one
 `estimate_forward_pass_time_ms()` query, or `estimate_forward_pass_detailed()`
@@ -1640,7 +1690,7 @@ handled as follows:
 | `tp`, `pp`, `attention_dp`, `moe_tp_size` or `moe_ep_size` `unknown` | The role needs one explicit value for each unknown width, such as `parallelism: {preset: false, tensor: 1, pipeline: 1, attention_data: 1}`; known widths are still pinned. `tp * pp * attention_dp` must equal `deployment_limits.num_gpus` when known. |
 | `deployment_limits.max_kv_tokens` | Required. The role's KV capacity is fixed to that many tokens in whole `kv_block_size` blocks and KV memory is not searched; a different fixed capacity or a `memory_fraction` search is a conflict. |
 | `deployment_limits.max_num_batched_tokens`, `max_num_seqs` | Required. The role's `max_batched_tokens` and `max_sequences` domains keep only values at most the recorded limit; an empty domain is an error. |
-| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Replay accepts only 1–5 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Recommendation uses `engine.nextn` and requires `engine.nextn_accepted`; prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
+| `nextn > 0` or `speculation: {kind: mtp, params: {depth: N}}` | For a vLLM `fpm_regression` snapshot fitted with either spelling, the depth is pinned as for a native snapshot. Canonical MTP replay accepts 1–7 draft tokens; larger MTP depths remain valid for cost prediction and snapshot restoration, but replay rejects them. Fixed recommendation uses `engine.nextn` (1–5 draft tokens) and requires `engine.nextn_accepted`. Depths 6–7 are prediction-only for this snapshot route. Prediction also accepts `engine.speculation: {kind: mtp, params: {depth: N}, expected_accepted_tokens: A}` at the same depth. An `fpm_learned` snapshot is accepted on any backend; restoration requires its artifact's training depth (`metadata.nextn`) to equal N. Rejected for a regression on other backends. |
 
 A snapshot whose `backend_version` is unset (`null`) is rejected: save the
 deployed version or `"unknown"`. `deployment_limits.num_gpus` and
@@ -1669,7 +1719,7 @@ These additional public YAML fields are concrete controls:
 | `engine.enable_eplb`, `wideep_num_slots` | Expert load balancing and redundant expert slots; require compatible MoE execution. Omitted EPLB inherits the snapshot value. |
 | `engine.nextn`, `nextn_accepted` | Compute-side MTP identity and separate expected acceptance assumption; both are required for explicit MTP. |
 | `engine.enable_chunked_prefill` | Override chunked prefill; omission preserves the backend default. |
-| `engine.enable_shared_layer` | Optional shared-data reuse override; explicit `false` disables reuse. Preserved by both AFD pools and their memory preflight. |
+| `engine.enable_shared_layer` | Optional shared-data reuse override; explicit `false` disables reuse. On [Kimi K3.1 GB300 TP8](models/kimi-k31.md#whole-forward-latency-on-gb300-tp8), disabling reuse selects component MoE pricing for the packaged SGLang 0.5.21 profile. Preserved by both AFD pools and their memory preflight. |
 | `engine.strict_provenance` | Fail-closed performance-data provenance validation; defaults to `false` in the canonical model. Preserved by both AFD pools and memory preflight. |
 
 For AFD, the original GEMM/MoE precision request is preserved in saved
@@ -1713,8 +1763,8 @@ recorded `kv_cache_dtype`. Otherwise, the first matching rule below applies:
 | DeepSeek V4/V4.1 architecture | FP8 |
 | Kimi K3.1 architecture with no inferred KV declaration | FP8 (requires an explicit layout selector) |
 | `kv_cache_quant_algo: fp8`, or ModelOpt `kv_cache_scheme: FP8` | FP8 |
-| `kv_cache_quant_algo: "none"` | BF16 |
-| KV declaration missing/null or `bfloat16`; weight `quant_algo` is `fp8`, `fp8_block`, or `nvfp4` | FP8 |
+| `kv_cache_quant_algo: "none"` or `bfloat16` | BF16 |
+| KV declaration missing/null; weight `quant_algo` is `fp8`, `fp8_block`, or `nvfp4` | FP8 |
 | Other supported configurations | BF16 |
 
 These are AISim policies, not serving-engine defaults. `torch_dtype: bfloat16`

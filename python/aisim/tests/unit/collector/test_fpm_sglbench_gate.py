@@ -78,7 +78,8 @@ def _stage_cell(tmp_path: Path, *, switch: str | None = "1", etcd_stub: bool = F
     if not etcd_stub:
         (bin_dir / "etcd").unlink()
     for command in GATE_COMMANDS:
-        found = shutil.which(command)
+        # A pyenv shim needs utilities outside the restricted pod PATH.
+        found = sys.executable if command == "python3" else shutil.which(command)
         assert found, f"the gate needs {command}"
         _write_executable(bin_dir / command, f'#!/bin/sh\nexec {shlex.quote(found)} "$@"\n')
     staged.env["PATH"] = str(bin_dir)
@@ -334,7 +335,7 @@ def test_the_second_check_reports_a_checker_that_broke_and_not_missing_outputs(t
         tmp_path / "bin" / "python3",
         f'#!/bin/sh\nif [ "$1" = "-" ]; then\n  n=0\n  if [ -f {calls} ]; then read n < {calls}; fi\n'
         f'  n=$((n + 1))\n  echo "$n" > {calls}\n  if [ "$n" -ge 2 ]; then exit 1; fi\nfi\n'
-        f'exec {shlex.quote(shutil.which("python3"))} "$@"\n',
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
     )
     files = _complete_files(staged)
     _fake_launcher(tmp_path, staged, files=files, exit_code=0, final_wait=0, wait_for=first_check_done)

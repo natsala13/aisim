@@ -82,6 +82,17 @@ def test_native_selector_is_self_describing_and_normalizes_input_key_order(metho
     assert len(deployment.match_identity()) == 15
 
 
+def test_native_selector_recognizes_bound_rows_and_propagates_parse_errors():
+    is_speculative = aisim_core.RustForwardPassPerfModel._is_speculative_fpm_selector
+    selector = speculative_execution_identity("1" * 40, execution())[1]
+    assert is_speculative(selector) is True
+    assert is_speculative("full") is False
+    with pytest.raises(ValueError, match="unsupported speculative_round selector version"):
+        is_speculative("speculative_round_v2:{}")
+    with pytest.raises(ValueError, match="canonical serialization"):
+        is_speculative(selector.replace("{", "{ ", 1))
+
+
 def test_legacy_profile_json_and_identity_do_not_gain_default_execution_fields():
     value = FpmModelProfile.model_validate(profile(speculative=False))
     before = value.model_dump_json()

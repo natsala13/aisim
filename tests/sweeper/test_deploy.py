@@ -475,10 +475,12 @@ def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch):
     field = "kv_transfer_bytes_per_token" if feature != "host_offload" else "kv_cache_bytes_per_token"
     assert deployment.prefill_engine_args[field] == 100
     assert deployment.decode_engine_args[field] == (100 if feature != "host_offload" else 200)
-    assert [identity["worker_type"] for _, identity in calls] == [
-        "prefill",
-        "prefill" if feature != "host_offload" else "decode",
-    ]
+    expected_roles = {
+        "transfer": ["prefill", "prefill"],
+        "afd_decode_transfer": ["prefill"],  # The AFD decoder reuses the resolved prefill payload.
+        "host_offload": ["prefill", "decode"],
+    }
+    assert [identity["worker_type"] for _, identity in calls] == expected_roles[feature]
     for model, identity in calls:
         expected = configs[identity["worker_type"]]
         assert model == expected["model"]

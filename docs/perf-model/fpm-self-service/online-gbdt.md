@@ -87,10 +87,14 @@ and measured duration to the update API. The application chooses which
 observations to admit and preserves their chronological order.
 
 For example, an application can admit one observed pass every five seconds of
-deployment time while continuing to predict every pass.
-This sampling schedule is separate from `update_every`, which counts admitted
-observations before fitting. An admitted observation can remain pending until
-a later fit. The file-based examples below replay recorded online observations
+deployment time while continuing to predict every pass. The schedule must
+also say which pass it admits. The first pass to complete after a tick favors
+long passes, because a tick falls inside a long pass more often than a short
+one. The latest pass published before the tick, which is what a Dynamo planner
+reads, avoids that, but it is not an even sample when a worker publishes its
+records in bursts. This sampling schedule is separate from `update_every`,
+which counts admitted observations before fitting. An admitted observation
+can remain pending until a later fit. The file-based examples below replay recorded online observations
 to demonstrate the same prediction-before-update order.
 
 Native `wall_time` labels are in **seconds**. Preserve them in the dictionaries

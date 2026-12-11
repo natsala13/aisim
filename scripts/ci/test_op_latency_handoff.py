@@ -79,11 +79,9 @@ def test_unpack_refuses_links(tmp_path):
 
 
 def test_main_routes_the_commands(tmp_path, monkeypatch):
-    # The cache root comes from the data library (``AISIM_DATA_CACHE``); stand in for it here.
-    root = {"path": _cache(tmp_path / "source")}
-    monkeypatch.setattr(h, "cache_root", lambda: root["path"])
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(_cache(tmp_path / "source")))
     archive = tmp_path / "data.tar"
     assert h.main(["pack", "--output", str(archive), "--no-download"]) == 0
-    root["path"] = tmp_path / "other"
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "other"))
     assert h.main(["unpack", str(archive)]) == 0
     assert (tmp_path / "other" / "ai-dynamo__aisim-data").is_dir()

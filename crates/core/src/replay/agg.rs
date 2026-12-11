@@ -23,7 +23,7 @@ use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot
 use super::telemetry::{
     ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
     ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
+    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use super::{
     components::{
@@ -268,6 +268,7 @@ where
     ) -> Self {
         sink.set_preparing(self.admission.is_agentic_preparing());
         let mut runtime = self.with_telemetry_runtime(interval_ms, Box::new(sink.clone()));
+        runtime.engine.enable_running_session_capture();
         runtime.telemetry_capture = Some(sink);
         runtime.collector.set_capture_per_request(true);
         runtime
@@ -619,6 +620,7 @@ where
     /// The client receives the signal's output at `received_ms`.
     fn process_output_signal(
         &mut self,
+        rank: Option<(usize, u32)>,
         signal: OutputSignal,
         received_ms: f64,
     ) -> anyhow::Result<()> {
@@ -639,7 +641,8 @@ where
                 self.collector.on_token(signal.uuid, received_ms);
             }
             if let Some(telemetry) = &mut self.telemetry {
-                telemetry.on_output_token(self.now_ms, received_ms);
+                let rank = rank.context("telemetry output has no producing rank")?;
+                telemetry.on_output_token(rank, self.now_ms, received_ms);
             }
         }
         if signal.completed {
@@ -731,9 +734,13 @@ where
         self.traffic
             .on_accept_length_sample(accept_length_output_tokens, accept_length_decode_forwards);
         let receipt = self.receive_pass(rank_id, &output_signals)?;
+        let rank = self
+            .telemetry
+            .as_ref()
+            .and_then(|_| self.engine.rank_identity(rank_id));
         for signal in output_signals {
             let received_ms = receipt.received_ms(signal.uuid);
-            self.process_output_signal(signal, received_ms)?;
+            self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
     }
@@ -951,6 +958,7 @@ where
             metadata,
             replay_hashes,
             session_id,
+            synthetic_session_id,
             turn_index,
         } = ready;
         let input_length = request.input_length();
@@ -969,6 +977,9 @@ where
             placement_session_id,
             registered,
         )?;
+        if synthetic_session_id {
+            self.collector.mark_synthetic_session(uuid);
+        }
         if let (Some(request_id), Some(play_id)) = (authored_request_id, play_id) {
             self.collector
                 .on_agentic_metadata(uuid, request_id, play_id, dispatched_at_ms);
@@ -1086,12 +1097,6 @@ where
                 );
             }
             let attribution = admission.cache_tier_attribution;
-            self.collector.on_admit_with_tier_attribution(
-                admission.uuid,
-                self.now_ms,
-                admission.reused_input_tokens,
-                attribution,
-            );
             self.collector.on_pool_admission_with_tier_attribution(
                 admission.uuid,
                 ReplayRequestPool::Agg,
@@ -1307,17 +1312,25 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (decode_scheduler_metrics, decode_interval_metrics, traffic) = match kind {
-            ReplayTelemetrySampleKind::Baseline => (
-                self.engine.telemetry_gauges_snapshot(),
-                ReplaySchedulerIntervalMetrics::default(),
-                ReplayTrafficMetricsSnapshot::default(),
-            ),
-            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                let (gauges, interval) = self.engine.take_telemetry_snapshot()?;
-                (gauges, interval, self.traffic.drain_telemetry(self.now_ms))
-            }
-        };
+        let (decode_scheduler_metrics, decode_interval_metrics, decode_rank_intervals, traffic) =
+            match kind {
+                ReplayTelemetrySampleKind::Baseline => (
+                    self.engine.telemetry_gauges_snapshot(),
+                    ReplaySchedulerIntervalMetrics::default(),
+                    Vec::new(),
+                    ReplayTrafficMetricsSnapshot::default(),
+                ),
+                ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
+                    let (gauges, interval, rank_intervals) =
+                        self.engine.take_telemetry_snapshot()?;
+                    (
+                        gauges,
+                        interval,
+                        rank_intervals,
+                        self.traffic.drain_telemetry(self.now_ms),
+                    )
+                }
+            };
         let host_caches = self
             .engine
             .host_cache_snapshots(true)
@@ -1327,7 +1340,14 @@ where
                 metrics,
             })
             .collect();
+        let running_sessions = self.telemetry_capture.as_ref().map(|_| {
+            let mut counts = RunningSessions::default();
+            self.engine
+                .collect_running_sessions("agg", &self.collector, &mut counts);
+            counts.finish()
+        });
         let snapshot = ReplayTelemetrySnapshot {
+            running_sessions,
             // A baseline is gauge-only: pending latency pairs wait for the next sample.
             completion_feedback: self
                 .collector
@@ -1342,6 +1362,8 @@ where
             decode_scheduler_metrics,
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             decode_interval_metrics,
+            prefill_rank_intervals: Vec::new(),
+            decode_rank_intervals,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: self.placement.pending_count(),
             active_prefill_ids: Vec::new(),
@@ -2872,6 +2894,16 @@ mod agentic_warmup_tests {
                     report.per_request[0].first_token_ms.map(|t| t + origin)
                 );
                 assert!(capture.samples.iter().any(|s| s.phase == "preparation"));
+                if interval == 7.0 {
+                    assert!(capture.samples.iter().any(|row| {
+                        row.phase == "profile"
+                            && row
+                                .sample
+                                .running_sessions
+                                .as_ref()
+                                .is_some_and(|counts| counts.fleet_running_sessions == Some(1))
+                    }));
+                }
                 assert!(
                     capture
                         .samples
@@ -2886,6 +2918,18 @@ mod agentic_warmup_tests {
                         .sum::<u64>(),
                     12
                 );
+                for row in &capture.samples {
+                    let traffic = &row.sample.traffic;
+                    let count: u64 = traffic
+                        .rank_output_tokens
+                        .iter()
+                        .map(|rank| {
+                            assert_eq!((rank.worker_id, rank.dp_rank), (0, 0));
+                            rank.delivered_output_tokens
+                        })
+                        .sum();
+                    assert_eq!(count, traffic.delivered_output_tokens);
+                }
                 assert_eq!(
                     capture
                         .samples
@@ -3160,6 +3204,7 @@ mod agentic_warmup_tests {
                 let now_ms = replay.now_ms;
                 replay
                     .process_output_signal(
+                        None,
                         OutputSignal {
                             uuid,
                             token_id: Some(999),
@@ -3178,6 +3223,7 @@ mod agentic_warmup_tests {
             assert!(
                 replay
                     .process_output_signal(
+                        None,
                         OutputSignal {
                             uuid: Uuid::from_u128(99_999),
                             token_id: None,

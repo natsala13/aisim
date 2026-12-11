@@ -425,6 +425,69 @@ def test_archived_controls_reject_malformed_deadlines_and_serving_changes(archiv
         runtime.collection_runtime_review(request, bindings[0])
 
 
+@pytest.mark.parametrize(
+    "archived_controls",
+    [
+        {
+            "extra_cli_args": [],
+            "extra_env": [{"name": "DYN_BENCH_PREFILL_CONTENT", **entry}],
+        }
+        for entry in (
+            {"value": "zeros"},
+            {"value_from_env": "DYN_BENCH_PREFILL_CONTENT", "value_sha256": hashlib.sha256(b"zeros").hexdigest()},
+        )
+    ],
+    indirect=True,
+)
+def test_review_accepts_original_zeros_spelling_in_saved_collection(archived_controls):
+    request, bindings = archived_controls
+    binding = bindings[0]
+    path = Path(binding["plan"]["path"]).parent / "generator-overrides.json"
+    original = path.read_bytes()
+    change = {
+        "field": "/collection_controls/environment/DYN_BENCH_PREFILL_CONTENT",
+        "accepted": {"missing": True},
+        "collection": "zeros",
+    }
+    assert change in runtime.collection_runtime_review(request, binding)["changes"]
+    _review(request, bindings)
+    assert runtime.verify_collection_runtime_bindings(request, bindings)["status"] == "complete"
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("collection_value", ["sharegpt", "random"])
+def test_probe_declared_content_control_must_match(split_collection, collection_value):
+    from collector.fpm_forward.runtime_probe import probe_generator_overrides, validate_collection_probe_launch
+
+    from aisim.support.runtime_collection import _collection_controls
+
+    _, bindings = split_collection
+    plan = load_repeatability_source(Path(bindings[0]["plan"]["path"]).parent)
+    launch = plan.runtime_launch
+    declared = {"name": "DYN_BENCH_PREFILL_CONTENT", "value": "sharegpt"}
+    launch["deployment"]["extra_env"] = [declared]
+    deployment = probe_generator_overrides(launch)
+    deployment["K8sConfig"]["extra_env"][0]["value"] = collection_value
+    cells, compared, changes = _collection_controls(plan.cells, deployment, launch["deployment"]["extra_env"])
+    assert not changes
+    arguments = dict(
+        model_path=plan.model_path,
+        system=plan.system,
+        backend=plan.backend,
+        backend_version=plan.capability.aic_database_version,
+        cells=cells,
+        options=plan.options,
+        profile=plan.fpm_profile,
+        generator_overrides=compared,
+        phases=("prefill",),
+    )
+    if collection_value == "sharegpt":
+        validate_collection_probe_launch(launch, plan.runtime_instrumentation, **arguments)
+    else:
+        with pytest.raises(ValueError, match="deployment settings differ"):
+            validate_collection_probe_launch(launch, plan.runtime_instrumentation, **arguments)
+
+
 def test_legacy_launch_validation_remains_strict_on_collection_controls(archived_controls):
     from collector.fpm_forward.repeatability import load_repeatability_deployment
     from collector.fpm_forward.runtime_probe import validate_collection_probe_launch
@@ -446,6 +509,84 @@ def test_legacy_launch_validation_remains_strict_on_collection_controls(archived
             generator_overrides=load_repeatability_deployment(directory),
             phases=("prefill",),
         )
+
+
+def test_collection_binding_uses_verified_plan_snapshot(split_collection, monkeypatch):
+    from aisim.support import runtime_collection
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    plan_path = Path(bindings[0]["plan"]["path"])
+    original = _ref(plan_path)
+    read = runtime_collection._read
+
+    def replace_after_read(reference, *, plan=False):
+        path, document, raw = read(reference, plan=plan)
+        if path == plan_path:
+            path.write_text("{}")
+        return path, document, raw
+
+    monkeypatch.setattr(runtime_collection, "_read", replace_after_read)
+    result = runtime.verify_collection_runtime_bindings(request, bindings)
+    assert original in result["inputs"]
+    assert result["status"] == "complete"
+
+
+def test_collection_rejects_different_evidence_snapshots_at_one_path(split_collection, monkeypatch):
+    from aisim.support import runtime_collection
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    evidence = runtime_collection._evidence
+    checkpoint = Path(bindings[0]["checkpoint"]["path"])
+
+    def evidence_with_older_snapshot(index, result):
+        return [*evidence(index, result), {"path": str(checkpoint), "sha256": "f" * 64}]
+
+    monkeypatch.setattr(runtime_collection, "_evidence", evidence_with_older_snapshot)
+    with pytest.raises(ValueError, match="conflicting hashes for the same path"):
+        runtime.verify_collection_runtime_bindings(request, bindings)
+
+
+def test_collection_binding_records_the_overrides_it_validated(split_collection, monkeypatch):
+    from collector.fpm_forward import repeatability
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    overrides = Path(bindings[0]["plan"]["path"]).with_name("generator-overrides.json")
+    verified = _ref(overrides)
+    load = repeatability.load_repeatability_deployment
+
+    def replace_after_validation(directory, **kwargs):
+        deployment = load(directory, **kwargs)
+        if Path(directory) == overrides.parent:
+            overrides.write_text('{"unverified": true}')
+        return deployment
+
+    monkeypatch.setattr(repeatability, "load_repeatability_deployment", replace_after_validation)
+    result = runtime.verify_collection_runtime_bindings(request, bindings)
+    assert verified in result["inputs"]
+    assert _ref(overrides) not in result["inputs"]
+
+
+@pytest.mark.parametrize("kind", ["artifacts", "launch_artifacts"])
+def test_collection_binding_rejects_replaced_phase_evidence(split_collection, monkeypatch, kind):
+    from aisim.support import runtime_collection
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    index = Path(bindings[0]["observations"]["path"])
+    evidence = runtime_collection._evidence
+
+    def replace_after_validation(path, result):
+        if path == index:
+            ref = result["provenance"][kind][0]
+            (index.parent / ref["path"]).write_text("{}")
+        return evidence(path, result)
+
+    monkeypatch.setattr(runtime_collection, "_evidence", replace_after_validation)
+    with pytest.raises(ValueError, match="evidence changed after validation"):
+        runtime.verify_collection_runtime_bindings(request, bindings)
 
 
 def test_renamed_split_collection_requires_exact_review_and_keeps_attempts(split_collection):
@@ -548,6 +689,23 @@ def _change_records(binding, change):
             ref["sha256"] = _ref(path)["sha256"]
 
     _change_index(binding, apply)
+
+
+@pytest.mark.parametrize("identity", ["cell_id", "collector_attempt_id"])
+def test_onboarding_rejects_worker_from_another_native_retry(split_collection, identity):
+    request, bindings = split_collection
+    _review(request, bindings)
+    # The phase and launch manifest still name successful retry B. The saved,
+    # digest-matching worker evidence below belongs to A under the same parent.
+    assert runtime.verify_collection_runtime_bindings(request, bindings)["status"] == "complete"
+
+    def stale_worker(record):
+        if record["kind"] == "worker":
+            record[identity] = "previous-native-attempt-A"
+
+    _change_records(bindings[0], stale_worker)
+    with pytest.raises(ValueError, match=identity + " mismatch"):
+        runtime.verify_collection_runtime_bindings(request, bindings)
 
 
 @pytest.mark.parametrize(
@@ -1066,6 +1224,29 @@ def test_explicit_bindings_resolve_checkpoint_index_paths(split_collection, tmp_
 
     assert result["status"] == "complete"
     assert set(result["phases"]) == {"prefill", "decode"}
+
+
+def test_bound_phase_validates_and_records_one_index_snapshot(split_collection, monkeypatch):
+    request, bindings = split_collection
+    _review(request, bindings)
+    binding = bindings[0]
+    index = Path(binding["observations"]["path"])
+    original_read = Path.read_bytes
+    reads = 0
+
+    def replace_index(path):
+        nonlocal reads
+        data = original_read(path)
+        if path == index:
+            reads += 1
+            path.write_text("{}")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_index)
+    result = runtime.verify_collection_runtime_bindings(request, bindings)
+    assert reads == 1
+    assert binding["observations"] in result["inputs"]
+    assert result["phases"][binding["phase"]]["provenance"]["observations_index"] == binding["observations"]
 
 
 @pytest.mark.parametrize("change", ["mismatch", "escape", "symlink_escape", "symlink_file", "hash"])

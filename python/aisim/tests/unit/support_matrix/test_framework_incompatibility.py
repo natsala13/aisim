@@ -13,8 +13,8 @@ from tools.support_matrix.support_matrix import (
     TestConstraints,
 )
 
-from aisim.sdk.errors import PerfDataNotAvailableError
-from aisim.sdk.operations.util_empirical import note_provenance
+from aisim_core.sdk.errors import PerfDataNotAvailableError
+from aisim_core.sdk.operations.util_empirical import note_provenance
 
 pytestmark = pytest.mark.unit
 

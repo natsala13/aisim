@@ -1,0 +1,161 @@
+{
+  "role": "prefill",
+  "capture": "evidence/6418391/seed",
+  "client_seed": 42,
+  "b_only": {
+    "split": "alternating_per_work_kind",
+    "train": {
+      "passes": 26673,
+      "by_kind": {
+        "prefill": 26673
+      },
+      "first_observed_at_unix_ms": 1795630264942,
+      "last_observed_at_unix_ms": 1795635994494
+    },
+    "test": {
+      "passes": 26673,
+      "by_kind": {
+        "prefill": 26673
+      },
+      "first_observed_at_unix_ms": 1795630265314,
+      "last_observed_at_unix_ms": 1795635994607
+    },
+    "scores": {
+      "pure_prefill": {
+        "n": 26673.0,
+        "mape_pct": 2.0623900484300894,
+        "median_ape_pct": 1.5096172067752158,
+        "p95_ape_pct": 4.722423973343215
+      },
+      "_all": {
+        "n": 26673.0,
+        "mape_pct": 2.0623900484300894,
+        "median_ape_pct": 1.5096172067752158,
+        "p95_ape_pct": 4.722423973343215
+      }
+    }
+  },
+  "b_plus_c": {
+    "train_percent": 50,
+    "seed": {
+      "passes": 26673,
+      "by_kind": {
+        "prefill": 26673
+      },
+      "first_observed_at_unix_ms": 1795630264942,
+      "last_observed_at_unix_ms": 1795633839331
+    },
+    "replay": {
+      "passes": 26673,
+      "by_kind": {
+        "prefill": 26673
+      },
+      "first_observed_at_unix_ms": 1795633839344,
+      "last_observed_at_unix_ms": 1795635994607
+    },
+    "feedback_sha256": "83aac670b08384dffc720dc43545f7caaaa0686de6325d65ae28cb3f0f1e40be",
+    "scored_observations": 26673,
+    "admitted_observations": 419,
+    "admission": {
+      "rule": "planner-tick",
+      "tick_seconds": 5.0,
+      "heartbeat_seconds": 1.0,
+      "admitted_by_store": {
+        "pure_prefill": 419
+      },
+      "idle_ticks": 12
+    },
+    "scores": {
+      "frozen": {
+        "_all": {
+          "n": 26673.0,
+          "mape_pct": 2.1279256507996345,
+          "median_ape_pct": 1.485037843811859,
+          "p95_ape_pct": 4.798726821266543
+        },
+        "pure_prefill": {
+          "n": 26673.0,
+          "mape_pct": 2.1279256507996345,
+          "median_ape_pct": 1.485037843811859,
+          "p95_ape_pct": 4.798726821266543
+        }
+      },
+      "adaptive": {
+        "_all": {
+          "n": 26673.0,
+          "mape_pct": 2.215973679016224,
+          "median_ape_pct": 1.5238575486608945,
+          "p95_ape_pct": 5.184196448786238
+        },
+        "pure_prefill": {
+          "n": 26673.0,
+          "mape_pct": 2.215973679016224,
+          "median_ape_pct": 1.5238575486608945,
+          "p95_ape_pct": 5.184196448786238
+        }
+      }
+    },
+    "predictions": {
+      "file": "predictions.jsonl",
+      "sha256": "2c7e1efdd233af8f185a7a53ed6ce9bc5db35ce325263f71c5a715e940e7818b"
+    }
+  },
+  "later_capture": {
+    "capture": "evidence/6418394/feedback",
+    "client_seed": 11,
+    "replay": {
+      "passes": 54704,
+      "by_kind": {
+        "prefill": 54704
+      },
+      "first_observed_at_unix_ms": 1795644821178,
+      "last_observed_at_unix_ms": 1795650656219
+    },
+    "feedback_sha256": "983e0c4db1d97b9f77a41f022ccecae2f402be793de66431f51a0e8781d3c25f",
+    "scored_observations": 54704,
+    "admitted_observations": 912,
+    "admission": {
+      "rule": "planner-tick",
+      "tick_seconds": 5.0,
+      "heartbeat_seconds": 1.0,
+      "admitted_by_store": {
+        "pure_prefill": 912
+      },
+      "idle_ticks": 255
+    },
+    "scores": {
+      "frozen": {
+        "_all": {
+          "n": 54704.0,
+          "mape_pct": 2.3170436650513713,
+          "median_ape_pct": 1.7222341860789605,
+          "p95_ape_pct": 5.746123534624224
+        },
+        "pure_prefill": {
+          "n": 54704.0,
+          "mape_pct": 2.3170436650513713,
+          "median_ape_pct": 1.7222341860789605,
+          "p95_ape_pct": 5.746123534624224
+        }
+      },
+      "adaptive": {
+        "_all": {
+          "n": 54704.0,
+          "mape_pct": 2.41725766474832,
+          "median_ape_pct": 1.7819135097694987,
+          "p95_ape_pct": 6.058404103743363
+        },
+        "pure_prefill": {
+          "n": 54704.0,
+          "mape_pct": 2.41725766474832,
+          "median_ape_pct": 1.7819135097694987,
+          "p95_ape_pct": 6.058404103743363
+        }
+      }
+    },
+    "predictions": {
+      "file": "predictions.jsonl",
+      "sha256": "3191086960f933239b62924bd76f00d2d6f38d61bf5f3843d1535325ddf8ee51"
+    }
+  }
+}

@@ -377,6 +377,15 @@ def test_caller_set_fields_win_over_the_measured_overhead(local):
     assert partial.tokenization is None
     assert partial.extra_cpu_overhead["base_ms"] == pytest.approx(_measured().extra_cpu_overhead["base_ms"])
 
+    # A stage set in part is not completed from the measurement: its omitted coefficient stays at the default 0.
+    zero_base = prediction_to_replay_spec(
+        _prediction(extra_cpu_overhead={"base_ms": 0}), cpu_overhead_endpoint="chat", cpu_overhead_host_cpu=CPU
+    ).backend_deployment
+    assert zero_base.extra_cpu_overhead is None
+    assert zero_base.tokenization["per_input_token_ms"] == pytest.approx(
+        _measured().tokenization["per_input_token_us"] / 1000.0
+    )
+
 
 def test_compiler_resolves_an_omitted_backend_version_before_the_lookup(local, monkeypatch):
     import aisim_core.sdk.perf_database as perf_database

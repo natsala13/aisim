@@ -18,6 +18,8 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
+from aisim.generator.jinja_env import text_environment
+
 from ..dynamo_features import frontend_cli_args_from_dyn_config, kvbm_env_from_dyn_config, vllm_worker_role_args
 from ..rendering.schemas import apply_defaults
 
@@ -343,7 +345,7 @@ def build_slurm_artifacts(
         "benchmark_concurrency": concurrencies,
         "benchmark_rounds": cfg["benchmark_rounds"],
     }
-    env = Environment(
+    env = text_environment(
         loader=FileSystemLoader(_TEMPLATES), undefined=StrictUndefined, trim_blocks=True, lstrip_blocks=True
     )
     env.filters["shellquote"] = lambda value: shlex.quote(str(value))

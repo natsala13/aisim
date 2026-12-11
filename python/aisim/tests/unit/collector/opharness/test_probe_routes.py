@@ -8,6 +8,8 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -85,6 +87,127 @@ def test_emit_writes_a_spec_per_run_with_bundle_and_out_paths(pd, backend, tp, s
     assert all(not a.startswith("/") for a in names)
     plan = json.loads((cdir / "plan.json").read_text())
     assert plan[0]["exec_fingerprint"] == spec["fingerprint"]
+
+
+@pytest.mark.parametrize(
+    "relative_source,python_pin", [(True, "absolute"), (False, "relative"), (True, "relative"), (True, "PATH")]
+)
+def test_emit_anchors_generator_pins_before_entering_the_workspace(tmp_path, monkeypatch, relative_source, python_pin):
+    """Render, bundle and replay a real SGLang probe with a workspace-relative overlay.
+
+    The interpreter symlink must retain its virtualenv so the child can import
+    the generator's dependencies and native runtime. No weights or GPU are used.
+    """
+    import aisim
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    # Give the pinned packages their own Git identity, even when pytest runs
+    # against an installed wheel. Reuse its native runtime and dependencies.
+    source = tmp_path / "generator checkout" / "src"
+    source.mkdir(parents=True)
+    packages = Path(aisim.__file__).resolve().parents[1]
+    for package in ("aisim", "aisim_core"):
+        (source / package).symlink_to(packages / package, target_is_directory=True)
+    invoking = tmp_path / "invoking dir"
+    invoking.mkdir()
+    repositories = [source.parent]
+    if relative_source and python_pin == "absolute":
+        # A source symlink can live inside an unrelated repository too. Its
+        # HEAD must never become the rendered campaign's generator commit.
+        repositories.append(invoking)
+    for repository in repositories:
+        subprocess.run(["git", "init", str(repository)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repository), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repository), "commit", "--allow-empty", "-m", "test fixture", "--no-gpg-sign"],
+            check=True,
+            capture_output=True,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test Fixture",
+                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                "GIT_COMMITTER_NAME": "Test Fixture",
+                "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            },
+        )
+    if not relative_source:
+        (source / "uncommitted.py").touch()
+    (invoking / "src").symlink_to(source, target_is_directory=True)
+    (invoking / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+    interpreter = invoking / ".venv" / "bin" / "python"
+    assert (invoking / ".venv").is_symlink()
+    workspace = tmp_path / "separate workspace's inputs"
+    monkeypatch.chdir(invoking)
+    monkeypatch.setenv("AIS_PROBE_WORKSPACE", str(workspace))
+    monkeypatch.setenv("AIS_GENERATOR_SRC", "src" if relative_source else str(invoking / "src"))
+    if python_pin == "PATH":
+        monkeypatch.setenv("PATH", str(interpreter.parent) + os.pathsep + os.environ["PATH"])
+        generator_python = "python3"
+    else:
+        generator_python = ".venv/bin/python" if python_pin == "relative" else str(interpreter)
+    monkeypatch.setenv("AIS_GENERATOR_PYTHON", generator_python)
+    spec = importlib.util.spec_from_file_location("probe_driver_relative", COMPONENTS / "probe_driver.py")
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+    dummy = workspace / "dummy_models" / "m__rep"
+    dummy.mkdir(parents=True)
+    (dummy / "config.json").write_text("{}")
+    overlay = Path("configs") / "probe's config.yaml"
+    (workspace / overlay).parent.mkdir()
+    (workspace / overlay).write_text("params: {agg: {trust_remote_code: true}}\n")
+    run = dict(
+        _run(mod, "sglang", tp=2, system="l40s"),
+        repo="Qwen/Qwen3-32B",
+        version="0.5.21",
+        cli_extra_args=["--systems-paths", str(PACKAGED_SYSTEMS_DIR), "--generator-config", str(overlay)],
+    )
+    cdir = mod.campaign_dir("relative-pins")
+    mod.emit_shards([run], cdir, "https://example.invalid/probes", upload=False)
+    (planned,) = json.loads((cdir / "plan.json").read_text())
+    assert "skip" not in planned, planned.get("skip")
+    assert planned["golden_facts"] == {"applied": True}
+    expected_commit = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "--short", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    dirty = subprocess.run(
+        ["git", "-C", str(source), "status", "--porcelain", "--", "."],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert planned["generator_commit"] == expected_commit + ("+dirty" if dirty else "")
+    assert planned["generator_src"] == str(source.parent)
+    golden = Path(planned["golden_dir"])
+    assert (golden / "run_0.sh").is_file()
+    command = (golden.parent / "command.txt").read_text().splitlines()[0]
+    tokens = shlex.split(command)
+    (shard,) = yaml.safe_load((cdir / "shards" / "tp2" / "sglang-0.5.21.yaml").read_text())["shards"]
+    assert shard["op"] == "probe.serving"
+    bundle_spec = json.loads((cdir / "bundles" / f"{run['id']}.json").read_text())
+    assert "--tensor-parallel-size 2" in bundle_spec["args"][bundle_spec["args"].index("--engine-cli") + 1]
+    assert bundle_spec["fingerprint"] == planned["exec_fingerprint"]
+    with tarfile.open(cdir / "bundles" / f"{run['id']}.tgz") as bundle:
+        assert "dummy_models/m__rep/config.json" in bundle.getnames()
+    expected = {p.relative_to(golden): p.read_bytes() for p in golden.rglob("*") if p.is_file()}
+    shutil.rmtree(golden)
+    replay_env = {k: v for k, v in os.environ.items() if k not in {"AIS_GENERATOR_SRC", "PYTHONPATH"}}
+    if python_pin == "PATH":
+        # Deactivating the generator environment must not select the system
+        # interpreter when replaying the recorded command.
+        replay_env["PATH"] = os.defpath
+    replay = subprocess.run(
+        command, shell=True, capture_output=True, text=True, cwd=invoking, env=replay_env, timeout=30
+    )
+    assert replay.returncode == 0, replay.stderr
+    assert tokens[:3] == ["cd", str(workspace), "&&"]
+    expected_interpreter = interpreter.with_name("python3") if python_pin == "PATH" else interpreter
+    assert tokens[6] == str(expected_interpreter)  # retain the virtualenv symlink in the replay too
+    (rendered,) = [p for p in golden.parent.iterdir() if p.is_dir()]
+    assert {p.relative_to(rendered): p.read_bytes() for p in rendered.rglob("*") if p.is_file()} == expected
 
 
 def _job_shard(job: Path, rid: str, fingerprint: str, raw: dict | None, tail: str = "") -> None:

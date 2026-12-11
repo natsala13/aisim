@@ -88,7 +88,9 @@ A branch matrix runs at most two campaigns
 at once, with separate wheels, artifacts, and provenance. Main reuses a qualified
 amd64 wheel for its exact SHA when available, even while nightly staging waits for
 approval; otherwise it builds one. Each release builds its own wheel. Both the
-AISim replay and bundled legacy AIC baseline use their branch's wheel. Manual
+AISim replay and bundled legacy AIC baseline use their branch's wheel. The
+baseline is optional per wheel: a wheel without the legacy CLI is evaluated by
+replay only, as described below. Manual
 runs evaluate one explicit `main` or `release/*` SHA from the trusted main workflow.
 
 Campaign jobs use the configured `CI_JOB_CONTAINER_IMAGE`, Python 3.12, and
@@ -102,6 +104,34 @@ Baseline provenance records the selected API, adapter, and actual console entry 
 the public summary retains that entry point. Wheel byte checks and imports run before downloading measurements.
 No PostgreSQL client or database dump is needed. Artifact upload
 uses the output directory so the runner container hook remaps the full path.
+
+A wheel that contains no `<package>/legacy_cli/api.py` (or `aiconfigurator/cli/api.py`)
+has no baseline, and the campaign still evaluates it:
+
+- Its identity records `baseline_api`, `config_adapter` and `cli_entry_point` as
+  `null`. The runtime byte and import checks are unchanged. AgentX campaigns,
+  which run replay only, use the same identity check.
+- Each point runs the replay prediction only. Its AIC result is recorded like any
+  other unsupported AIC row (for example MTP): `aic_status: "unsupported"` and no
+  AIC latency. The database version comes from `aisim_core.sdk.perf_database`.
+- The public summary has the same fields. `aic_source` keeps the repository,
+  branch and commit and omits the optional `cli_entry_point`; every point has
+  `aic_status: "unsupported"` and the AIC point counts are 0. The overview builder
+  rejects such a run if any row reports another AIC status, and rejects a runtime
+  that omits the three baseline fields instead of setting them to `null`.
+- Pages preparation, the site builder and the dashboard accept that summary
+  without a change to their rules: an entry point, when present, must still be
+  one of the known legacy entry points, and `null` is still rejected. The
+  dashboard's provenance panel reports "No CLI entry point recorded. All published
+  AIC points are unsupported." when the unfiltered point statuses support that
+  claim. Historical summaries can omit the entry point even when the wheel
+  shipped the CLI.
+- Only the source-resolved selection policies support such a wheel. The
+  pre-resolved policy (`latest-complete-config-run-v1`) builds its replay request
+  with the legacy adapter and stops before selecting points.
+
+A wheel that still contains the legacy CLI, such as an older release branch,
+produces the same baseline series as before.
 
 Each branch prepares measurements once and runs four independent prediction
 shards, with two CPU workers per shard and `fail-fast: false`. For revisions
@@ -191,6 +221,105 @@ qualified results and documentation. Measured speculative acceptance comes from
 the point receipt or, when the receipt has none, from the point's own profile-phase
 acceptance series. Missing measured acceptance continues to fail AgentX evaluation;
 no default acceptance or partial cohort can qualify as a complete campaign.
+
+### InferenceX AgentX points from the private cache
+
+`scripts/e2e_accuracy/agentx_cache_points.py` replays InferenceX AgentX points that the
+private `ai-dynamo/aisim-infx-cache` dataset keeps as raw evidence under
+`data/e2e/inferencex-agentic/<model>/`, instead of as AgentX bundles. It reads the
+dataset's `manifest.json` (schema `aisim.inferencex-agentic-raw/v1`), which lists and pins
+every file, and per point a `workload-manifest.json` (schema
+`aisim.inferencex-agentx-workload/v1`) and the REST `request-timeline.json`. It does not
+touch the AgentX catalog or the published accuracy snapshot.
+
+```bash
+python -m scripts.e2e_accuracy.agentx_cache_points fetch --revision FULL_HF_COMMIT \
+  --output DIR --point POINT_ID
+python -m scripts.e2e_accuracy.agentx_cache_points config --root DIR --point POINT_ID \
+  --database-version OP_DATA_VERSION --output input-config.json
+python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_ID \
+  --database-version OP_DATA_VERSION --output RUN_DIR
+```
+
+- `fetch` requires a full HF commit. It verifies each file's size and sha256 against the
+  manifest, downloads the pinned corpus only if its sha256 and block size match, and writes
+  `fetch-record.json` (revision and manifest sha256). Loading refuses a root without a
+  matching record, and `config` and `run` re-verify the corpus, so a result always names the
+  cache commit, the manifest hash and the recorded corpus. The replay derives play
+  namespaces from the file name `traces.jsonl` and each play's line number, so the corpus
+  stays one unmodified file at `DIR/corpus/traces.jsonl`; `run` replays a copy with the
+  observed output lengths substituted under that same name and line order, and its result
+  records the sha256 of `overrides.json` and of the copy (`replay_corpus`).
+- The replay configuration comes from the settings the SGLang worker resolved at startup
+  (`server.effective`), not from the requested recipe. Lane starts, seed, profile phase and
+  KV pool size come from the same manifest. Parallelism is mapped as tensor `tp_size` with
+  `ep_size` expert parallelism and `tp_size / ep_size` MoE tensor parallelism. The generated
+  traffic uses `traffic.source.client: agentx` to follow the measured client's subagent
+  and flattened-chain spawn/join timing and per-conversation prefix sharing
+  ([Weka client](../replay/workloads.md#weka-client)).
+- Speculative acceptance is the length the benchmark pinned with simulated acceptance
+  (`SGLANG_SIMULATE_ACC_LEN`), minus the bonus token, so it must lie in `[1, depth + 1]`.
+  The point must record `SGLANG_SIMULATE_ACC_METHOD=match-expected`, the only method for
+  which the pinned length is the mean accepted length. A missing or out-of-range length, or
+  another method, fails the point.
+- KV precision is the dtype the worker allocated its KV pools with (the
+  `KV Cache is allocated. dtype:` line, recorded under `server.effective.kv_cache`), mapped to
+  `engine.kvcache_quant_mode` (`bfloat16` or `fp8`; `kv_cache_dtype: auto` resolves to what
+  the worker used). AISim would otherwise infer FP8 for every quantized checkpoint. A dtype
+  other than those two, or one that disagrees with a non-`auto` `kv_cache_dtype`, fails the
+  point.
+- HiCache maps to `kv_cache.hicache` with the host KV pool the worker allocated (the
+  `Allocating kv hierarchical KV host pool: N tokens, X GB` line, recorded under
+  `server.effective.hicache`): `num_host_blocks` is `N / page_size`, the write policy is
+  the resolved `hicache_write_policy` (`write_through`, `write_through_selective` or
+  `write_back`) and `kv_cache.bytes_per_token` is the KV plus indexer pool bytes per token
+  (rounded `(X + indexer GB) * 1e9 / N`). This estimates page geometry: the worker logs
+  each pool in GB to two decimal places, so uncertainty increases for smaller pools.
+  The recorded KV, Mamba-state and
+  indexer pools must add up to `hicache_size` within 2%. Only one rank without external
+  storage and with the radix cache is mapped. The Mamba-state host pool (its slots may cap
+  host prefix reuse) and the transfer path
+  (replay default bandwidth and latency) are listed under `not_modeled`.
+- A point with a setting the replay cannot represent fails before any process starts:
+  data or pipeline parallelism, attention data parallelism, HiCache on several ranks or with
+  external storage, and speculation other than a top-1 NEXTN/EAGLE chain. Every other
+  resolved setting that no mapping reads, such as `quantization` or the hybrid-state
+  settings like `mamba_ssm_dtype`, is listed under
+  `not_modeled` in the result.
+- A point may carry `runtime_caveat` (the measured build ran fast paths the reference
+  runtime lacks) and an `acceptance` block (the simulated-acceptance mechanism, the golden
+  curve it came from, and the mean accept length the worker logged). Both are copied into
+  the result so a score is never read without them; `acceptance.pinned_length` must equal
+  the length the replay uses.
+- `--op-data-probe` names one operation table (`{version}` and `{hardware}` expand) that the
+  replay process must find before it starts. The default is none and the replay reports
+  missing data itself; `agentx_predict.py` keeps its reviewed B300 table for bundle configs.
+- `run` replays each request with the output length the silicon observed (`overrides.json`
+  beside the config; the corpus copy it writes is removed after the run). This is the
+  observed-output substitution the AgentX pipeline applies (`apply_output_overrides` in
+  `run_agentx_accuracy.py`), so the whole agent session, main chain, subagents and tool calls
+  alike, is compared and not only the requests whose recorded and observed lengths agree.
+  Cancelled and failed requests, and a request observed twice with different lengths, keep
+  the recorded length; a play's opening request is split into a preamble session when its
+  output exceeds 64 tokens, so an observed length across that threshold changes the session
+  structure, as in the AgentX pipeline. `--trace-outputs` replays the recorded lengths
+  instead (`config` writes that configuration), and `--keep-corpus` keeps the 570 MB copy. `--engine-set NAME=JSON` (repeatable) adds engine fields the
+  manifest does not carry, such as the kernel lanes or explicit host CPU costs; it cannot replace
+  a field the mapping sets. `--serving-host-cpu MODEL` instead names the serving host's CPU model
+  as the host-cost entries spell it (for example `Neoverse-V2` on GB300), so the prediction
+  process looks the queued tokenizer and unqueued request-path costs up in the pinned host-cost
+  dataset, filling only what `--engine-set` leaves unset. A point whose deployment has no
+  measured entry for that CPU model is reported `unsupported` (`host_cost_unavailable`), and so
+  is a wheel without the lookup (`host_cost_lookup_unavailable`), instead of scoring it with no
+  host cost. The result's `host_cost` holds the tokenization and extra CPU overhead the replay
+  used and which of them (`from_lookup`) the lookup filled.
+- `run` keeps the existing matching and scoring: silicon rows are keyed like replay request
+  IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
+  their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,
+  analytic and bootstrap standard errors, median) and `request_metrics`' request-mean and
+  quantile errors with bootstrap standard errors; silicon TPOT under 1 ms is excluded and counted. Its `result.json` (schema
+  `aisim.inferencex-agentx-point-result/draft`) is an intermediate record, not the
+  published `aisim-eval/v1` record.
 
 ### Weekly accuracy Slack report
 
@@ -473,31 +602,6 @@ and unavailable branches. Main retains the existing data path, and release
 data lives under `data/fpe-support-matrix/branches/release/<version>/`.
 Repository previews package main's committed snapshot only and require no
 GitHub credentials or artifact downloads.
-
-
-
-## Legacy AIC snapshot provenance
-
-The Legacy AIC Support Matrix displays a **Historical snapshot** and
-**Qualification not recorded**. Its **Latest data change** timestamp is the
-commit time of the most recent change to its index or an indexed CSV, with a
-link to that data commit. It is not the website build time or evidence of a
-complete matrix rerun. No full-matrix generation time or qualification report
-was recorded for the retained legacy data.
-
-The Pages builder adds this provenance to the packaged
-`data/support-matrix/index.json`. Website-only changes do not refresh the data
-date. A build with modified/untracked data, a shallow Git history, or no Git
-history leaves the date unavailable. Direct source-tree previews also show the
-missing-date state because the committed legacy index contains no provenance.
-
-To reproduce the browser checks, install Chromium with
-`uv run --python 3.12 --with playwright playwright install chromium`, then run
-`uv run --python 3.12 --with playwright python scripts/pages/check_legacy_support_matrix_browser.py`.
-The script builds a temporary site and verifies real data, commit links, missing
-and malformed metadata, calendar-date boundaries, and unchanged matrix rows.
-Use `--browser-executable /path/to/chrome` to reuse an installed browser, or
-`--screenshot /path/to/preview.png` to capture the real page before test fixtures.
 
 ## Weekly accuracy report
 

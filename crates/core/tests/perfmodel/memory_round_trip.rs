@@ -6,7 +6,7 @@
 //! Drives the full Rust → Python → Rust capacity path: calls the top-level
 //! [`aisim_core::estimate_kv_cache`] (the **pure forwarder** the Dynamo
 //! Mocker uses) for a real fixture model. That crosses into Python once to run
-//! `aisim.sdk.memory.estimate_kv_cache` (which owns the budget math AND
+//! `aisim_core.sdk.memory.estimate_kv_cache` (which owns the budget math AND
 //! the tolerance margin) and rebuilds a [`aisim_core::KvCacheEstimate`]
 //! from the returned dict.
 //!
@@ -23,7 +23,7 @@
 //! ## Run requirements
 //!
 //! Same as `embedded_round_trip.rs`: an embedded Python interpreter that can
-//! import `aisim.sdk.memory` (which imports the maturin-built
+//! import `aisim_core.sdk.memory` (which imports the maturin-built
 //! `aisim_core`), plus the perf DB (LFS) for the native SystemSpec
 //! capacity. Run after
 //! `uv run maturin develop -m crates/core/Cargo.toml --release --features extension-module`:
@@ -57,10 +57,9 @@ const TEST_MODEL: &str = "Qwen/Qwen3-32B";
 const TOLERANCE: f64 = 0.05;
 
 /// Soft-skip guard: true only when the embedded interpreter can import
-/// `aisim.sdk.memory` (which transitively imports the maturin-built
-/// `aisim_core`).
+/// `aisim_core.sdk.memory`, the module the Rust bridge calls.
 fn python_memory_importable() -> bool {
-    Python::attach(|py| match py.import("aisim.sdk.memory") {
+    Python::attach(|py| match py.import("aisim_core.sdk.memory") {
         Ok(_) => true,
         Err(e) => {
             let exe: String = py
@@ -135,12 +134,12 @@ fn memory_round_trip_forwards_tolerance_and_parses_adjusted() {
         assert!(
             !required,
             "memory_round_trip: AIC_REQUIRE_EMBEDDED_ROUND_TRIP is set but \
-             `aisim.sdk.memory` is not importable — run after \
+             `aisim_core.sdk.memory` is not importable — run after \
              `maturin develop` with PYTHONPATH including aic-core/src, the venv \
              site-packages, and src."
         );
         eprintln!(
-            "memory_round_trip: SKIP — `aisim.sdk.memory` not importable. \
+            "memory_round_trip: SKIP — `aisim_core.sdk.memory` not importable. \
              Set AIC_REQUIRE_EMBEDDED_ROUND_TRIP=1 + PYTHONPATH to enforce."
         );
         return;

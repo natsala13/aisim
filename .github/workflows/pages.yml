@@ -48,11 +48,9 @@ on:
       - ".github/workflows/fpm-accuracy.yml"
       - ".github/workflows/fpm-accuracy-branch.yml"
       - "pages/index.html"
-      - "pages/support-matrix/**"
       - "pages/e2e-accuracy/**"
       - "pages/fpe-support-matrix/**"
       - "pages/feature-support-matrix/**"
-      - "python/aisim/src/aisim_core/systems/support_matrix/**"
       - "python/aisim/src/aisim_core/systems/fpe_support_matrix/**"
   push:
     branches: [main]
@@ -79,11 +77,9 @@ on:
       - ".github/workflows/fpm-accuracy.yml"
       - ".github/workflows/fpm-accuracy-branch.yml"
       - "pages/index.html"
-      - "pages/support-matrix/**"
       - "pages/e2e-accuracy/**"
       - "pages/fpe-support-matrix/**"
       - "pages/feature-support-matrix/**"
-      - "python/aisim/src/aisim_core/systems/support_matrix/**"
       - "python/aisim/src/aisim_core/systems/fpe_support_matrix/**"
 
 permissions:
@@ -117,7 +113,7 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.ref || 'main' }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - name: Install publication dependencies
@@ -154,7 +150,7 @@ jobs:
       - name: Test public artifact and accuracy contracts
         run: |
           python -m pytest -c /dev/null tests/test_pages_site.py tests/test_e2e_accuracy_overview.py tests/test_agentx_accuracy.py tests/test_agentx_metrics.py tests/test_agentx_inputs.py tests/test_simulation_features.py tests/test_agentx_curves.py tests/test_benchmark_features.py tests/test_e2e_accuracy_nightly.py tests/test_e2e_hf_measurements.py tests/test_e2e_accuracy_trust.py tests/fpm_accuracy tests/e2e_accuracy_source -q
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Test accuracy UI state
@@ -171,7 +167,7 @@ jobs:
         if: >-
           github.event_name != 'pull_request' &&
           github.ref == 'refs/heads/main'
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
@@ -191,7 +187,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Configure GitHub Pages
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5

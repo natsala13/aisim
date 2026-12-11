@@ -1,0 +1,141 @@
+{
+  "role": "decode",
+  "capture": "evidence/6418391/seed",
+  "client_seed": 42,
+  "label": "gpuForwardTimeMS / 1000",
+  "client_warmups_excluded": [
+    {
+      "tier": "seed42-c16",
+      "start_unix_ms": 1795630264702,
+      "end_unix_ms": 1795630302110.4001,
+      "busy_rows": 16
+    },
+    {
+      "tier": "seed42-c32",
+      "start_unix_ms": 1795631545788,
+      "end_unix_ms": 1795631617699.6194,
+      "busy_rows": 31
+    },
+    {
+      "tier": "seed42-c64",
+      "start_unix_ms": 1795632922188,
+      "end_unix_ms": 1795633068651.1956,
+      "busy_rows": 62
+    },
+    {
+      "tier": "seed42-c128",
+      "start_unix_ms": 1795634369870,
+      "end_unix_ms": 1795634654448.0286,
+      "busy_rows": 126
+    }
+  ],
+  "tools_sha256": {
+    "adapt_gbdt.py": "f343c78ac2216d4fee9b6c723720591629bbed777175eef15644aeb0198ee387",
+    "prepare_native_training.py": "c2d67630ad5766acd3eddbaf51e46eb4f80df36127e187ea9c1cf6e4c3233acc",
+    "validate_native_capture.py": "19d79debd74bf7dcad8ce3b83932f7c859c7924c2c74be3c8d848af986f07982",
+    "_runtime.abi3.so": "00fa61ba2eeba28f78bb8e986d0a67620a88084b14ee4dbda209ee714e24e2f3",
+    "fpm_learned.py": "db2038c96ae8e089376b13965f9d066007301a580e17fabbd80d85866fc52a84",
+    "stage_windows.py": "f7942f7941b83de4aee153fe299fc414a2957c0a6d239246b1f8706a59db5be0",
+    "select_after_smoke.py": "15fcef2552032f8333410e6538b45dd8f5695ad5f83482fa9464773679a5ba23",
+    "score_selfservice.py": "8a15bafb88b06b065a0e133c8c67df325f7450b73105b6d9c2a63d129c8f34d9"
+  },
+  "b_only": {
+    "split": "alternating_per_work_kind",
+    "train": {
+      "passes": 196345,
+      "by_kind": {
+        "decode": 196345
+      },
+      "first_observed_at_unix_ms": 1795630302402,
+      "last_observed_at_unix_ms": 1795636188819
+    },
+    "test": {
+      "passes": 196345,
+      "by_kind": {
+        "decode": 196345
+      },
+      "first_observed_at_unix_ms": 1795630302402,
+      "last_observed_at_unix_ms": 1795636188819
+    },
+    "scores": {
+      "pure_decode": {
+        "n": 196345.0,
+        "mape_pct": 4.736595081785754,
+        "median_ape_pct": 3.6415015625904443,
+        "p95_ape_pct": 15.973307524052332
+      },
+      "_all": {
+        "n": 196345.0,
+        "mape_pct": 4.736595081785754,
+        "median_ape_pct": 3.6415015625904443,
+        "p95_ape_pct": 15.973307524052332
+      }
+    }
+  },
+  "b_plus_c": {
+    "train_percent": 50,
+    "seed": {
+      "passes": 196345,
+      "by_kind": {
+        "decode": 196345
+      },
+      "first_observed_at_unix_ms": 1795630302402,
+      "last_observed_at_unix_ms": 1795632877193
+    },
+    "replay": {
+      "passes": 196345,
+      "by_kind": {
+        "decode": 196345
+      },
+      "first_observed_at_unix_ms": 1795632877206,
+      "last_observed_at_unix_ms": 1795636188819
+    },
+    "feedback_sha256": "30713773be946023861f94d398afd7225e119f6add5f339e911b8645152ef363",
+    "scored_observations": 196345,
+    "admitted_observations": 558,
+    "admission": {
+      "rule": "planner-tick",
+      "tick_seconds": 5.0,
+      "heartbeat_seconds": 1.0,
+      "heartbeat_replay": "approximated_from_busy_publication_age",
+      "admitted_by_store": {
+        "pure_decode": 558
+      },
+      "idle_ticks": 104
+    },
+    "scores": {
+      "frozen": {
+        "_all": {
+          "n": 196345.0,
+          "mape_pct": 4.668915552336674,
+          "median_ape_pct": 3.428700683759777,
+          "p95_ape_pct": 15.164655458559803
+        },
+        "pure_decode": {
+          "n": 196345.0,
+          "mape_pct": 4.668915552336674,
+          "median_ape_pct": 3.428700683759777,
+          "p95_ape_pct": 15.164655458559803
+        }
+      },
+      "adaptive": {
+        "_all": {
+          "n": 196345.0,
+          "mape_pct": 6.596630025967596,
+          "median_ape_pct": 4.0534608758357145,
+          "p95_ape_pct": 22.27023157996355
+        },
+        "pure_decode": {
+          "n": 196345.0,
+          "mape_pct": 6.596630025967596,
+          "median_ape_pct": 4.0534608758357145,
+          "p95_ape_pct": 22.27023157996355
+        }
+      }
+    },
+    "predictions": {
+      "file": "predictions.jsonl",
+      "sha256": "147840e42cabc8d2a6671bc570b0853689ae0b4dcbf042dc88f0a5b605c7aaf9"
+    }
+  }
+}

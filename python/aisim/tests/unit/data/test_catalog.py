@@ -20,7 +20,7 @@ from aisim_core.data.catalog import (
     known_system_specs,
     shard_path,
 )
-from aisim_core.data.eval import EvalRecord, PredictionIdentity, write_record
+from aisim_core.data.eval import DIAGNOSTIC_ASSUMPTION, EvalRecord, PredictionIdentity, write_record
 from aisim_core.data.parquet import read_parquet_schema_id
 from aisim_core.data.systems import spec_sha256
 from tests.unit.data.test_fetch import _repin
@@ -163,7 +163,7 @@ def _write_category(root, category, purpose, idents, gaps=0):
     return rel
 
 
-def _record(ident, layer, mape, spec, created, gpu_seconds=None):
+def _record(ident, layer, mape, spec, created, gpu_seconds=None, assumptions=()):
     pred = PredictionIdentity.build("fpm_interpolation", {"p": "b" * 64}, spec)
     gpu = {"authority": "unknown"}
     if gpu_seconds is not None:
@@ -189,7 +189,7 @@ def _record(ident, layer, mape, spec, created, gpu_seconds=None):
                 "exclusions": [],
                 "collection_quality": {"gaps": 1},
             },
-            "assumptions": [],
+            "assumptions": list(assumptions),
             "gpu_time": gpu,
             "simulation_cost": {},
             "producer": {"kind": "ci", "name": "t", "evaluator_revision": "r"},
@@ -265,6 +265,50 @@ def test_known_systems_without_data_are_all_missing(built):
     assert h200 and {r.status for r in h200} == {"missing"}
     assert {(r.layer, r.model) for r in h200} >= {("fpm", QWEN), ("e2e", DSV4), ("op", None)}
     assert Catalog(root).systems() == {"b200_sxm": NEW, "h200_sxm": NEW} == known_system_specs(systems)
+
+
+def test_rubin_fpm_placeholders_have_no_measurement_data(built):
+    root, systems, _ = built
+    gpu = "vr_nvl72"
+    shutil.copyfile(catalog_module.PACKAGED_SYSTEMS_DIR / f"{gpu}.yaml", systems / f"{gpu}.yaml")
+    rubin_spec = known_system_specs(systems)[gpu]
+    prior_shards = {path: path.read_bytes() for path in catalog_files(root) if path.parent.name != "catalog"}
+
+    build_catalog(root, systems_dir=systems)
+
+    assert set(Catalog(root).systems()) == {"b200_sxm", "h200_sxm", gpu}
+    rubin_rows = Catalog(root).rows(hardware=gpu)
+    assert {(row.layer, row.model, row.status) for row in rubin_rows} == {
+        ("op", None, "missing"),
+        ("fpm", QWEN, "missing"),
+        ("fpm", DSV4, "missing"),
+    }
+    fpm_rows = Catalog(root).rows(hardware=gpu, layer="fpm")
+    assert all(row.n_configs == row.n_eval_records == row.gpu_n_recorded == 0 for row in fpm_rows)
+    assert all(row.acc_mape_pct is None and row.gpu_seconds is None for row in fpm_rows)
+    new_shards = {path for path in catalog_files(root) if path.parent.name != "catalog"} - set(prior_shards)
+    assert new_shards == {shard_path(root, "op", gpu), shard_path(root, "fpm", gpu)}
+    assert {path: path.read_bytes() for path in prior_shards} == prior_shards
+
+    write_record(root, _record(_ident(QWEN, hw=gpu), "fpm", 2.0, rubin_spec, "2026-11-02T00:00:00Z"))
+    write_record(root, _record(_ident(DSV4, hw=gpu), "e2e", 4.0, rubin_spec, "2026-11-02T00:00:00Z"))
+    rows = build_catalog(root, systems_dir=systems)
+    assert {(row.layer, row.model, row.status) for row in rows if row.hardware == gpu} == {
+        ("op", None, "missing"),
+        ("fpm", QWEN, "have"),
+        ("fpm", DSV4, "missing"),
+        ("e2e", DSV4, "have"),
+    }
+    assert {path: path.read_bytes() for path in prior_shards} == prior_shards
+
+
+@pytest.mark.parametrize("annotation", ["op", ["op", "unknown"], ["op", "op"], [["op"]]])
+def test_catalog_rejects_invalid_placeholder_layers(dataset, monkeypatch, annotation):
+    root, systems = dataset
+    entries = {"b200_sxm": {"catalog_placeholder_layers": annotation}}
+    monkeypatch.setattr(catalog_module, "registry", lambda: {"kinds": {"hardware": {"entries": entries}}})
+    with pytest.raises(ValueError, match="catalog_placeholder_layers must be a list of distinct catalog layers"):
+        build_catalog(root, systems_dir=systems, write=False)
 
 
 def test_sharded_zstd_parquet_with_schema_id(built):
@@ -471,6 +515,39 @@ def test_the_latest_accuracy_is_chosen_by_time_not_by_string(dataset):
     assert "2026-11-01T00:00:00Z" > "2026-11-01T00:00:00.1Z"  # as strings the older one sorts last
     for order in ([older, newer], [newer, older]):
         assert catalog_module._latest_accuracy(order).results.mape_pct == 2.0
+
+
+def _diagnostic(value=True):
+    return {"name": DIAGNOSTIC_ASSUMPTION, "value": value, "status": "verified", "kind": "truth"}
+
+
+def test_a_newer_diagnostic_record_does_not_replace_the_held_out_accuracy(dataset):
+    root, systems = dataset
+    held_out = _record(_ident(QWEN), "fpm", 9.0, NEW, "2026-11-02T00:00:00Z", gpu_seconds=1600.0)
+    diagnostic = _record(_ident(QWEN), "fpm", 1.0, NEW, "2026-11-03T00:00:00Z", assumptions=[_diagnostic()])
+    write_record(root, diagnostic)
+    for order in ([held_out, diagnostic], [diagnostic, held_out]):
+        assert catalog_module._latest_accuracy(order).record_id == held_out.record_id
+    qwen = _cell(build_catalog(root, systems_dir=systems), "fpm", QWEN, "b200_sxm")
+    assert (qwen.acc_record_id, qwen.acc_mape_pct) == (held_out.record_id, 9.0)  # not the newest record
+    assert qwen.n_eval_records == 3  # the diagnostic is still a current record of the cell
+
+
+def test_a_cell_with_only_a_diagnostic_record_has_no_accuracy(dataset):
+    root, systems = dataset
+    write_record(
+        root, _record(_ident(DSV4, "h200_sxm"), "fpm", 4.0, NEW, "2026-11-03T00:00:00Z", assumptions=[_diagnostic()])
+    )
+    row = _cell(build_catalog(root, systems_dir=systems), "fpm", DSV4, "h200_sxm")
+    assert (row.status, row.n_eval_records) == ("have", 1)
+    assert (row.acc_record_id, row.acc_mape_pct, row.acc_tier, row.collection_quality_json) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("value", [False, "true", 1, None])
+def test_only_a_true_diagnostic_assumption_marks_a_record(value):
+    marked = _record(_ident(QWEN), "fpm", 1.0, NEW, "2026-11-03T00:00:00Z", assumptions=[_diagnostic(value)])
+    older = _record(_ident(QWEN), "fpm", 9.0, NEW, "2026-11-02T00:00:00Z")
+    assert catalog_module._latest_accuracy([older, marked]).record_id == marked.record_id
 
 
 def test_a_manifest_beside_eval_records_is_not_loaded_as_a_record(dataset):

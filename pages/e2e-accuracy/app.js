@@ -154,6 +154,14 @@ function renderSnapshot() {
     identityLine.textContent += ` · Configuration: ${counts.verified ?? 0} verified, ${counts.estimated ?? 0} estimated (assumptions) · ${snapshot.campaign.selected - snapshot.campaign.published} excluded`;
   }
   scopeClaim.textContent = scope.claim;
+  // Both no-CLI wheels and historical metadata can omit the public entry point.
+  // Check unfiltered point evidence instead of trusting optional aggregate counts.
+  const published = state.rawData ?? state.data;
+  const publishedPoints = published.models.flatMap((model) => model.workloads.flatMap((workload) =>
+    workload.gpus.flatMap((gpu) => (gpu.topologies || []).flatMap((topology) => topology.points))));
+  const unsupportedWithoutEntryPoint = snapshot.aic_source && snapshot.aic_source.cli_entry_point === undefined &&
+    publishedPoints.length > 0 && publishedPoints.length === published.totals.rows &&
+    publishedPoints.every((point) => point.aic_status === "unsupported");
   provenanceContent.innerHTML = `
     <p>
       Measurements: <a href="${escapeHtml(snapshot.measurement_source_url)}">${escapeHtml(
@@ -172,7 +180,7 @@ function renderSnapshot() {
       ? `<a href="https://github.com/ai-dynamo/aisim/commit/${escapeHtml(snapshot.evaluated_revision.commit_sha)}">${escapeHtml(snapshot.evaluated_revision.branch)} @ ${escapeHtml(snapshot.evaluated_revision.commit_sha.slice(0, 12))}</a>`
       : "Not recorded in this historical snapshot"}</p>
     <p>AIC (legacy CLI) source: ${snapshot.aic_source
-      ? `<a href="${snapshot.aic_source.repository}/commit/${snapshot.aic_source.commit_sha}">AISim ${escapeHtml(snapshot.aic_source.branch)} @ ${snapshot.aic_source.commit_sha.slice(0, 12)}</a> (${escapeHtml(snapshot.aic_source.cli_entry_point ?? "bundled aiconfigurator CLI")})`
+      ? `<a href="${snapshot.aic_source.repository}/commit/${snapshot.aic_source.commit_sha}">AISim ${escapeHtml(snapshot.aic_source.branch)} @ ${snapshot.aic_source.commit_sha.slice(0, 12)}</a> (${escapeHtml(unsupportedWithoutEntryPoint ? "No CLI entry point recorded. All published AIC points are unsupported." : snapshot.aic_source.cli_entry_point ?? "bundled aiconfigurator CLI")})`
       : "Repository provenance was not recorded in this historical snapshot"}</p>
     ${snapshot.campaign ? `<p>Accuracy campaign: <a href="https://github.com/ai-dynamo/aisim/actions/runs/${escapeHtml(snapshot.campaign.run_id)}">GitHub Actions run</a> (advisory)<br />
       Selected operating points: ${escapeHtml(snapshot.campaign.selected)}; published comparison points: ${escapeHtml(snapshot.campaign.published)}.<br />
@@ -1118,9 +1126,11 @@ function bindCharts(container, topology) {
   container.querySelectorAll("[data-point]").forEach(marker => {
     const open = () => {
       const point = topology.points[Number(marker.dataset.point)], selected = selectedGpu();
+      const availability = (key, field) => key === "aic" && point.aic_status === "unsupported"
+        ? "Unsupported" : metricAvailability(point[key], field);
       document.getElementById("point-content").innerHTML = `<h2 id="point-title">Concurrency ${point.concurrency}</h2><p>${escapeHtml(topologyLabel(topology))}</p><p>${escapeHtml(modelLabel(selected.model))} · ${escapeHtml(selected.workload.identity)} · ${escapeHtml(selected.gpu.gpu)} · ${escapeHtml(point.status)}</p>
         <details open><summary>Recorded prediction configuration</summary><table><tbody>${Object.entries(point.configuration || {}).map(([key,value]) => `<tr><th>${escapeHtml(key)}</th><td>${escapeHtml(value ?? "Not recorded")}</td></tr>`).join("")}</tbody></table><p>This table contains a subset of prediction settings. Configuration evidence is labeled separately; recorded settings alone do not establish server-knob parity.</p></details>
-        <table><thead><tr><th>Series</th><th>TTFT ms</th><th>TPOT ms</th><th>E2E ms</th><th>Output tok/s/GPU</th><th>Total tok/s/GPU</th></tr></thead><tbody>${Object.entries(SERIES_NAMES).map(([key,name]) => `<tr><th>${name}</th>${["ttft_ms", "tpot_ms", "e2e_ms", "output_per_gpu", "total_per_gpu"].map(f => `<td>${escapeHtml(metricAvailability(point[key], f))}</td>`).join("")}</tr>`).join("")}</tbody></table><p>Missing values are labeled when the artifact records a reason. — means no value or reason was recorded.</p>`;
+        <table><thead><tr><th>Series</th><th>TTFT ms</th><th>TPOT ms</th><th>E2E ms</th><th>Output tok/s/GPU</th><th>Total tok/s/GPU</th></tr></thead><tbody>${Object.entries(SERIES_NAMES).map(([key,name]) => `<tr><th>${name}</th>${["ttft_ms", "tpot_ms", "e2e_ms", "output_per_gpu", "total_per_gpu"].map(f => `<td>${escapeHtml(availability(key, f))}</td>`).join("")}</tr>`).join("")}</tbody></table><p>Missing values are labeled when the artifact records a reason. — means no value or reason was recorded.</p>`;
       document.getElementById("point-dialog").showModal();
     };
     marker.addEventListener("click", open);

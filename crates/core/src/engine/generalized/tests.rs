@@ -1291,3 +1291,81 @@ fn a_group_pricing_failure_poisons_the_engine_after_ranks_scheduled() -> Result<
     assert!(engine.execute_pass(1.0).is_err(), "the engine is poisoned");
     Ok(())
 }
+
+#[test]
+fn an_engine_drained_by_releasing_held_outputs_starts_a_new_wave() -> Result<()> {
+    // vLLM `launch`: fixed 100/10 ms passes and 150 ms decode launches. A, B
+    // and C ask for 1, 2 and 4 tokens. B's final output waits for the launch
+    // of the pass after the second; cancelling C leaves no such pass, so the
+    // rank returns it at once but still owns it. Releasing it drains the
+    // engine, so the next arrival's pass is step 0 of a new wave, as after
+    // any other drain.
+    use crate::engine::{
+        Command, EngineConfig, EngineFactory, PassLaunchConfig, Request, TimingModelConfig,
+        WorkerType,
+    };
+    let factory = EngineFactory::new(EngineConfig {
+        worker_type: WorkerType::Aggregated,
+        num_gpu_blocks: 16,
+        block_size: 4,
+        max_num_seqs: 4,
+        max_num_batched_tokens: 16,
+        speedup_ratio: 0.0,
+        timing_model: TimingModelConfig::Fixed {
+            prefill_ms: 100.0,
+            decode_ms: 10.0,
+        },
+        launch: Some(PassLaunchConfig {
+            decode_ms: 150.0,
+            piecewise_ms: 1.0,
+            eager_ms: 150.0,
+            max_cudagraph_capture_size: 16,
+            eager_queue_fraction: 0.0,
+        }),
+        ..EngineConfig::default()
+    })?;
+    let mut engine = factory.build(EngineIdentity { worker_id: 1 }, NonZeroU32::MIN)?;
+    let command = |engine: &mut crate::engine::Engine, command, now_ms| {
+        engine.apply_command_effects(SchedulerCommand::new(0, command), now_ms)
+    };
+    let submit = |n: u128, outputs: usize| {
+        Command::Submit(Request {
+            cache_salt: None,
+            request_id: uuid::Uuid::from_u128(n),
+            tokens: vec![1, 2, 3, 4],
+            max_output_tokens: outputs,
+            output_token_ids: Some((5..5 + outputs as u32).collect()),
+            session_id: None,
+            images: Vec::new(),
+            kv_hint: None,
+        })
+    };
+    for (n, outputs) in [(1, 1), (2, 2), (3, 4)] {
+        command(&mut engine, submit(n, outputs), 0.0)?;
+    }
+    let first = engine.execute_pass(0.0)?.expect("a prefill pass");
+    engine.complete_pass(first.pass_id, first.end_ms)?;
+    let second = engine.execute_pass(100.0)?.expect("a decode pass");
+    assert_eq!(second.end_ms, 110.0);
+    engine.take_due_emissions(110.0)?;
+    engine.complete_pass(second.pass_id, 110.0)?;
+    command(
+        &mut engine,
+        Command::CancelRequest {
+            request_id: uuid::Uuid::from_u128(3),
+            discard_pending_output: false,
+        },
+        110.0,
+    )?;
+    assert!(!engine.is_drained(), "B's final output is held");
+    assert_eq!(engine.next_wave_step(), 2);
+    assert_eq!(engine.next_emission_ms(), Some(110.0));
+    let released = engine.take_due_emissions(110.0)?;
+    assert_eq!(released.by_rank.len(), 1);
+    assert!(engine.is_drained());
+    assert_eq!(engine.next_wave_step(), 0);
+    command(&mut engine, submit(4, 1), 300.0)?;
+    engine.execute_pass(300.0)?.expect("a prefill pass");
+    assert_eq!(engine.next_wave_step(), 1);
+    Ok(())
+}

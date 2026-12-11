@@ -1,0 +1,12 @@
+{
+ "note": "The rerun package's report scripts, hashed when the receipts were copied. Each score receipt (ROLE.selfservice.json) records the hashes of the tools that scored it, the trainer included.",
+ "sha256": {
+  "rerun-agentx/after_idle.py": "17091bc9b4515ae02bbd55d916381d42192739894edc22b0189780131035ab04",
+  "rerun-agentx/after_idle_by_tier.py": "c97021ca2fbc6921b0bcbeca0ff2052234b53500dd950bdb8edd4b61fea587f6",
+  "rerun-agentx/label_bias.py": "f821923f9e89edc6386ce3fb37c40aa3c17f57801d333e7896d7812e4ab32613",
+  "rerun-agentx/results_tables.py": "089428324466be372d6431276ddbb349ecccea7b671d06e76ea77629f311cee5",
+  "rerun-agentx/compare_labels.py": "1311a719a9aac1a86a207080b5fc95a82ccc3bd695c75e2e2178d5a9cb8ebe65",
+  "rerun-agentx/first_chunk_example.py": "7055ea35fce3059a3fa7752db74cdbe68ca32691c01143913aa55c1b1863b2f2",
+  "rerun-agentx/build_nowarmup_evidence.py": "0655acbc72077d5631855aaff269de4983fb03d50a15564cd485f1ae9ddec921"
+ }
+}

@@ -7,7 +7,6 @@ import csv
 import importlib.util
 import io
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -154,10 +153,6 @@ class FpePagesTest(unittest.TestCase):
             PAGES.build_site(ROOT, site, fpe_data_dir=output)
             self.assertEqual(
                 (site / "data/fpe-support-matrix/b200_sxm.csv").read_bytes(), (output / "b200_sxm.csv").read_bytes()
-            )
-            self.assertEqual(
-                (site / "data/support-matrix/b200_sxm.csv").read_bytes(),
-                (ROOT / PAGES.SYSTEMS_ROOT / "support_matrix/b200_sxm.csv").read_bytes(),
             )
             self.assertNotIn("untrusted artifact", (site / "fpe-support-matrix/index.html").read_text())
 
@@ -850,119 +845,6 @@ class FpeBranchesTest(unittest.TestCase):
                 PAGES._copy_fpe_branches(source, output)
 
 
-class LegacySnapshotTest(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.repository = self.root / "repo"
-        self.repository.mkdir()
-        self.git("init", "-b", "main")
-        docs = self.repository / PAGES.PAGES_ROOT
-        docs.mkdir(parents=True)
-        (docs / "index.html").write_text("landing page")
-        for page in PAGES.PUBLIC_PAGE_DIRECTORIES:
-            (docs / page).mkdir()
-            (docs / page / "index.html").write_text(page)
-        shutil.copyfile(
-            ROOT / PAGES.PAGES_ROOT / "e2e-accuracy/summary.json",
-            docs / "e2e-accuracy/summary.json",
-        )
-        for name in PAGES.PUBLIC_DATASETS.values():
-            dataset = self.repository / PAGES.SYSTEMS_ROOT / name
-            dataset.mkdir(parents=True)
-            (dataset / "index.json").write_text(json.dumps({"files": ["b200_sxm.csv"]}))
-            (dataset / "b200_sxm.csv").write_text("Model,Status\nexample/model,PASS\n")
-        replay = Path("python/aisim/src/aisim/replay")
-        (self.repository / replay).mkdir(parents=True, exist_ok=True)
-        for name in ("dashboard.html", "dashboard-body.html", "dashboard.js", "dashboard.css", "plotly-js-LICENSE.txt"):
-            shutil.copyfile(ROOT / replay / name, self.repository / replay / name)
-        copy_feature_sources(self.repository)
-        self.dataset = self.repository / PAGES.SYSTEMS_ROOT / "support_matrix"
-        self.data_sha = self.commit("2026-09-04T11:42:50-07:00", "legacy data")
-        (docs / "support-matrix/index.html").write_text("new website, same data")
-        self.commit("2026-09-15T12:00:00-07:00", "website only")
-
-    def git(self, *args, **kwargs):
-        return subprocess.check_output(
-            ["git", *args], cwd=self.repository, text=True, stderr=subprocess.DEVNULL, **kwargs
-        ).strip()
-
-    def commit(self, date, message):
-        self.git("add", ".")
-        self.git(
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            message,
-            env={**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
-        )
-        return self.git("rev-parse", "HEAD")
-
-    def snapshot(self, repository=None):
-        with tempfile.TemporaryDirectory(dir=self.root) as output:
-            site = Path(output) / "site"
-            PAGES.build_site(repository or self.repository, site)
-            return json.loads((site / "data/support-matrix/index.json").read_text())["snapshot"]
-
-    def test_website_rebuild_keeps_data_commit_and_date(self):
-        self.assertEqual(
-            self.snapshot(),
-            {
-                "kind": "historical",
-                "qualification": "not_recorded",
-                "data_commit": self.data_sha,
-                "data_updated_at": "2026-09-04T18:42:50Z",
-            },
-        )
-
-    def test_data_change_advances_snapshot(self):
-        (self.dataset / "b200_sxm.csv").write_text("Model,Status\nexample/model,FAIL\n")
-        changed = self.commit("2026-09-16T09:00:00Z", "changed data")
-        self.assertEqual(self.snapshot()["data_commit"], changed)
-        self.assertEqual(self.snapshot()["data_updated_at"], "2026-09-16T09:00:00Z")
-
-    def test_unindexed_file_does_not_advance_snapshot(self):
-        (self.dataset / "unpublished.csv").write_text("unused data")
-        self.commit("2026-09-16T09:00:00Z", "unpublished data")
-        self.assertEqual(self.snapshot()["data_commit"], self.data_sha)
-
-    def test_dirty_and_staged_data_have_no_committed_date(self):
-        (self.dataset / "b200_sxm.csv").write_text("Model,Status\nexample/model,FAIL\n")
-        unknown = {"kind": "historical", "qualification": "not_recorded"}
-        self.assertEqual(self.snapshot(), unknown)
-        self.git("add", ".")
-        self.assertEqual(self.snapshot(), unknown)
-
-    def test_untracked_indexed_file_has_no_committed_date(self):
-        (self.dataset / "index.json").write_text(json.dumps({"files": ["new.csv"]}))
-        self.commit("2026-09-16T09:00:00Z", "new index")
-        (self.dataset / "new.csv").write_text("Model,Status\nexample/model,PASS\n")
-        self.assertNotIn("data_commit", self.snapshot())
-
-    def test_source_archive_does_not_preserve_unverified_snapshot(self):
-        index = self.dataset / "index.json"
-        index.write_text(
-            json.dumps(
-                {
-                    "files": ["b200_sxm.csv"],
-                    "snapshot": {"qualification": "qualified", "data_updated_at": "2026-09-15T12:00:00Z"},
-                }
-            )
-        )
-        archive = self.root / "archive"
-        shutil.copytree(self.repository, archive, ignore=shutil.ignore_patterns(".git"))
-        self.assertEqual(self.snapshot(archive), {"kind": "historical", "qualification": "not_recorded"})
-
-    def test_shallow_clone_does_not_claim_tip_date_as_data_date(self):
-        shallow = self.root / "shallow"
-        self.git("clone", "--depth=1", self.repository.as_uri(), str(shallow))
-        self.assertEqual(self.snapshot(shallow), {"kind": "historical", "qualification": "not_recorded"})
-
-
 class PagesSiteTest(unittest.TestCase):
     def test_prepared_input_requires_a_branch_catalog(self):
         with (
@@ -996,11 +878,11 @@ class PagesSiteTest(unittest.TestCase):
             self.assertIn(Path("feature-support-matrix/index.html"), files)
             feature_files = {path for path in files if path.parts[0] == "feature-support-matrix"}
             self.assertEqual(feature_files, {Path("feature-support-matrix/index.html")})
-            self.assertIn(Path("support-matrix/index.html"), files)
             self.assertIn(Path("data/fpe-support-matrix/index.json"), files)
-            self.assertIn(Path("data/support-matrix/index.json"), files)
             self.assertTrue(any(path.match("data/fpe-support-matrix/*.csv") for path in files))
-            self.assertTrue(any(path.match("data/support-matrix/*.csv") for path in files))
+            # The retired legacy AIC matrix publishes neither its page nor its data.
+            self.assertFalse(any(path.parts[0] == "support-matrix" for path in files))
+            self.assertFalse(any(path.parts[:2] == ("data", "support-matrix") for path in files))
 
             self.assertFalse(any(path.parts[0] == "universe" for path in files))
             self.assertFalse(any(path.suffix == ".md" for path in files))
@@ -1010,7 +892,7 @@ class PagesSiteTest(unittest.TestCase):
             self.assertIn('href="./e2e-accuracy/"', landing_page)
             self.assertIn('href="./fpe-support-matrix/"', landing_page)
             self.assertIn('href="./feature-support-matrix/"', landing_page)
-            self.assertIn('href="./support-matrix/"', landing_page)
+            self.assertNotIn('href="./support-matrix/"', landing_page)
             self.assertNotIn('href="./universe/"', landing_page)
 
             for path in files:
@@ -1024,10 +906,6 @@ class PagesSiteTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             output_dir = Path(temporary_directory) / "site"
             PAGES.build_site(ROOT, output_dir)
-
-            legacy_page = (output_dir / "support-matrix" / "index.html").read_text()
-            self.assertIn("../data/support-matrix", legacy_page)
-            self.assertNotIn("raw.githubusercontent.com", legacy_page)
 
             fpe_page = (output_dir / "fpe-support-matrix" / "index.html").read_text()
             self.assertIn("../data/fpe-support-matrix", fpe_page)
@@ -1240,6 +1118,39 @@ def test_generated_topology_summary_satisfies_publication_contract() -> None:
     summary["models"][0]["workloads"][0]["gpus"][0]["topologies"][0]["points"][0]["measured"]["ttft_relative"] = None
     with unittest.TestCase().assertRaises(PAGES.PagesBuildError):
         PAGES._accuracy_summary(json.dumps(summary))
+
+
+def test_generated_summary_without_legacy_cli_satisfies_publication_contract() -> None:
+    from copy import deepcopy
+
+    spec = importlib.util.spec_from_file_location("accuracy_tests", ROOT / "tests/test_e2e_accuracy_overview.py")
+    accuracy_tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(accuracy_tests)
+    # The overview builder's output for a wheel that has no legacy CLI: an evaluated
+    # revision, an AIC source without an entry point, and every AIC point unsupported.
+    summary = accuracy_tests._summary_without_baseline()
+    assert "evaluated_revision" in summary["snapshot"]
+    assert "cli_entry_point" not in summary["snapshot"]["aic_source"]
+    assert summary["totals"]["aic"]["points"] == 0
+    assert PAGES._accuracy_summary(json.dumps(summary)) == summary
+
+    # The existing rejections still apply to such a snapshot.
+    def rejected(change, message):
+        invalid = deepcopy(summary)
+        change(invalid)
+        with unittest.TestCase().assertRaisesRegex(PAGES.PagesBuildError, message):
+            PAGES._accuracy_summary(json.dumps(invalid))
+
+    for entry in (None, "foreign.main:main", 42):
+        rejected(lambda data, entry=entry: data["snapshot"]["aic_source"].update(cli_entry_point=entry), "legacy AIC")
+    rejected(lambda data: data["snapshot"].pop("aic_source"), "legacy AIC CLI source")
+    rejected(lambda data: data["snapshot"]["aic_source"].update(commit_sha="e" * 40), "legacy AIC CLI source")
+
+    def point(data):
+        return data["models"][0]["workloads"][0]["gpus"][0]["topologies"][0]["points"][0]
+
+    rejected(lambda data: point(data)["aic"].update(ttft_relative=1.1), "point metric")
+    rejected(lambda data: point(data).update(aic_status="success"), "point metric")
 
 
 @pytest.mark.parametrize(

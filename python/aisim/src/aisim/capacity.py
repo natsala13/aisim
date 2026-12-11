@@ -143,8 +143,18 @@ def materialize_aic_num_gpu_blocks(
             # Normalization validates the reference and compares the configuration
             # with the snapshot's saved identity.
             resolved = RustForwardPassPerfModel.normalize_config(request) if snapshot is not None else None
+            warm_decode = (
+                request.get("worker_type") == "decode"
+                and lowered.get("enable_prefix_caching")
+                and (
+                    request.get("fpm_profile") is not None
+                    or lowered.get("kv_cache_groups")
+                    or (resolved is not None and resolved.get("fpm_profile") is not None)
+                )
+            )
             if (
                 resolved is not None
+                and not warm_decode
                 and RustForwardPassPerfModel.inspect_state_snapshot(
                     resolved["estimator_config"]["state_snapshot"]["path"]
                 )["kind"]
@@ -158,6 +168,12 @@ def materialize_aic_num_gpu_blocks(
                 model = RustForwardPassPerfModel.best_available(request)
                 try:
                     diagnostics = model.diagnostics()
+                    if warm_decode and diagnostics.get("readiness") == "ready":
+                        model.validate_warm_decode_timing(
+                            lowered.get("kv_cache_groups") or None,
+                            max_model_len=lowered.get("max_model_len"),
+                            prefix_match_unit=lowered.get("prefix_match_unit"),
+                        )
                 finally:
                     model.close()
             if diagnostics.get("readiness") != "ready":
@@ -581,9 +597,10 @@ def estimate_kv_bytes_per_token(
 ) -> int:
     """Derive token-only KV bytes/rank, preserving the model's physical layout.
 
-    Kimi's hybrid model owns its token/state split and packed DSA layout. A
-    generic MLA formula cannot represent it; fixed recurrent state is excluded
-    from this token rate and must be configured separately in Replay.
+    Kimi K3 and GLM-5.3-Flash hybrid models own their token/state split and
+    sparse/packed MLA layouts. A generic MLA formula cannot represent them;
+    fixed recurrent state is excluded from this token rate and must be
+    configured separately in Replay.
     """
 
     if fpm_profile is not None:
@@ -629,7 +646,7 @@ def estimate_kv_bytes_per_token(
     architectures = raw_config.get("architectures") or []
     architecture = architectures[0] if architectures else None
     kvcache_quant_mode = _quant_mode_name("kvcache", kvcache_quant_mode)
-    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "KIMIK3":
+    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) in ("KIMIK3", "GLM53FLASH"):
         from aisim_core.sdk.config_builders import build_model_config
         from aisim_core.sdk.models import get_model
 

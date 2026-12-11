@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
 
 from aisim.fpm_contract import FPM_RUN_SCRIPT_FILENAME
 from aisim.generator.api import generate_backend_artifacts, generate_from_request
@@ -26,6 +26,7 @@ from aisim.generator.context_parallel import (
     context_parallel_params,
     cp_strategy_for,
 )
+from aisim.generator.jinja_env import text_environment
 from aisim.generator.module_bridge import task_config_to_generator_config
 from aisim.generator.rendering.engine import render_backend_templates
 from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
@@ -44,7 +45,7 @@ def _flags(cli_args: str) -> list[str]:
 
 
 def _render_template(backend: str, name: str, **context) -> str:
-    env = Environment(loader=FileSystemLoader(str(_TEMPLATE_ROOT / backend)))
+    env = text_environment(loader=FileSystemLoader(str(_TEMPLATE_ROOT / backend)))
     return env.get_template(name).render(**context)
 
 

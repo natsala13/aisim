@@ -205,6 +205,19 @@ replicas keep their domain. A width a [regression or learned snapshot](../perf-m
 records as `"unknown"` must be one explicit value, and its recorded `deployment_limits` fix the
 role's KV capacity and cap its scheduler domains.
 
+Grouped FPM scheduler domains stay attached to each selected topology through
+sampling and deployment. Measured memory requires the recorded token and sequence
+limits. An explicit GPU memory fraction domain must include the recorded
+`gpu_memory_utilization`, which the selected topology uses. Declared resources
+permit choices within their bounds. For a declared window cache, search checks
+startup capacity at the largest allowed GPU memory fraction and retains smaller
+fitting chunks. When the memory fraction varies, search checks startup capacity
+again for each sampled fraction. For full-attention and state groups without a
+sliding window, startup capacity at a fixed context is independent of prefill
+chunk size. An unpinned P/D pair missing transfer evidence can be skipped while a
+valid aggregated branch remains available. Conflicting or corrupt evidence still
+fails validation, as does missing transfer evidence for a P/D-only search.
+
 <a id="optimizer-controls"></a>
 
 ## Optimizer Controls
@@ -238,7 +251,9 @@ without materializing the Cartesian product. Exhausting a finite space ends the 
 before `max_trials`; the summary says so.
 
 For `min_gpus`, both algorithms use this coverage order with the smallest legal GPU counts
-first; the Bayesian samplers do not otherwise favor small shapes. Once a candidate qualifies with
+first, including across prefill-interval and other conditional arms; a larger topology in one
+arm cannot hide a smaller legal preset in another. The Bayesian samplers do not otherwise
+favor small shapes. Once a candidate qualifies with
 `n` provisioned GPUs (including any encoder pool), backend/topology pairs whose topology alone
 needs more than `n` GPUs are not suggested or retried again, across every conditional arm of the
 branch, and the remaining budget revisits scheduler/workload knobs within that bound. Pairs
@@ -319,9 +334,12 @@ integers. Each role's KV-feasibility check uses its override, then shared
 `context_length`, then the resolved model maximum. Heterogeneous P/D workers
 and AFD companions use their own role's limit.
 
+An unpinned grouped search excludes incompatible prefill and decode pairs, such as workers that select different attention backends. Other compatible pairs or an aggregated deployment can still run. A capture whose own initialized settings contradict its selected deployment fails validation.
+
 Candidate serialization and generated worker payloads preserve explicit role
-or shared limits. When neither is set, the payload leaves `max_model_len`
-unset even though feasibility filtering used the model maximum. See
+or shared limits. When both are omitted, grouped FPM prefill and decode workers use the profile’s
+`context_length` for `max_model_len`, including when prefix caching is disabled. Other
+workers retain their runtime default where the payload omits the field. See
 [worker context limits](../replay/engine/workers.md#context-limits) for public
 configuration and synthetic workload validation.
 
@@ -344,6 +362,17 @@ A disaggregated entry contains `prefill` and `decode` shapes. Every pinned shape
 KV-feasible, supported by at least one selected backend, and accepted by the configured Replay
 runner. If every selected backend/topology pair is runner-incompatible, preflight raises
 `aisim.sweeper.RunnerIncompatibleError` with the rejected mode and backend names.
+
+## SDK: Prefill Intervals
+
+| SDK field | Default | Behavior |
+|---|---|---|
+| `search_space.agg_prefill_intervals` | Unset | Backend-specific interval domains for aggregated attention DP > 1. Requires `agg` in `deployment_mode` and a matching selected backend for every populated field. |
+
+`prefill_schedule_interval` requires vLLM in `search_space.backend`;
+`prefill_decode_interval` requires SGLang. Mixed-backend searches may specify
+either or both fields. Other backends and attention DP1 candidates keep their
+defaults. A setting that no selected backend or mode consumes is rejected.
 
 <a id="sampler-algorithm-override"></a>
 
@@ -386,7 +415,9 @@ Every resulting candidate records `kv_load_ratio`, the derived `concurrency`,
 `kv_load_capacity_tokens` and per-role `*_kv_capacity_tokens`. These token fields
 are absent for grouped caches, which instead record `kv_load_capacity_bytes`,
 `kv_load_request_cache_bytes`. Consumers must treat token-capacity fields as optional
-and use the byte-based fields for grouped layouts.
+and use the byte-based fields for grouped layouts. Grouped prefill sizing uses
+`isl` occupied tokens per request. Grouped decode and aggregated sizing use
+`isl + floor(osl / 2)`.
 
 ## `num_request_ratio` (synthetic length scales with the load)
 
@@ -471,6 +502,28 @@ An encoder pool may be searched over
 on the worker is exclusive with an encoder pool, so comparing the two takes
 separate runs.
 
+## MTP draft depth
+
+On the offline engine stack, `engine.speculation.depth.choices` searches MTP depth alongside parallelism and scheduler limits.
+Depth zero disables speculation. Each positive depth uses the first `depth` entries in the supplied conditional acceptance curve.
+For example, rates of 0.8 and 0.5 give 0.8 + 0.8 × 0.5 = 1.2 expected accepted drafts, or 2.2 emitted tokens including the bonus.
+
+```yaml
+engine:
+  speculation:
+    kind: mtp
+    depth: {choices: [0, 1, 2, 3]}
+    acceptance_rates: [0.8, 0.5, 0.25]
+    seed: 42
+```
+
+Each worker uses default timing and an explicit fixed KV pool. The saved prediction includes the selected depth, its acceptance probabilities, and the expected accepted drafts.
+For a vLLM hybrid state cache, the prediction compiler sizes state at each selected depth and parallel shape. Explicit recurrent state sizes reserve the selected number of speculative copies.
+With prefix caching and `prefill_checkpoint: true`, the candidate must fit the longest cold prompt, its first output token, and any checkpoint it requires.
+Use the saved prediction YAML for recommendations with a hybrid state cache, including those with depth zero. Deployment generation cannot express their hybrid cache settings.
+Host offload uses the usual vLLM connector rules. Set `disable_eagle_block_drop: true` for recurrent state with CPU offload.
+The GPU and host block counts are fixed inputs. Choose pool sizes that fit each deployment.
+
 <a id="removed-kvbm-fields"></a>
 
 ## Host Offload and Removed KVBM Fields
@@ -481,7 +534,7 @@ search fields. Those legacy fields have no adapter migration.
 The public `predict` and `recommend` commands support a separate native host-offload descriptor
 at `engine.workers.<role>.kv_cache.host_offload`. It sets the G2 `scope`, `num_host_blocks` and
 bandwidths as fixed values, not search dimensions. It requires vLLM and prefix caching; `predict`
-takes it with canonical MTP and no other speculation, `recommend` without speculation. For `recommend`, mode (`aggregated` or `disaggregated`)
+takes it with canonical MTP and no other speculation, `recommend` without speculation or with an MTP depth search. For `recommend`, mode (`aggregated` or `disaggregated`)
 and backend must be concrete; parallelism knobs, including `attention_data`, may be searched. When
 both prefill and decode use `scope: cluster_shared`, both roles must set `tensor` and `pipeline` to
 the same explicit integer (an omitted value is searched), their KV block geometry and pool fields

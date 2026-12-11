@@ -78,6 +78,46 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(json.loads((self.run / "receipts/aggregated.selection.json").read_text()), receipt)
         self.assertFalse(list(self.run.rglob("*.partial")))
 
+    def test_several_ranges_of_one_file_leave_out_the_rows_between_them(self):
+        kinds = ("decode", "decode", "prefill", "decode", "decode", "prefill", "decode", "decode")
+        lines = self.write_capture(kinds, compressed=True)
+        entry = self.selection[0]
+        self.selection = [{**entry, "first_line": 2, "last_line": 3}, {**entry, "first_line": 5, "last_line": 5},
+                          {**entry, "first_line": 7, "last_line": 8}]  # fmt: skip
+        self.save_selection()
+        receipt = prepare(self.run, "aggregated")
+        # Alternation runs over the selected rows only: decode rows 2, 5, 7, 8 and prefill row 3.
+        self.assertEqual((self.run / "selected/aggregated.train.jsonl").read_bytes(), lines[1] + lines[2] + lines[6])
+        self.assertEqual((self.run / "selected/aggregated.test.jsonl").read_bytes(), lines[4] + lines[7])
+        self.assertEqual(receipt["excluded"], {"outside_selected_ranges": 3})
+
+    def test_ranges_of_one_file_must_be_ordered_adjacent_and_inside_it(self):
+        self.write_capture(("decode",) * 6)
+        entry = self.selection[0]
+        other = self.run / "traces/other.jsonl"
+        other.write_text(json.dumps(record(100, kind="decode")) + "\n")
+        report = validate_capture([self.run / "traces"], expected_workers([expectation()]))
+        self.report_path.write_text(json.dumps(report))
+        between = {"path": "traces/other.jsonl", "sha256": file_hash(other), "first_line": 1, "last_line": 1}
+
+        def lines(first, last):
+            return {**entry, "first_line": first, "last_line": last}
+
+        cases = {
+            "line order": [lines(4, 5), lines(1, 2)],
+            "overlap": [lines(1, 3), lines(3, 5)],
+            "together": [lines(1, 2), between, lines(4, 5)],
+            "beyond the source": [lines(1, 2), lines(4, 7)],
+        }
+        for message, selection in cases.items():
+            with self.subTest(message):
+                self.selection = selection
+                self.save_selection()
+                with self.assertRaisesRegex(ValueError, message):
+                    prepare(self.run, "aggregated")
+                for partial in self.run.rglob("*.partial"):
+                    partial.unlink()
+
     def test_invalid_report_and_role_binding_are_rejected(self):
         self.write_capture()
         report = json.loads(self.report_path.read_text())
@@ -121,7 +161,7 @@ class NativeTrainingTests(unittest.TestCase):
         self.write_capture()
         self.selection.append(dict(self.selection[0]))
         self.save_selection()
-        with self.assertRaisesRegex(ValueError, "repeated"):
+        with self.assertRaisesRegex(ValueError, "must not overlap"):
             prepare(self.run, "aggregated")
         self.selection = [{**self.selection[0], "path": "../outside.jsonl"}]
         self.save_selection()

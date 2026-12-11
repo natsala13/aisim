@@ -13,7 +13,7 @@ SCRIPT = (
     Path(__file__).resolve().parents[5]
     / ".agents"
     / "skills"
-    / "aisim-cpu-overhead-collect"
+    / "aisim-onboard-cpu-overhead-collect"
     / "scripts"
     / "measure_unqueued.py"
 )

@@ -33,8 +33,7 @@ configurations offline, without bringing up a GPU serving cluster.
 [FPM Accuracy Overview](https://ai-dynamo.org/aisim/fpm-accuracy/) ·
 [AISim Data (FPM)](https://huggingface.co/datasets/ai-dynamo/aisim-data) ·
 [FPE Support Matrix](https://ai-dynamo.org/aisim/fpe-support-matrix/) ·
-[Feature Support Matrix](https://ai-dynamo.org/aisim/feature-support-matrix/) ·
-[Legacy AIC Support Matrix](https://ai-dynamo.org/aisim/support-matrix/)
+[Feature Support Matrix](https://ai-dynamo.org/aisim/feature-support-matrix/)
 
 AISim is the successor to the
 [AIConfigurator (AIC)](https://github.com/ai-dynamo/aiconfigurator)
@@ -91,14 +90,16 @@ limits. Choose when the data arrives:
 | Command | Effect |
 |---|---|
 | `aisim init` | In a terminal, ask whether to download now or on demand. Scripts and CI have no terminal and must pass one of the flags below. |
-| `aisim init --all` | Download the whole operation-latency database now, without asking. |
-| `aisim init --hardware h200_sxm` | Download one hardware platform now. |
+| `aisim init --all` | Download the whole operation-latency database now, without asking, and cache the Hugging Face configs of the [model manifest](docs/reference/cli.md#model-configs). |
+| `aisim init --hardware h200_sxm` | Download one hardware platform now, and cache the same model configs. |
+| `aisim data fetch --category model-config --model Qwen/Qwen3-32B` | Cache the config of one Hugging Face model (comma-separate several). |
 | `aisim data fetch --dry-run` | Show what would be downloaded, without downloading. |
 | `aisim data status` | Show the pin, cache path and size, saved choice and cached files. |
 | `aisim data clear` | Remove the cache and the saved choice. |
 
 For an offline or air-gapped host, prefetch once while connected, copy the cache
-directory, then run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. Roots you
+directory, then run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. The cache holds
+the operation data and the Hugging Face model configs. Roots you
 supply with `--systems-paths` or `AICONFIGURATOR_SYSTEMS_PATH` never download
 anything. The [CLI reference](docs/reference/cli.md#default-operation-data) lists
 every setting, and [Choose how data arrives](docs/reference/cli.md#init-status-clear)
@@ -111,7 +112,7 @@ AISim downloads from Hugging Face in two places, and a token helps in both:
 | Download | Why a token helps |
 |---|---|
 | Operation data and other datasets from `ai-dynamo/aisim-data` | Anonymous downloads are rate limited (HTTP 429). A first download without a token can stall for minutes. |
-| `config.json` (and quantization JSON) of a model AISim does not bundle | AISim fetches it from huggingface.co on first use. A gated model needs a token with access, and anonymous requests can be rate limited. |
+| `config.json` (and quantization JSON) of a model AISim does not bundle | A gated model needs a token whose account accepted the model's terms, and anonymous requests can be rate limited. |
 
 AISim uses the first token it finds and falls back to anonymous requests when there
 is none:
@@ -126,6 +127,16 @@ is none:
 `HF_TOKEN` or run `aisim init` in a terminal, which asks for the token with hidden
 input and saves it through Hugging Face's own login. AISim never writes the token to
 its own config, logs or output.
+
+**Models AISim does not bundle.** AISim reads their config from Hugging Face the first
+time a run needs it and keeps it in the data cache (`$AISIM_DATA_CACHE`, default
+`~/.cache/aisim/data/model-configs`). `main` is resolved to one commit that the cache
+records, so later runs and offline runs (`AISIM_DATA_OFFLINE=1`) use the same file.
+A rate limit (HTTP 429) is retried with backoff, honoring `Retry-After`; a gated model
+that your token cannot read is skipped with a warning by `aisim init`. Any failure other
+than "no such file" while reading the optional `hf_quant_config.json` stops the run
+rather than dropping the quantization metadata. See
+[Hugging Face model configs](docs/reference/cli.md#model-configs).
 
 ### Migrate an existing AISim environment
 
@@ -148,16 +159,13 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 
 ### With Dynamo
 
-Use the AISim 0.14 RC4 and matching Dynamo 1.7 RC wheels on Linux with Python
-3.12 in a fresh environment. Place the three wheels in `./wheels/`, or set
-`AISIM_RC_WHEELHOUSE` to their directory:
+In a fresh Linux environment with Python 3.12, install the published AISim
+and Dynamo wheels together so pip can select compatible releases.
 
 <!-- readme-check: dynamo-install -->
 ```bash
-python3 -m pip install \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/aisim-*.whl \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/ai_dynamo-*.whl \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/ai_dynamo_runtime-*.whl
+python3 -m pip install --extra-index-url https://pypi.nvidia.com \
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime aisim ai-dynamo
 python3 -m pip check
 aisim predict --help
 ```
@@ -255,7 +263,7 @@ For agentic trace replay, follow the [AgentX simulation quickstart](docs/replay/
 It includes a Weka workload, a complete eight-GPU prefill/decode configuration,
 KV cache warmup, and commands for running and inspecting the simulation.
 
-For self-collected silicon benchmarks, use the [AgentX collection skill](.agents/skills/aisim-agentx-collect/SKILL.md) to capture all eight serving-feature settings and their evidence before qualification.
+For self-collected silicon benchmarks, follow the [AgentX collection guide](.agents/skills/aisim-onboard-validate/references/agentx-collect.md) of the `aisim-onboard-validate` skill to capture all eight serving-feature settings and their evidence before qualification.
 
 ## Recommend a deployment
 
@@ -343,50 +351,28 @@ and `--format table|json`. See the [AISim CLI User Guide](docs/reference/cli.md)
 complete schema, traffic models, search domains, presets, outputs, and error
 contract.
 
-## AIConfigurator compatibility CLI
+## Migrate from the AIConfigurator CLI
 
-The `aisim` wheel preserves the established `aiconfigurator` command for
-workflows that have not yet moved to the unified CLI. AISim 0.13.0 keeps
-this compatibility surface, while new prediction and search integrations
-should start with `aisim predict` and `aisim recommend`.
+For serving prediction and configuration search, use `aisim predict` and
+`aisim recommend` in place of the legacy `aiconfigurator` command. The
+[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps supported
+workflows and inputs and identifies workflows without a unified replacement.
 
-Support queries default to the backend's current version slot. The example
-below currently reports `NO` for both modes because that slot lacks certification
-for this model; generating a starting configuration does not certify support.
-The displayed result and the expected output in `scripts/readme/readme_commands.json`
-track the current slot and certification data; update them together when that data changes.
+These AIC workflows have no `aisim` command:
 
-<!-- readme-check: legacy-cli -->
-```bash
-# Check whether a model/system combination is supported.
-aiconfigurator cli support \
-  --model-path Qwen/Qwen3-32B-FP8 \
-  --system h200_sxm
-
-# Generate a starting deployment configuration.
-aiconfigurator cli generate \
-  --model-path Qwen/Qwen3-32B-FP8 \
-  --total-gpus 8 \
-  --system h200_sxm
-```
-
-The compatibility CLI preserves six workflows:
-
-| Mode | Purpose |
+| AIC workflow | In AISim |
 |---|---|
-| `default` | Compare aggregated and disaggregated candidates and select a strong starting point |
-| `estimate` | Estimate one explicitly configured deployment |
-| `recommend` | Find the minimum GPU count and configuration for a load target and SLA |
-| `exp` | Run custom experiments from YAML |
-| `generate` | Generate deployment artifacts without a parameter sweep |
-| `support` | Check model and system coverage |
+| Deployment files (`generate`, `--save-dir`) | Use `aisim.generator.api.generate_naive_config` for a starting deployment without a sweep, or follow the [deployment-generation recipe](docs/sweeper/deployment-generation.md) for a selected recommendation. |
+| Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) | No unified equivalent. `aisim predict` simulates serving traffic. |
+| Support queries (`support`) | No unified support-query command. |
+| Named experiment files (`exp`) | No orchestration equivalent. Serving workflows may need several `aisim predict` or `aisim recommend` commands per experiment; expand context-parallel candidates into [pinned predictions](docs/aic-backward-compatibility/migration.md#context-parallelism). Static estimates, the fixed cached-token assumption, and support queries have no equivalent. |
 
-Read the [Legacy AIC CLI User Guide](docs/aic-backward-compatibility/cli.md) for
-command examples and the [package overview](python/aisim/README.md)
-for installation and current AISim workflows. The
-[AIC migration guide](docs/aic-backward-compatibility/migration.md)
-explains which AIC workflows map to `predict` or `recommend` and which ones
-must continue using the compatibility command for now.
+Static estimates, the fixed cached-token assumption, and support queries have
+no CLI replacement. The Python SDK still exposes fixed-batch prefill and
+decode diagnostics through the
+[static phase diagnostics API](docs/perf-model/api/python.md#static-phase-diagnostics).
+Only prefill diagnostics accept a nonzero cached-prefix length; decode
+diagnostics require `prefix=0`.
 
 ## AIConfigurator repository transition
 
@@ -396,11 +382,10 @@ artifacts and then be archived. AISim is the canonical home for ongoing
 development, releases, issues, and pull requests; open all new issues and pull
 requests in this repository.
 
-The `aiconfigurator` compatibility command remains available from the
-`aisim` wheel through 0.13.0. It is targeted for removal in AISim 0.14.0,
-after every remaining AIC workflow has a verified replacement in the unified
-`aisim` CLI. Until then, use the compatibility command for the workflows
-identified in the migration guide.
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
+it, the `aisim` wheel installs no `aiconfigurator` command; the
+[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps each
+AIC workflow to its replacement and lists the workflows that have none.
 
 ## Experimental status and validation boundary
 
@@ -426,7 +411,7 @@ APIs:
 - [AIC-compatible modeled-power contract (semantics only)](docs/perf-model/power.md)
 - [Replay SDK and artifact contract](crates/core/src/replay/README.md)
 - [Sweeper SDK](docs/sweeper/README.md)
-- [Legacy CLI reference](docs/aic-backward-compatibility/cli.md)
+- [Deployment generator API](docs/sweeper/deployment-generation.md)
 
 ### Whole-forward FPM data
 
@@ -475,27 +460,6 @@ CI refreshes the complete matrix from the staged nightly wheel at its source
 SHA. Qualification gates the later GitLab security handoff, not initial
 Artifactory staging.
 
-### AIC CLI support matrix
-
-The compatibility support matrix covers AIC command-based aggregated and
-disaggregated workflows by model, system, backend, and backend version:
-
-- [Interactive legacy AIC support matrix](https://ai-dynamo.org/aisim/support-matrix/)
-- [AIC support-matrix data](python/aisim/src/aisim_core/systems/support_matrix/)
-- [Curated model roster](docs/aic-backward-compatibility/support-matrix.md)
-
-Check one exact cell from the installed package with (this cell currently reports
-`NO`; exit status zero means the support query completed, not that it is supported):
-
-<!-- readme-check: support-negative -->
-```bash
-aiconfigurator cli support \
-  --model-path Qwen/Qwen3-32B-FP8 \
-  --system h200_sxm \
-  --backend vllm \
-  --backend-version 0.14.0
-```
-
 ### E2E accuracy overview
 
 The published [E2E Accuracy Overview](https://ai-dynamo.org/aisim/e2e-accuracy/)
@@ -504,8 +468,7 @@ matched measured-silicon operating points. It is evidence for the measured
 configurations, not a universal support contract.
 
 Forward-pass accuracy is tracked separately; see the
-[prediction regression and accuracy design](docs/ci/accuracy.md#prediction-regression-gate)
-and the current [silicon anchor set](python/aisim/tools/accuracy_tracking/silicon_refs.csv).
+[FPM accuracy tracking](docs/ci/accuracy.md#fpm-accuracy).
 
 ## Release artifacts and compatibility
 
@@ -522,7 +485,7 @@ This repository produces exactly two release artifacts:
 2. `aisim-core` Rust crate — the native estimator and simulation core for
    Rust consumers.
 
-It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The legacy `aiconfigurator` executable remains available; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
+It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The wheel installs no `aiconfigurator` executable; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
 
 `aisim` is the canonical command. The `aisimulate` executable and Python imports remain compatibility aliases for `aisim` and `aisim_core`; both names share the same entrypoint, module objects, classes, caches, and resources. The former checkout path `python/aisimulate` is a symlink to `python/aisim`. Rust consumers use `aisim-core` and `aisim_core`; existing Rust source can retain `use aisimulate_core` by naming its Cargo dependency `aisimulate-core = { package = "aisim-core", version = "..." }`.
 
@@ -559,7 +522,7 @@ python -m pip check
 
 After pulling native Rust changes, rebuild the editable installation with
 `uv pip install --reinstall-package aisim -e ./python/aisim`.
-Run the command in the environment that owns your `aiconfigurator` executable.
+Run the command in the environment that owns your `aisim` executable.
 
 Current performance profiles are checked-in Parquet files, so normal builds
 and usage do not require Git LFS. Install Git LFS and run `git lfs pull` only

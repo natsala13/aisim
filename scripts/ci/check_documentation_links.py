@@ -31,8 +31,6 @@ DOC_ROOTS = (
     "skills/",
     ".agents/skills/",
     ".claude/skills/",
-    "python/aisim/.agents/skills/",
-    "python/aisim/.claude/skills/",
     "python/aisim/.claude/rules/",
 )
 

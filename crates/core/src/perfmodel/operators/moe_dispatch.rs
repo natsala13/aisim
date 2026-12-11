@@ -3,7 +3,7 @@
 
 //! MoE dispatch / combine operator.
 //!
-//! Mirrors `aisim.sdk.operations.moe.MoEDispatch`. The dispatch
+//! Mirrors `aisim_core.sdk.operations.moe.MoEDispatch`. The dispatch
 //! operation moves tokens between attention ranks and expert ranks before and
 //! after the MoE GEMMs. It has backend-specific paths:
 //!
@@ -59,8 +59,8 @@ pub struct MoEDispatchOp {
     pub attention_dp_size: u32,
     pub pre_dispatch: bool,
     /// True when the model composes its attention-output all-reduce
-    /// explicitly; the vLLM pre-dispatch proxy AR is then not charged
-    /// (mirrors Python `MoEDispatch._attn_ar_modeled`).
+    /// explicitly; the vLLM and plain-TP SGLang pre-dispatch proxy AR is
+    /// then not charged (mirrors Python `MoEDispatch._attn_ar_modeled`).
     #[serde(default)]
     pub attn_ar_modeled: bool,
     pub backend: BackendKind,
@@ -162,6 +162,8 @@ impl MoEDispatchOp {
                 //      if combined_tp_dp: nccl(attn_tp, "reduce_scatter", volume)
                 //                       + nccl(num_gpus, "all_gather", volume*dp)
                 //      elif tp > 1:       custom_allreduce(num_gpus, volume)
+                //                         (0 when attn_ar_modeled, as for vllm;
+                //                          the combine is not gated)
                 //      elif dp > 1:       nccl(num_gpus, "all_gather", volume*dp)
                 //      else:              0
                 //  * sglang non-deepep combine (:1072-1098): mirrors pre but swaps
@@ -266,10 +268,18 @@ impl MoEDispatchOp {
                                 );
                                 ar.query(db, num_tokens)?.latency_ms
                             }
+                        } else if attn_tp > 1 && pre && self.attn_ar_modeled {
+                            // Plain TP: the pre AR only stands in for the attention AR.
+                            0.0
                         } else if attn_tp > 1 {
                             let ar =
                                 CustomAllReduceOp::new(&self.name, 1.0, self.hidden_size, num_gpus);
-                            ar.query(db, num_tokens)?.latency_ms
+                            let result = ar.query(db, num_tokens)?;
+                            // Pure TP dispatch consists of this one collective.
+                            if db.database_mode == DatabaseMode::SolFull {
+                                return Ok(result.scaled(self.scale_factor));
+                            }
+                            result.latency_ms
                         } else if attn_dp > 1 {
                             let op_name = if pre { "all_gather" } else { "reduce_scatter" };
                             let nccl = NcclOp::new(
@@ -748,6 +758,31 @@ mod tests {
         op
     }
 
+    #[test]
+    fn pure_tp_dispatch_preserves_the_scaled_collective_roofline() {
+        let db = b200_sglang_db().sol_full_view();
+        let mut dispatch = cp_dispatch(false, false);
+        dispatch.attn_cp_size = 1;
+        dispatch.moe_tp_size = 8;
+        dispatch.moe_ep_size = 1;
+        dispatch.scale_factor = 3.0;
+        // B200 intra-node bandwidth is 900 GB/s per rank. Each half-precision
+        // message crosses seven of eight ring segments in each of two passes.
+        let bytes_per_rank = 64 * 7168 * 2 * 2 * 7 / 8;
+        let expected_ms = 3.0 * f64::from(bytes_per_rank) / 900e9 * 1000.0;
+        for pre in [true, false] {
+            dispatch.pre_dispatch = pre;
+            let result = dispatch.query(&db, 64).unwrap();
+            assert!(
+                (result.latency_ms - expected_ms).abs() < 1e-12,
+                "{result:?}"
+            );
+            assert_eq!(result.source, Source::Sol);
+            assert_eq!(result.sol, Some(SolComponents::new(0.0, 0.0)));
+            assert_eq!(result.energy_wms, 0.0);
+        }
+    }
+
     /// Decode combine under CP mirrors Python moe.py:1324-1330: each rank holds
     /// its owned experts' partial outputs for all (replicated) tokens, combined
     /// via `custom_allreduce(half, num_gpus, num_tokens * hidden)`. It must NOT
@@ -781,6 +816,44 @@ mod tests {
             .query(&db, num_tokens)
             .expect("decode pre query");
         assert_eq!(pre.latency_ms, 0.0, "decode pre-dispatch under CP is local");
+    }
+
+    /// sglang plain TP: `attn_ar_modeled` zeroes the pre-dispatch AR only;
+    /// the combine and the unflagged pre AR keep the all-reduce price.
+    #[test]
+    fn sglang_tp_pre_dispatch_honors_attn_ar_modeled() {
+        let db = b200_sglang_db();
+        let num_tokens = 64;
+        let latency = |pre_dispatch: bool, attn_ar_modeled: bool| {
+            let mut op = MoEDispatchOp::new(
+                "moe_dispatch",
+                7168,
+                8,
+                256,
+                8, // moe_tp
+                1, // moe_expert_compute
+                1, // attention_dp
+                pre_dispatch,
+                BackendKind::Sglang,
+                DispatchFlavor::CustomAllReduce,
+            );
+            op.attn_ar_modeled = attn_ar_modeled;
+            op.query(&db, num_tokens).expect("query").latency_ms
+        };
+        let reference = CustomAllReduceOp::new("moe_dispatch", 1.0, 7168, 8)
+            .query(&db, num_tokens)
+            .expect("allreduce reference query")
+            .latency_ms;
+        assert!(reference > 0.0, "reference all-reduce must be priced");
+
+        assert_eq!(latency(true, true), 0.0, "attention AR re-charged");
+        for (pre_dispatch, attn_ar_modeled) in [(true, false), (false, true), (false, false)] {
+            let got = latency(pre_dispatch, attn_ar_modeled);
+            assert!(
+                (got - reference).abs() < 1e-12,
+                "pre={pre_dispatch} modeled={attn_ar_modeled}: {got} != all-reduce {reference}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------

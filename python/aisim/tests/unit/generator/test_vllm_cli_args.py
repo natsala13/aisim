@@ -6,7 +6,9 @@ import shlex
 from pathlib import Path
 
 import pytest
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+
+from aisim.generator.jinja_env import text_environment
 
 pytestmark = pytest.mark.unit
 
@@ -27,7 +29,7 @@ _SPECULATIVE_TEMPLATES = [
 @pytest.mark.parametrize("template_name", _SPECULATIVE_TEMPLATES)
 @pytest.mark.parametrize("nextn", [0, 1, 3])
 def test_vllm_cli_template_preserves_speculative_config(template_name, nextn):
-    env = Environment(loader=FileSystemLoader(str(_TEMPLATE_DIR)), trim_blocks=True, lstrip_blocks=True)
+    env = text_environment(loader=FileSystemLoader(str(_TEMPLATE_DIR)), trim_blocks=True, lstrip_blocks=True)
     speculative = {"method": "mtp", "num_speculative_tokens": nextn} if nextn else {}
     args = shlex.split(
         env.get_template(template_name).render(

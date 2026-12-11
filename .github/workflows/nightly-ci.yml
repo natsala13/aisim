@@ -311,7 +311,7 @@ jobs:
           ref: ${{ needs.changes-guard.outputs.target-sha }}
           path: source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Check Python dependency licenses
@@ -325,7 +325,7 @@ jobs:
             --python "${RUNNER_TEMP}/venv-licenses/bin/python" \
             --inventory "${RUNNER_TEMP}/python-inventory/${MATRIX_ARCH}-${PYTHON_SERIES}.csv"
       - name: Preserve the dependency inventory as data
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-python-inventory-${{ matrix.arch }}-${{ matrix.python-version }}
           path: ${{ runner.temp }}/python-inventory/*.csv
@@ -547,7 +547,7 @@ jobs:
             --root . "${inventory_args[@]}" --wheel "${DIST_DIR}"/*.whl \
             --output-dir "${RUNNER_TEMP}/bundled-configs-nightly"
       - name: Preserve wheel configuration inventory
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundled-configs-nightly-${{ matrix.arch }}
           # Reports are root files; extracted payloads live in files/.
@@ -656,7 +656,7 @@ jobs:
         run: cargo metadata --locked --format-version 1 > "${RUNNER_TEMP}/cargo-metadata.json"
       - name: Preserve crate inventory for compliance evidence
         if: matrix.arch == 'amd64'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-crate-inventory
           path: ${{ runner.temp }}/cargo-metadata.json
@@ -787,6 +787,9 @@ jobs:
           cat > "${TOOLS_DIR}/smoke_asserts.py" <<'EOF'
           import importlib.metadata as metadata
           import os
+          import subprocess
+          import sys
+          from pathlib import Path
 
           import aisim
           import aisim_core
@@ -801,6 +804,13 @@ jobs:
           installed = {dist.metadata["Name"].lower() for dist in metadata.distributions()}
           forbidden = {"aisim-core", "aisimulate-core", "aiconfigurator", "aiconfigurator-core"}
           assert installed.isdisjoint(forbidden), installed & forbidden
+          # Historical wheels declare this command. Missing or broken wrappers
+          # must fail, while current wheels do not require a legacy command.
+          if any(
+              entry.group == "console_scripts" and entry.name == "aiconfigurator"
+              for entry in metadata.distribution(os.environ["WHEEL_PACKAGE"]).entry_points
+          ):
+              subprocess.run([str(Path(sys.executable).with_name("aiconfigurator")), "version"], check=True)
           EOF
           for series in ${PYTHON_SERIES_LIST}; do
             venv="${TOOLS_DIR}/venv-smoke-${series}"
@@ -809,7 +819,6 @@ jobs:
             uv pip check --python "${venv}/bin/python"
             "${venv}/bin/python" "${TOOLS_DIR}/smoke_asserts.py"
             "${venv}/bin/aisim" --help
-            "${venv}/bin/aiconfigurator" version
             echo "smoke OK on Python ${series}"
           done
 
@@ -862,7 +871,7 @@ jobs:
       # of failing on a duplicate (or, across a UTC midnight, leaving two
       # "license" artifacts that would abort the OSRB attach's auto-select).
       - name: Upload license compliance artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: license-artifacts
           path: |

@@ -6,7 +6,7 @@
 import json
 import logging
 import re
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 
@@ -299,8 +299,8 @@ class TestEstimateModelWeightBytes:
         mock_load_config.assert_called_once_with("EleutherAI/pythia-70m")
 
     def test_remote_sidecar_and_root_are_reused_across_generations(self):
-        from aisim.sdk.memory import NaiveKVCacheEstimator
         from aisim_core.sdk import utils
+        from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
         root = {
             "architectures": ["LlavaForConditionalGeneration"],
@@ -322,8 +322,11 @@ class TestEstimateModelWeightBytes:
             ).weight_bytes()
             assert first == expected
             assert _estimate_model_weight_bytes("test/remote-sidecar", backend_version="0.32.0") == first
-            config_read.assert_called_once_with("test/remote-sidecar")
-            sidecar_read.assert_called_once_with("test/remote-sidecar", "hf_quant_config.json", raise_on_404=False)
+            # One model-file session keeps both reads on the same commit.
+            config_read.assert_called_once_with("test/remote-sidecar", files=ANY)
+            sidecar_read.assert_called_once_with(
+                "test/remote-sidecar", "hf_quant_config.json", raise_on_404=False, files=ANY
+            )
 
     @patch(
         "aisim.generator.naive._get_system_config",
@@ -576,7 +579,7 @@ def test_frozen_model_config_renders_without_model_resolution(monkeypatch):
     def _boom(*_a, **_k):
         raise AssertionError("model resolution must not run when model_config is provided")
 
-    monkeypatch.setattr("aisim.sdk.utils.get_model_config_from_model_path", _boom)
+    monkeypatch.setattr("aisim_core.sdk.utils.get_model_config_from_model_path", _boom)
     frozen = {
         "layers": 4,
         "hidden_size": 128,

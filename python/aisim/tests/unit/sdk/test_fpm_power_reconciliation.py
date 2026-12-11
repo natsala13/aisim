@@ -8,30 +8,26 @@ schema-6/7/8 pair from the documented ``aic_fpm_forward_perf`` schema and
 checks that the public outputs agree with the per-operation energy and
 latency the engine returned:
 
-- the legacy static path publishes ``power_w = sum(energy) / sum(latency)``
-  at full coverage, and disaggregated sweep rows weight each worker's watts
-  by its time;
+- the static path publishes ``power_w = sum(energy) / sum(latency)`` at full
+  coverage;
 - latency-only (v7, all-null v8) pairs publish ``None`` with latency unchanged;
 - unpowered low-KV decode rows (D2/D8) reduce coverage by the latency of
   the queries that touch them;
-- a draft-scheme static ``cli estimate`` withholds watts at full coverage;
+- static and aggregate draft-scheme runs withhold watts even when coverage passes the gate;
 - Replay and unified ``aisim predict``/``recommend`` publish schema-8 FPM
   power for one attention-DP rank and for several, while a fitted
-  regression role restored from a snapshot remains latency-only;
-- aggregate ``cli exp`` sweeps publish watts only at 0.9 coverage, with
-  mixed-step energy retained, withhold them under a draft scheme, and
-  keep v7 latency.
+  regression role restored from a snapshot remains latency-only.
 
 The SDK publication gates are tested in ``test_fpm_forward.py``
 (``TestFPMPowerPublication``, ``TestFPMStaticPowerCoverage``); this module
-reaches them through the public legacy and unified entry points.
+reaches them from public inputs: static runs configured by name, and the
+unified entry points.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import warnings
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -39,7 +35,6 @@ import pytest
 import yaml
 
 from aisim.main import main
-from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS
 
 from . import test_fpm_forward
 from .test_fpm_forward import (
@@ -50,7 +45,6 @@ from .test_fpm_forward import (
     _full_power,
     _power_rows,
     _qwen_fpm,
-    _row,
     _run_static,
     _trajectory_rows,
     _write_pair,
@@ -102,25 +96,30 @@ def _static(model, database, mode: str = "static", *, isl: int = _ISL, osl: int 
     return _run_static(model, database, mode=mode, isl=isl, osl=osl)
 
 
-def _cli_static(database, **overrides):
-    """``aiconfigurator cli estimate --estimate-mode static`` on ``database``'s root."""
-    from aisim.legacy_cli.api import cli_estimate
+def _static_by_name(database, *, osl: int = _OSL, speculation=None):
+    """A static run that a caller configures by name, on ``database``'s systems root.
 
-    kwargs = {
-        "mode": "static",
-        "backend_name": BACKEND,
-        "backend_version": _POWER_VERSION,
-        "systems_paths": database.systems_root,
-        "forward_model": "fpm",
-        "isl": _ISL,
-        "osl": _OSL,
-        "batch_size": 2,
-        "gemm_quant_mode": "bfloat16",
-        "kvcache_quant_mode": "bfloat16",
-        "stride": _STRIDE,
-        **overrides,
-    }
-    return cli_estimate("Qwen/Qwen3-0.6B", SYSTEM, **kwargs)
+    ``_static`` runs the model and the database that a test built. This run names the
+    model, the system and the backend, gives quantization strings and the root, and
+    loads the model and the database from them.
+    """
+    from aisim_core.sdk.config import RuntimeConfig
+
+    from .estimate_support import core_worker
+
+    model, named_database, backend = core_worker(
+        "Qwen/Qwen3-0.6B",
+        SYSTEM,
+        BACKEND,
+        _POWER_VERSION,
+        forward_model="fpm",
+        gemm_quant_mode="bfloat16",
+        kvcache_quant_mode="bfloat16",
+        speculation=speculation,
+        systems_paths=database.systems_root,
+    )
+    runtime = RuntimeConfig(batch_size=2, isl=_ISL, osl=osl)
+    return backend.run_static(model, named_database, runtime, "static", _STRIDE)
 
 
 def _energy_and_latency(summary) -> tuple[float, float]:
@@ -156,8 +155,8 @@ def test_static_watts_equal_operation_energy_over_latency(fpm_power_root):
     assert summary.get_e2e_power_avg() == pytest.approx(expected)
     assert summary.get_context_power_avg() == pytest.approx(_PREFILL_W)
     assert summary.get_generation_power_avg() == pytest.approx(202_800.0 / 424.0)
-    # The public legacy CLI publishes the same value.
-    assert _cli_static(database).power_w == pytest.approx(expected)
+    # The same run configured by name publishes the same value.
+    assert _static_by_name(database).get_result_dict()["power_w"] == pytest.approx(expected)
 
 
 def test_static_coverage_binding_and_adapter_scale_only_powered_query_latencies(fpm_power_root):
@@ -167,7 +166,7 @@ def test_static_coverage_binding_and_adapter_scale_only_powered_query_latencies(
     All three fold into one positive-energy entry, so coverage must be
     counted before that fold: 32 * 7 + 8 = 232 ms of 424 decode ms.
     """
-    from aisim.sdk.config import RuntimeConfig
+    from aisim_core.sdk.config import RuntimeConfig
     from aisim_core.sdk.rust_engine_step import (
         _cached_engine_handle,
         _static_engine_kwargs,
@@ -207,25 +206,83 @@ def test_static_coverage_binding_and_adapter_scale_only_powered_query_latencies(
 
 
 def test_draft_scheme_static_cli_estimate_withholds_watts_at_full_coverage(fpm_power_root):
-    """Step 5b through the public legacy route, where coverage alone would publish watts.
+    """Step 5b for a run configured by name, where coverage alone would publish watts.
 
-    The aggregate sweeps below withhold for the aggregate rule (D10) first, so
-    only a static or disaggregated route can show the draft-scheme rule.
+    Aggregate runs also exercise the draft-scheme gate, as covered below.
     """
+    from aisim_core.sdk.speculation import SpeculationConfig
+
     rows = _power_rows(_qwen_fpm())
     rows[1]["batch_size"] = 8  # two requests verify four queries each
     database = fpm_power_root(_qwen_fpm(), _full_power, rows=rows)
+    speculation = SpeculationConfig(
+        kind=_EAGLE3["method"], params=_EAGLE3["params"], draft_config=_EAGLE3["draft_config"]
+    )
     with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
-        estimate = _cli_static(database, osl=2, speculative=_EAGLE3)
+        summary = _static_by_name(database, osl=2, speculation=speculation)
 
-    assert estimate.raw["power_coverage"] >= 0.9
-    energy = {**estimate.summary.get_context_energy_wms_dict(), **estimate.summary.get_generation_energy_wms_dict()}
+    assert summary.get_power_data_coverage() >= 0.9
+    energy = {**summary.get_context_energy_wms_dict(), **summary.get_generation_energy_wms_dict()}
     assert any(name.startswith("draft_") and value > 0 for name, value in energy.items())
     assert energy["fpm_forward_prefill"] == pytest.approx(40.0 * 300.0)
     assert energy["fpm_forward_decode"] == pytest.approx(6.0 * 450.0)
-    assert estimate.power_w is None
-    assert estimate.raw["power_w"] is None
-    assert estimate.ttft > 0 and estimate.tpot > 0
+    result = summary.get_result_dict()
+    assert result["power_w"] is None
+    assert result["ttft"] > 0 and result["tpot"] > 0
+
+
+def test_aggregate_draft_scheme_withholds_watts_above_coverage_gate(fpm_power_root):
+    """A powered target publishes 450 W; adding EAGLE-3 withholds watts despite sufficient coverage."""
+    from aisim_core.sdk.backends.factory import get_backend
+    from aisim_core.sdk.config import RuntimeConfig
+    from aisim_core.sdk.speculation import SpeculationConfig
+
+    plain = _qwen_fpm()
+    rows = _agg_rows(plain)
+    decode = next(row for row in rows if row["workload_kind"] == "decode")
+    # Extend the target grid to cover ordinary decode and one- or
+    # two-request EAGLE-3 batches (four verification tokens per request).
+    rows += [
+        dict(
+            decode,
+            cell_id=f"fpm-aggregate-draft-{batch}-{kv}",
+            batch_size=batch,
+            total_kv_read_tokens=kv,
+            latency_ms=5.0 + kv / 1024,
+        )
+        for batch in (4, 8)
+        for kv in (2, 512, 1024, 2048, 4096)
+    ]
+    database = fpm_power_root(plain, lambda row: 450.0, rows=rows)
+    speculation = SpeculationConfig(
+        kind=_EAGLE3["method"], params=_EAGLE3["params"], draft_config=_EAGLE3["draft_config"]
+    )
+    with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
+        draft = _qwen_fpm(speculation=speculation)
+
+    def run(model):
+        # The deleted sweep's selected row used batch 1. Its EAGLE-3
+        # coverage clears 0.9, isolating the draft gate from the coverage gate.
+        runtime = RuntimeConfig(batch_size=1, beam_width=1, isl=512, osl=64)
+        return get_backend(BACKEND).run_agg(model, database, runtime, ctx_tokens=512)
+
+    published = run(plain)
+    assert published.get_power_data_coverage() == pytest.approx(1.0)
+    assert published.get_result_dict()["power_w"] == pytest.approx(450.0)
+    assert published.get_e2e_power_avg() == pytest.approx(450.0)
+
+    withheld = run(draft)
+    assert 0.9 <= withheld.get_power_data_coverage() < 1.0
+    assert withheld.has_sufficient_power_data()
+    assert any(
+        name.startswith("draft_") and energy > 0
+        for group in withheld.get_aggregate_energy_breakdown().values()
+        for name, energy in group.per_op_energy_wms.items()
+    )
+    assert withheld.get_result_dict()["power_w"] is None
+    assert withheld.get_e2e_power_avg() is None
+    assert withheld.get_result_dict()["ttft"] > 0
+    assert withheld.get_result_dict()["tpot"] > 0
 
 
 def _rewrite_as_schema(database, rows: list[dict], schema_version: int) -> None:
@@ -245,7 +302,7 @@ def _rewrite_as_schema(database, rows: list[dict], schema_version: int) -> None:
 
 @pytest.mark.parametrize("schema", ["v7", "v8_all_null"])
 def test_latency_only_pair_publishes_null_power_with_bit_identical_latency(fpm_power_root, schema):
-    """v7 and all-null v8 pairs (v6 is in ``TestFPMPowerPublication``) through the public CLI."""
+    """v7 and all-null v8 pairs (v6 is in ``TestFPMPowerPublication``), also for a run configured by name."""
     model = _qwen_fpm()
     rows, power_w = _decode_pair(model, _EXACT)
     powered = _static(model, fpm_power_root(model, power_w, rows=rows))
@@ -267,9 +324,9 @@ def test_latency_only_pair_publishes_null_power_with_bit_identical_latency(fpm_p
         assert getattr(summary, getter)() == getattr(powered, getter)()
     for key in ("ttft", "tpot", "seq/s", "tokens/s/gpu"):
         assert result[key] == powered.get_result_dict()[key], key
-    estimate = _cli_static(database)
-    assert (estimate.power_w, estimate.raw["power_coverage"]) == (None, 0.0)
-    assert (estimate.ttft, estimate.tpot) == (result["ttft"], result["tpot"])
+    named = _static_by_name(database)
+    assert (named.get_result_dict()["power_w"], named.get_power_data_coverage()) == (None, 0.0)
+    assert (named.get_result_dict()["ttft"], named.get_result_dict()["tpot"]) == (result["ttft"], result["tpot"])
 
 
 # D2/D8: decode windows that would drift more than 10% of their KV read keep
@@ -310,7 +367,7 @@ def test_low_kv_unpowered_rows_reduce_coverage_by_their_query_latency(fpm_power_
 
     ``TestFPMStaticPowerCoverage`` uses exact anchors; here queries
     interpolate next to unpowered low-KV rows and the gate is also read
-    through the public ``cli_estimate``. The decode steps query total KV
+    from a run configured by name. The decode steps query total KV
     1026, 1090 and 1154. 1026 lies between
     the unpowered 1000 row and the powered 1060 row, so its interpolation
     touches an unpowered row and the query is uncovered. 1090 (1060-1120)
@@ -339,12 +396,13 @@ def test_low_kv_unpowered_rows_reduce_coverage_by_their_query_latency(fpm_power_
     assert summary.get_result_dict()["power_w"] is None
     assert summary.get_generation_power_avg() is None
     assert summary.get_generation_energy_wms_dict()["fpm_forward_decode"] > 0
-    # Legacy CLI gate: latency still shown, power unavailable with the true coverage.
-    estimate = _cli_static(database)
-    assert estimate.power_w is None
-    assert estimate.raw["power_coverage"] == pytest.approx(coverage)
-    assert estimate.ttft == summary.get_result_dict()["ttft"]
-    assert estimate.tpot == summary.get_result_dict()["tpot"]
+    # The same run configured by name: latency kept, watts withheld with the true coverage.
+    named = _static_by_name(database)
+    assert named.get_result_dict()["power_w"] is None
+    assert not named.has_sufficient_power_data()
+    assert named.get_power_data_coverage() == pytest.approx(coverage)
+    assert named.get_result_dict()["ttft"] == summary.get_result_dict()["ttft"]
+    assert named.get_result_dict()["tpot"] == summary.get_result_dict()["tpot"]
 
 
 # ---------------------------------------------------------------------------
@@ -512,175 +570,3 @@ def test_replay_of_restored_regression_role_keeps_power_unsupported(tmp_path):
     assert report["power_w"] is None
     assert report["power_coverage"] is None
     _assert_replay_power_unsupported(report["power_diagnostics"])
-
-
-# ---------------------------------------------------------------------------
-# End-to-end legacy sweeps (`aiconfigurator cli exp`)
-# ---------------------------------------------------------------------------
-
-
-def _sweep_rows(model, batches) -> list[dict]:
-    """The ``_agg_rows`` grid, extended to every decode batch a sweep can query."""
-    identity = dict(zip(_CELL_MATCH_COLUMNS, model.context_ops[0]._match_identity, strict=True))
-    rows = _agg_rows(model)
-    rows += [
-        dict(
-            _row("decode", batch, 0, kv, 5.0 + kv / 1024, model_path=model.model_path, identity=identity),
-            backend_version=_POWER_VERSION,
-            cell_id=f"fpm-sweep-{batch}-{kv}",
-        )
-        for batch in batches
-        for kv in (2, 512, 1024, 2048, 4096)
-        if batch > 2
-    ]
-    return rows
-
-
-def _experiment(serving_mode: str, **overrides) -> dict:
-    """One `cli exp` experiment for Qwen3-0.6B on the synthetic pair, bf16, tp 1."""
-    identity = {
-        "model_path": "Qwen/Qwen3-0.6B",
-        "system_name": SYSTEM,
-        "backend_name": BACKEND,
-        "backend_version": _POWER_VERSION,
-        "gemm_quant_mode": "bfloat16",
-        "kvcache_quant_mode": "bfloat16",
-    }
-    if serving_mode == "disagg":
-        identity = {f"{role}_{key}": value for role in ("prefill", "decode") for key, value in identity.items()}
-    return {
-        "serving_mode": serving_mode,
-        **identity,
-        "total_gpus": 1 if serving_mode == "agg" else 2,
-        "isl": 512,
-        "osl": 64,
-        "ttft": 5000,
-        "tpot": 200,
-        "forward_model": "fpm",
-        **overrides,
-    }
-
-
-def _sweep(tmp_path: Path, name: str, database, experiment: dict):
-    """Run ``cli_exp`` against ``database``'s systems root and save its report."""
-    from aisim.legacy_cli.api import cli_exp
-    from aisim.sdk.perf_database import get_systems_paths, set_systems_paths
-
-    previous = get_systems_paths()
-    set_systems_paths(database.systems_root)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FutureWarning)  # hybrid FPM/OP deprecation
-            result = cli_exp(config={"fpm": experiment}, save_dir=str(tmp_path / name))
-    finally:
-        set_systems_paths(previous)
-    [saved] = (tmp_path / name).rglob("fpm")
-    return result, saved
-
-
-@pytest.mark.parametrize("scheme", ["plain", "eagle3"])
-def test_legacy_aggregate_sweep_gates_fpm_power_and_keeps_v7_latency(fpm_power_root, tmp_path, monkeypatch, scheme):
-    """Aggregate FPM sweeps gate watts on coverage; a draft scheme withholds them.
-
-    Every anchor carries 450 W, so pure and mixed components have E = 450 * L
-    and a plain aggregated row publishes 450 W at complete coverage.
-    A draft-scheme (``eagle3``) sweep
-    withholds every row and keeps its v7 latency; step 5b is also pinned by
-    ``test_draft_scheme_static_cli_estimate_withholds_watts_at_full_coverage``
-    and, at the SDK level, by ``TestFPMPowerPublication``.
-    """
-    import pandas as pd
-
-    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
-    # The synthetic plain bs=1 candidate has TPOT about 5.53 ms;
-    # bs>=2 starts at 6.77 ms. Keep the same selected best configuration.
-    # Both EAGLE-3 candidates also meet this SLA, but must withhold watts.
-    experiment = _experiment("agg", tpot=6.0)
-    if scheme == "eagle3":
-        experiment["speculative"] = _EAGLE3
-    model = _qwen_fpm()
-    rows = _sweep_rows(model, batches=(4, 8))
-    powered, powered_dir = _sweep(tmp_path, "v8", fpm_power_root(model, lambda row: 450.0, rows=rows), experiment)
-    latency_only = fpm_power_root(model, None, rows=rows)
-    _rewrite_as_schema(latency_only, rows, 7)
-    v7, _ = _sweep(tmp_path, "v7", latency_only, experiment)
-    assert (powered.tasks["fpm"]._speculation_config is not None) is (scheme == "eagle3")
-
-    def check_watts(watts, label):
-        if scheme == "eagle3":
-            assert watts.isna().all(), label
-            return
-        published = watts.dropna()
-        assert not published.empty, label
-        assert len(published) == len(watts), label
-        assert published.tolist() == pytest.approx([450.0] * len(published)), label
-
-    pareto = powered.pareto_fronts["fpm"]
-    for frames in (powered.pareto_fronts, powered.best_configs):
-        assert not frames["fpm"].empty
-    check_watts(pareto["power_w"], "pareto_fronts")
-    check_watts(powered.best_configs["fpm"]["power_w"], "best_configs")
-    saved = pd.read_csv(powered_dir / "pareto.csv")
-    assert not saved.empty
-    check_watts(saved["power_w"], "pareto.csv")
-    pd.testing.assert_series_equal(
-        saved["power_w"].reset_index(drop=True),
-        pareto["power_w"].reset_index(drop=True).astype(float),
-        check_names=False,
-    )
-    # Power never feeds latency or throughput: every non-power column of the
-    # v8 sweep matches the same sweep over a latency-only v7 pair.
-    for frames, reference in ((powered.pareto_fronts, v7.pareto_fronts), (powered.best_configs, v7.best_configs)):
-        columns = [column for column in frames["fpm"].columns if "power" not in column]
-        assert {"ttft", "tpot", "tokens/s/gpu"} <= set(columns)
-        pd.testing.assert_frame_equal(
-            frames["fpm"][columns].reset_index(drop=True), reference["fpm"][columns].reset_index(drop=True)
-        )
-    assert powered.best_throughputs == v7.best_throughputs
-
-
-@pytest.mark.parametrize("schema", ["v7", "v8_all_null"])
-def test_legacy_disagg_sweep_rows_reconcile_worker_watts(fpm_power_root, tmp_path, monkeypatch, schema):
-    """Disaggregated sweeps weight worker watts and keep latency-only power null."""
-    import pandas as pd
-
-    from aisim.sdk.picking import disagg_power_w
-
-    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
-    model = _qwen_fpm()
-    rows = _sweep_rows(model, batches=(4, 8, 16, 32, 64))
-    database = fpm_power_root(model, _watts_by_phase, rows=rows)
-    result, saved_dir = _sweep(tmp_path, "v8", database, _experiment("disagg"))
-
-    frame = result.pareto_fronts["fpm"]
-    assert len(frame) > 1
-    for _, row in frame.iterrows():
-        decode_ms = row["tpot"] * (row["osl"] - 1)
-        expected = (_PREFILL_W * row["ttft"] + 450.0 * decode_ms) / (row["ttft"] + decode_ms)
-        assert row["power_w"] == pytest.approx(expected, rel=1e-4)
-        assert row["power_w"] == pytest.approx(disagg_power_w(_PREFILL_W, 450.0, row["ttft"], decode_ms), rel=1e-4)
-    saved = pd.read_csv(saved_dir / "pareto.csv")
-    assert saved["power_w"].notna().all()
-
-    if schema == "v8_all_null":
-        database = fpm_power_root(model, lambda row: None, rows=rows)
-    else:
-        database = fpm_power_root(model, None, rows=rows)
-        _rewrite_as_schema(database, rows, 7)
-    latency_only, latency_only_dir = _sweep(tmp_path, schema, database, _experiment("disagg"))
-    null_frame = latency_only.pareto_fronts["fpm"]
-    assert not null_frame.empty
-    assert null_frame["power_w"].isna().all()
-    null_saved = pd.read_csv(latency_only_dir / "pareto.csv")
-    assert not null_saved.empty
-    assert null_saved["power_w"].isna().all()
-    columns = [column for column in frame.columns if "power" not in column]
-    assert {"ttft", "tpot", "request_latency"} <= set(columns)
-    pd.testing.assert_frame_equal(frame[columns].reset_index(drop=True), null_frame[columns].reset_index(drop=True))
-    saved_columns = [column for column in saved.columns if "power" not in column]
-    assert {"ttft", "tpot", "request_latency"} <= set(saved_columns)
-    pd.testing.assert_frame_equal(saved[saved_columns], null_saved[saved_columns])
-
-
-def _watts_by_phase(row: dict) -> float:
-    return _PREFILL_W if row["workload_kind"] == "prefill" else 450.0

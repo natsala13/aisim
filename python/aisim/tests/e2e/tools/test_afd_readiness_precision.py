@@ -12,10 +12,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from aisim import afd_memory
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig
 from aisim.runner import EngineReplayRunnerFactory, _materialize_engine_execution_spec
-from aisim.sdk import afd_memory
 from aisim.sweeper.replay import ReplayOutputRequirements
 from aisim_core.sdk import engine
 

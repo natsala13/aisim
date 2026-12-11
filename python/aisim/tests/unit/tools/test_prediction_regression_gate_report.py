@@ -24,7 +24,7 @@ def _tier1_row(status: str = "OK", value_ms: str = "10.000000", err: str = "", *
     return row
 
 
-def _write_snapshot(root: Path, combos: dict[str, list[dict]], tier2_rows: list[dict] | None = None) -> Path:
+def _write_snapshot(root: Path, combos: dict[str, list[dict]]) -> Path:
     for relpath, rows in combos.items():
         path = root / relpath
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,11 +32,6 @@ def _write_snapshot(root: Path, combos: dict[str, list[dict]], tier2_rows: list[
             writer = csv.DictWriter(f, fieldnames=TIER1_HEADER, lineterminator="\n")
             writer.writeheader()
             writer.writerows(rows)
-    if tier2_rows is not None:
-        with (root / "tier2.csv").open("w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=["id", "status", "ttft_ms", "tpot_ms"], lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(tier2_rows)
     return root
 
 
@@ -49,14 +44,35 @@ def test_combo_only_on_one_side_reported_not_blocking(tmp_path: Path) -> None:
     assert not any(c in compare.BLOCKING_CATEGORIES for c in categories)
 
 
-def test_tier1_and_tier2_both_compared(tmp_path: Path) -> None:
-    tier2 = [{"id": "dense_agg_c8", "status": "OK", "ttft_ms": "100.0", "tpot_ms": "10.0"}]
-    tier2_broken = [{"id": "dense_agg_c8", "status": "ValueError", "ttft_ms": "", "tpot_ms": ""}]
-    old = _write_snapshot(tmp_path / "old", {COMBO: [_tier1_row()]}, tier2)
-    new = _write_snapshot(tmp_path / "new", {COMBO: [_tier1_row(status="DATA_MISS", value_ms="")]}, tier2_broken)
-    results = report.compare_snapshots(old, new, rtol=1e-4)
-    categories = sorted(d.category for r in results for d in r.diffs)
-    assert categories == ["REGRESSION", "REGRESSION"]  # one tier-1, one tier-2
+def _write_retired_files(root: Path) -> Path:
+    """Add the root-level files that a revision from before the tier-2 and silicon retirement still writes."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "tier2.csv").write_text("id,status,ttft_ms,tpot_ms\ndense_agg_c8,OK,100.0,10.0\n")
+    (root / "silicon_accuracy.csv").write_text("id,status,ttft_rel_err,tpot_rel_err\nref1,OK,0.30,0.10\n")
+    return root
+
+
+def test_retired_tier2_and_silicon_files_are_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(old: Path, new: Path) -> tuple[int, dict[str, str]]:
+        report_dir = tmp_path / f"report-{old.name}-{new.name}"
+        argv = ["report.py", "--old", str(old), "--new", str(new), "--report-dir", str(report_dir)]
+        monkeypatch.setattr("sys.argv", argv)
+        return report.main(), {path.name: path.read_text() for path in report_dir.iterdir()}
+
+    plain_old = _write_snapshot(tmp_path / "plain-old", {COMBO: [_tier1_row()]})
+    retired_old = _write_retired_files(_write_snapshot(tmp_path / "retired-old", {COMBO: [_tier1_row()]}))
+    clean_new = _write_snapshot(tmp_path / "clean-new", {COMBO: [_tier1_row()]})
+    broken_new = _write_snapshot(tmp_path / "broken-new", {COMBO: [_tier1_row(status="DATA_MISS", value_ms="")]})
+
+    # The retired files change neither the verdict nor one byte of the report.
+    for new, exit_code in ((clean_new, 0), (broken_new, 1)):
+        code, files = run(retired_old, new)
+        assert code == exit_code
+        assert files.keys() == {"drift_report.csv", "summary.md"}
+        assert (code, files) == run(plain_old, new)
+
+    # Nor do they count as a snapshot: an old side that holds nothing else still fails closed.
+    assert run(_write_retired_files(tmp_path / "only-retired"), clean_new) == (2, {})
 
 
 def test_declared_rename_reported_not_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,50 +116,6 @@ def test_main_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert run(no_harness_old, clean_new) == 0  # the collection job confirmed the harness is absent
     assert "no snapshot" in (tmp_path / "rep" / "summary.md").read_text()
     assert run(no_harness_old, tmp_path / "missing-new") == 2
-
-
-def _write_silicon(path: Path, rows: list[dict]) -> Path:
-    fields = [
-        "id",
-        "status",
-        "predicted_ttft_ms",
-        "predicted_tpot_ms",
-        "silicon_ttft_ms",
-        "silicon_tpot_ms",
-        "ttft_rel_err",
-        "tpot_rel_err",
-        "predicted_with_version",
-        "err",
-    ]
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
-        writer.writeheader()
-        writer.writerows({**dict.fromkeys(fields, ""), **row} for row in rows)
-    return path
-
-
-def test_silicon_section_reports_accuracy_movement(tmp_path: Path) -> None:
-    old = _write_silicon(
-        tmp_path / "old.csv",
-        [{"id": "ref1", "status": "OK", "ttft_rel_err": "0.30", "tpot_rel_err": "0.10"}],
-    )
-    new = _write_silicon(
-        tmp_path / "new.csv",
-        [{"id": "ref1", "status": "OK", "ttft_rel_err": "0.10", "tpot_rel_err": "0.10"}],
-    )
-    section = report.render_silicon_section(old, new)
-    assert section is not None
-    assert "accuracy moved on 1 point(s)" in section
-    assert "+30.0% -> +10.0%" in section
-
-
-def test_silicon_section_degrades_without_old_side(tmp_path: Path) -> None:
-    new = _write_silicon(
-        tmp_path / "new.csv", [{"id": "ref1", "status": "OK", "ttft_rel_err": "0.2", "tpot_rel_err": "0.1"}]
-    )
-    section = report.render_silicon_section(tmp_path / "missing.csv", new)
-    assert section is not None and "1/1 refs predicted" in section
-    assert report.render_silicon_section(tmp_path / "missing.csv", tmp_path / "also-missing.csv") is None
 
 
 def test_version_sort_is_version_aware() -> None:

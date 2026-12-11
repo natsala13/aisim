@@ -1,0 +1,22 @@
+{
+  "package_root": "/opt/dynamo/venv/lib/python3.12/site-packages/dynamo/trtllm",
+  "replaced_files": [],
+  "files": {
+    "backend_args.py": {
+      "release": "3824709808636171274ca332efcaf11a0ef98577e9f929266ec7543a4988ca93",
+      "installed": "3824709808636171274ca332efcaf11a0ef98577e9f929266ec7543a4988ca93"
+    },
+    "constants.py": {
+      "release": "0d4170fe3ee9c6df4bf695139281fcee697bcdf23a89845af4f018d465948b94",
+      "installed": "0d4170fe3ee9c6df4bf695139281fcee697bcdf23a89845af4f018d465948b94"
+    },
+    "publisher.py": {
+      "release": "9e060861ac201b0ebf2a9c3ddd7a3c694464a791acd893f8daf10075b553cdb9",
+      "installed": "9e060861ac201b0ebf2a9c3ddd7a3c694464a791acd893f8daf10075b553cdb9"
+    },
+    "workers/llm_worker.py": {
+      "release": "f59bcc4cc18c907cf3c0ed8f56c0cab7c53e2424983f2354d1cd6dca2c4e0f62",
+      "installed": "f59bcc4cc18c907cf3c0ed8f56c0cab7c53e2424983f2354d1cd6dca2c4e0f62"
+    }
+  }
+}

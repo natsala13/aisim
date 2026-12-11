@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/engine/scheduler/vllm/core.rs b/crates/core/src/engine/scheduler/vllm/core.rs
+index 920799915..cd82de6aa 100644
+--- a/crates/core/src/engine/scheduler/vllm/core.rs
++++ b/crates/core/src/engine/scheduler/vllm/core.rs
+@@ -154,8 +154,6 @@ impl VllmRequestState {
+
+     fn owns_destination_capacity(&self) -> bool {
+         self.prompt_is_prebuilt()
+-            || self.is_decode_handoff && self.sequence.lease.resident_block_count() > 0
+-            || self.awaits_handoff_prefix_lookup()
+     }
+
+     fn debug_assert_invariants(&self, _uuid: Uuid) {

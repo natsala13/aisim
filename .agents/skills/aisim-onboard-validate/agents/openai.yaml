@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Onboard: Validate"
+  short_description: "Score AISim predictions against a few real runs"
+  default_prompt: "Use $aisim-onboard-validate to check how well AISim predicts this model on my GPU and framework: reuse public results first, collect only the few points I authorize, replay with the AISim engine, score TTFT, TPOT and step MAPE, and write checked eval records."
+
+policy:
+  allow_implicit_invocation: true

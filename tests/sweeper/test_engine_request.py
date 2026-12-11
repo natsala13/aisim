@@ -563,7 +563,7 @@ def test_k31_geometry_reuses_native_metadata_when_remote_fetch_fails(monkeypatch
     raw = json.loads(Path(k31_token_geometry_config, "config.json").read_text())
     calls = []
 
-    def download(path):
+    def download(path, **_kwargs):
         calls.append(path)
         if len(calls) > 1:
             raise ConnectionError("remote config unavailable after first load")
@@ -648,15 +648,15 @@ def test_remote_kv_geometry_preserves_modelopt_sidecar(monkeypatch, inline):
         "producer": {"name": "modelopt"},
         "quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"},
     }
-    monkeypatch.setattr(utils, "_download_hf_config", lambda _: raw)
+    monkeypatch.setattr(utils, "_download_hf_config", lambda *_a, **_k: raw)
     monkeypatch.setattr(utils, "_download_hf_json", lambda *a, **k: sidecar)
-    utils._load_model_config_documents.cache_clear()
+    utils._load_model_config_from_model_path.cache_clear()
     try:
         # 2 layers * K/V * 2 KV heads * 8 dims * 1 FP8 byte = 64;
         # the explicit inline metadata instead keeps the 128-byte BF16 cache.
         assert estimate_kv_bytes_per_token("test/remote-sidecar", tp_size=1, pp_size=1) == (128 if inline else 64)
     finally:
-        utils._load_model_config_documents.cache_clear()
+        utils._load_model_config_from_model_path.cache_clear()
 
 
 @pytest.mark.parametrize("precision,expected", [("bfloat16", 27_648), ("fp8", 13_824)])

@@ -1,0 +1,372 @@
+{
+  "scope": "SDK routing regression with bundled metadata and synthetic decode timing anchors. Latencies below are fixture outputs in ms. No silicon accuracy or hardware qualification is inferred.",
+  "base_commit": "fb56645d50ea9344968305f86e28f29f13b5b57f",
+  "candidate_commit": "27c6006bb1e09371882a4018089783ac0e83d7b3",
+  "reproduce": "Follow the commands at the top of compare.py in the checkout containing this evidence. Both runs use its fixtures and checkpoint metadata with the SDK and native extension built from each pinned checkout. pair.py verifies the recorded revisions.",
+  "query_batch_total_kv": [
+    [
+      1,
+      4
+    ],
+    [
+      1,
+      32
+    ],
+    [
+      1,
+      64
+    ],
+    [
+      2,
+      8
+    ],
+    [
+      2,
+      64
+    ],
+    [
+      2,
+      128
+    ],
+    [
+      4,
+      16
+    ],
+    [
+      4,
+      128
+    ],
+    [
+      4,
+      256
+    ]
+  ],
+  "decode_anchors_batch_kv_ms": [
+    [
+      1,
+      4,
+      3.0
+    ],
+    [
+      1,
+      256,
+      4.0
+    ],
+    [
+      4,
+      4,
+      6.0
+    ],
+    [
+      4,
+      256,
+      8.0
+    ]
+  ],
+  "cases": {
+    "moonshotai--Kimi-K2.5": {
+      "default": {
+        "base": {
+          "method": "sol",
+          "error": "unsupported model for Rust core estimator: compile_engine: NotImplementedError: forward_model='fpm' does not support encoder/multimodal models (model_family='KIMIK25' has encoder ops). Use forward_model='op_level'."
+        },
+        "candidate": {
+          "method": "sol",
+          "error": "unsupported model for Rust core estimator: compile_engine: NotImplementedError: forward_model='fpm' does not support encoder/multimodal models (model_family='KIMIK25' has encoder ops). Use forward_model='op_level'."
+        }
+      },
+      "text_only": {
+        "base": {
+          "error": "invalid engine config: invalid forward pass perf model config: fpm_profile does not support text_only or unrecorded_quant_modes overrides"
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      }
+    },
+    "moonshotai--Kimi-K3": {
+      "default": {
+        "base": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      },
+      "text_only": {
+        "base": {
+          "error": "invalid engine config: invalid forward pass perf model config: fpm_profile does not support text_only or unrecorded_quant_modes overrides"
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      }
+    },
+    "Qwen--Qwen3.5-27B": {
+      "default": {
+        "base": {
+          "method": "sol",
+          "error": "unsupported model for Rust core estimator: compile_engine: NotImplementedError: forward_model='fpm' does not support encoder/multimodal models (model_family='QWEN35' has encoder ops). Use forward_model='op_level'."
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      },
+      "text_only": {
+        "base": {
+          "error": "invalid engine config: invalid forward pass perf model config: fpm_profile does not support text_only or unrecorded_quant_modes overrides"
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      }
+    },
+    "Qwen--Qwen3.5-35B-A3B": {
+      "default": {
+        "base": {
+          "method": "sol",
+          "error": "unsupported model for Rust core estimator: compile_engine: NotImplementedError: forward_model='fpm' does not support encoder/multimodal models (model_family='QWEN35' has encoder ops). Use forward_model='op_level'."
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      },
+      "text_only": {
+        "base": {
+          "error": "invalid engine config: invalid forward pass perf model config: fpm_profile does not support text_only or unrecorded_quant_modes overrides"
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      }
+    },
+    "nvidia--NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": {
+      "default": {
+        "base": {
+          "method": "sol",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            null,
+            null,
+            null,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "query_errors": {
+            "3": "perf database error: perf database error: perf_interp: no data to anchor query {batch_size=2, total_kv_read_tokens=8} (no usable neighbour site); SOL roofline unavailable: SOL estimation not implemented: forward_model='fpm' SOL roofline has no Rust implementation for op generation_mamba_conv1d",
+            "4": "perf database error: perf database error: perf_interp: no data to anchor query {batch_size=2, total_kv_read_tokens=64} (no usable neighbour site); SOL roofline unavailable: SOL estimation not implemented: forward_model='fpm' SOL roofline has no Rust implementation for op generation_mamba_conv1d",
+            "5": "perf database error: perf database error: perf_interp: no data to anchor query {batch_size=2, total_kv_read_tokens=128} (no usable neighbour site); SOL roofline unavailable: SOL estimation not implemented: forward_model='fpm' SOL roofline has no Rust implementation for op generation_mamba_conv1d"
+          },
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      },
+      "text_only": {
+        "base": {
+          "error": "invalid engine config: invalid forward pass perf model config: fpm_profile does not support text_only or unrecorded_quant_modes overrides"
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      }
+    },
+    "nvidia--NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4": {
+      "default": {
+        "base": {
+          "method": "sol",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            null,
+            null,
+            null,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "query_errors": {
+            "3": "perf database error: perf database error: perf_interp: no data to anchor query {batch_size=2, total_kv_read_tokens=8} (no usable neighbour site); SOL roofline unavailable: SOL estimation not implemented: forward_model='fpm' SOL roofline has no Rust implementation for op generation_mamba_conv1d",
+            "4": "perf database error: perf database error: perf_interp: no data to anchor query {batch_size=2, total_kv_read_tokens=64} (no usable neighbour site); SOL roofline unavailable: SOL estimation not implemented: forward_model='fpm' SOL roofline has no Rust implementation for op generation_mamba_conv1d",
+            "5": "perf database error: perf database error: perf_interp: no data to anchor query {batch_size=2, total_kv_read_tokens=128} (no usable neighbour site); SOL roofline unavailable: SOL estimation not implemented: forward_model='fpm' SOL roofline has no Rust implementation for op generation_mamba_conv1d"
+          },
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      },
+      "text_only": {
+        "base": {
+          "error": "invalid engine config: invalid forward pass perf model config: fpm_profile does not support text_only or unrecorded_quant_modes overrides"
+        },
+        "candidate": {
+          "method": "direct",
+          "latency_ms": [
+            3.0,
+            3.111111111111111,
+            3.238095238095238,
+            4.0211640211640205,
+            4.317460317460317,
+            4.656084656084656,
+            6.095238095238095,
+            6.984126984126984,
+            8.0
+          ],
+          "finite_positive_on_returned_points": true,
+          "nondecreasing_on_returned_points": true
+        }
+      }
+    }
+  }
+}

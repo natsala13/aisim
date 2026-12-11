@@ -21,6 +21,7 @@ use crate::engine::common::protocols::{
     DirectRequest, EngineType, KvTransferTimingMode, MockEngineArgs,
     PreemptionMode as CorePreemptionMode, SglangArgs, WorkerType as CoreWorkerType,
 };
+use crate::engine::external_kv_connector::KvConnector;
 use crate::engine::generalized::{
     CommandContext, RankEngine, RankIdentity, RankPass, ScheduledPass,
 };
@@ -33,7 +34,7 @@ use crate::engine::{
 };
 
 use super::{
-    EngineCore, EnginePassResult, KvEventVisibility, MockerMetrics,
+    EngineCore, EnginePassResult, KvEventVisibility, MockerMetrics, Scheduler,
     SchedulerCommand as CoreCommand, SchedulerCommandEffects as CoreCommandEffects,
     SchedulerCommandResult as CoreCommandResult, SchedulerLifecycleEvent as CoreLifecycle,
     SglangCore, VllmCore,
@@ -51,6 +52,11 @@ pub fn engine_seed_offset(identity: RankIdentity) -> Result<u64> {
 pub struct SchedulerRank {
     core: EngineCore,
     handoff_requests: HashMap<HandoffId, Uuid>,
+    /// `handoff_requests` by request: a finished or cancelled request drops
+    /// its handoffs by key, without a scan of every tracked handoff. Boxed
+    /// so that `SchedulerRank` keeps its size.
+    #[allow(clippy::box_collection)]
+    request_handoffs: Box<HashMap<Uuid, Vec<HandoffId>>>,
     /// The timing provider every rank of the logical engine shares.
     timing: Arc<dyn TimingModel>,
     dp_rank: u32,
@@ -62,6 +68,10 @@ pub struct SchedulerRank {
     tracks_attention_dp_wait: bool,
     /// When the scheduled pass started, until it is resolved.
     scheduled_at_ms: Option<f64>,
+    /// Steps between the prefill cadence steps of an attention-DP group.
+    prefill_schedule_interval: usize,
+    /// Whether the prepared group step defers new prefills.
+    throttle_prefills: bool,
     /// vLLM `launch`: outputs the engine loop has not returned yet.
     held_outputs: Option<HeldOutputs>,
 }
@@ -105,6 +115,7 @@ impl SchedulerRank {
     pub(crate) fn set_belady_oracle(&mut self, oracle: crate::engine::belady::BeladyOracle) {
         match &mut self.core {
             EngineCore::Vllm(core) => core.set_belady_oracle(oracle),
+            EngineCore::Custom(_) => {}
             EngineCore::Sglang(core) => core.set_belady_oracle(oracle),
         }
     }
@@ -133,17 +144,59 @@ impl SchedulerRank {
         self.core.set_host_offload_observer(observer);
     }
 
-    pub(crate) fn decode_load(&self) -> Option<(usize, usize)> {
+    pub(crate) fn kv_connector(&self) -> Option<&Arc<KvConnector>> {
+        match &self.core {
+            EngineCore::Vllm(core) => core.kv_connector(),
+            EngineCore::Sglang(_) | EngineCore::Custom(_) => None,
+        }
+    }
+
+    pub(crate) fn set_kv_connector_in_process(&mut self) {
+        if let EngineCore::Vllm(core) = &mut self.core {
+            core.set_kv_connector_in_process();
+        }
+    }
+
+    pub(crate) fn kv_connector_runs_in_process(&self) -> bool {
+        match &self.core {
+            EngineCore::Vllm(core) => core.kv_connector_runs_in_process(),
+            EngineCore::Sglang(_) | EngineCore::Custom(_) => false,
+        }
+    }
+
+    /// The tokens and requests the rank holds as a P/D decode rank, when its
+    /// scheduler reports them.
+    pub fn decode_load(&self) -> Option<(usize, usize)> {
         match &self.core {
             EngineCore::Sglang(core) => Some(core.decode_load()),
+            EngineCore::Custom(scheduler) => scheduler.decode_load(),
             EngineCore::Vllm(_) => None,
+        }
+    }
+
+    pub(crate) fn try_for_each_running_request(
+        &self,
+        visit: impl FnMut(&Uuid) -> Option<()>,
+    ) -> Option<()> {
+        match &self.core {
+            EngineCore::Vllm(core) => core.running_request_ids().iter().try_for_each(visit),
+            EngineCore::Sglang(core) => core.running_request_ids().try_for_each(visit),
+            EngineCore::Custom(_) => None,
+        }
+    }
+
+    pub(crate) fn sampled_prompt_tokens(&self) -> u64 {
+        match &self.core {
+            EngineCore::Vllm(core) => core.sampled_prompt_tokens,
+            EngineCore::Sglang(_) | EngineCore::Custom(_) => 0,
         }
     }
 
     /// Per-rank G2 only. Shared G2 is observed through its deployment registry.
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         match &self.core {
-            EngineCore::Vllm(core) => core.per_rank_host_cache_metrics(),
+            EngineCore::Vllm(core) => Scheduler::per_rank_host_cache_metrics(core),
+            EngineCore::Custom(core) => core.per_rank_host_cache_metrics(),
             EngineCore::Sglang(core) => core.host_cache_metrics(),
         }
     }
@@ -179,7 +232,8 @@ impl SchedulerRank {
             normalize_sglang_attention_dp(&mut args, identity.dp_size.get())?;
         }
         let capture_kv_events = config.emit_kv_events;
-        let core = match config.backend {
+        let prefill_schedule_interval = args.prefill_schedule_interval;
+        let mut core = match config.backend {
             Backend::Vllm | Backend::Trtllm => EngineCore::Vllm(VllmCore::new_with_worker_rank(
                 args,
                 identity.worker_id,
@@ -196,18 +250,60 @@ impl SchedulerRank {
                 capture_kv_events,
             )),
         };
+        if let (Some(connector), EngineCore::Vllm(core)) = (&config.kv_connector, &mut core) {
+            ensure!(
+                identity.dp_size.get() == 1 || connector.endpoint.contains("{dp_rank}"),
+                "kv_connector.endpoint needs {{dp_rank}} when attention DP is above 1"
+            );
+            core.set_kv_connector(KvConnector::connect(
+                connector,
+                identity.worker_id,
+                identity.dp_rank,
+                config.block_size,
+            )?);
+        }
         let tracks_attention_dp_wait =
             identity.dp_size.get() > 1 && timing.tracks_attention_dp_wait();
         Ok(Self {
             core,
             handoff_requests: HashMap::new(),
+            request_handoffs: Box::default(),
             timing,
             dp_rank: identity.dp_rank,
             group_pricing: config.decode_speedup_ratio == 1.0,
             phase_priced_forward_ns: 0,
             tracks_attention_dp_wait,
             scheduled_at_ms: None,
+            prefill_schedule_interval,
+            throttle_prefills: false,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
+        })
+    }
+
+    /// A rank around `scheduler`. The scheduler owns its KV tiers, and its
+    /// outputs leave when their pass ends.
+    pub(crate) fn with_scheduler(
+        identity: RankIdentity,
+        config: &EngineConfig,
+        timing: Arc<dyn TimingModel>,
+        scheduler: Box<dyn Scheduler>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let tracks_attention_dp_wait =
+            identity.dp_size.get() > 1 && timing.tracks_attention_dp_wait();
+        Ok(Self {
+            core: EngineCore::Custom(scheduler),
+            handoff_requests: HashMap::new(),
+            request_handoffs: Box::default(),
+            timing,
+            dp_rank: identity.dp_rank,
+            group_pricing: config.decode_speedup_ratio == 1.0,
+            phase_priced_forward_ns: 0,
+            tracks_attention_dp_wait,
+            scheduled_at_ms: None,
+            prefill_schedule_interval: config.prefill_schedule_interval,
+            throttle_prefills: false,
+            held_outputs: None,
         })
     }
 
@@ -242,8 +338,14 @@ impl SchedulerRank {
 
     fn metrics(&self) -> Metrics {
         let metrics = match &self.core {
-            EngineCore::Vllm(core) => core.mocker_metrics(),
+            EngineCore::Vllm(core) => Scheduler::make_stats(core),
             EngineCore::Sglang(core) => core.mocker_metrics(),
+            // The rank owns its identity: telemetry rejects a snapshot whose
+            // rank differs from the rank it came from.
+            EngineCore::Custom(core) => MockerMetrics {
+                dp_rank: self.dp_rank,
+                ..core.make_stats()
+            },
         };
         map_metrics(metrics)
     }
@@ -300,20 +402,7 @@ impl RankEngine for SchedulerRank {
             (pending_suppression, pending_pass)
             && (effects.result != CoreCommandResult::Noop || discard_on_noop)
         {
-            let before = pending.effects.outputs.len();
-            pending
-                .effects
-                .outputs
-                .retain(|output| output.request_id != request_id);
-            pending
-                .effects
-                .lifecycle_events
-                .retain(|event| match *event {
-                    LifecycleEvent::SourceHeld { request_id: id, .. }
-                    | LifecycleEvent::DestinationReserved { request_id: id, .. }
-                    | LifecycleEvent::TtftMilestone { request_id: id, .. } => id != request_id,
-                });
-            before != pending.effects.outputs.len()
+            pending.effects.discard_request(request_id)
         } else {
             false
         };
@@ -354,10 +443,13 @@ impl RankEngine for SchedulerRank {
             self.apply_handoff_tracking_update(handoff_update);
         }
         for request_id in &effects.retired_requests {
-            self.handoff_requests
-                .retain(|_, tracked_request| tracked_request != request_id);
+            self.forget_request_handoffs(*request_id);
         }
-        map_command_effects(effects, self.metrics(), suppressed_pending_output)
+        map_command_effects(
+            effects,
+            self.metrics_after_destination_retry(),
+            suppressed_pending_output,
+        )
     }
 
     fn is_ready(&self) -> bool {
@@ -369,7 +461,12 @@ impl RankEngine for SchedulerRank {
     }
 
     fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
-        self.core.prepare_group_pass(wave_step, dp_size.get());
+        self.throttle_prefills = super::interface::throttles_prefills(
+            wave_step,
+            dp_size.get(),
+            self.prefill_schedule_interval,
+        );
+        self.core.prepare_group_pass(wave_step);
     }
 
     fn prefill_in_pass(&self) -> bool {
@@ -401,7 +498,7 @@ impl RankEngine for SchedulerRank {
         &mut self,
         now_ms: f64,
     ) -> Result<ScheduledPass<Self::PassStartEffects, Self::PendingPass>> {
-        let work = self.core.schedule_pass(now_ms)?;
+        let work = self.core.schedule_pass(now_ms, self.throttle_prefills)?;
         self.scheduled_at_ms = Some(now_ms);
         Ok(ScheduledPass::Unpriced(work))
     }
@@ -443,8 +540,24 @@ impl RankEngine for SchedulerRank {
             .ok_or_else(|| anyhow!("scheduler rank has no scheduled pass to resolve"))?;
         let pass = self.core.resolve_pass(iteration)?;
         if self.tracks_attention_dp_wait && iteration.is_none() {
-            self.phase_priced_forward_ns =
-                pass.forward_time.prefill.as_nanos() + pass.forward_time.decode.as_nanos();
+            self.phase_priced_forward_ns = match self.core {
+                // A supplied scheduler reports no phase times. Its pass has
+                // no launch, so the forward spans the pass.
+                EngineCore::Custom(_) => {
+                    let forward_ms = (pass.end_ms - started_at_ms).max(0.0);
+                    std::time::Duration::try_from_secs_f64(forward_ms / 1_000.0)
+                        .map_err(|_| {
+                            anyhow!(
+                                "custom scheduler pass end time {} is not finite",
+                                pass.end_ms
+                            )
+                        })?
+                        .as_nanos()
+                }
+                EngineCore::Vllm(_) | EngineCore::Sglang(_) => {
+                    pass.forward_time.prefill.as_nanos() + pass.forward_time.decode.as_nanos()
+                }
+            };
         }
         let end_ms = pass.end_ms;
         let end_without_selection_ms = pass.end_without_selection_ms;
@@ -493,19 +606,22 @@ impl RankEngine for SchedulerRank {
         // a later live adapter latches the last non-empty observation.
         let sglang_cache_hit_tokens = pending.effects.metrics.sglang_cache_hit_tokens;
         let sglang_cache_total_tokens = pending.effects.metrics.sglang_cache_total_tokens;
-        pending.effects.metrics = self.metrics();
-        pending.effects.metrics.sglang_cache_hit_tokens = sglang_cache_hit_tokens;
-        pending.effects.metrics.sglang_cache_total_tokens = sglang_cache_total_tokens;
-        // SGLang passes can include preselection write-back waits or end before
-        // their forward under the host loop. FPM telemetry wants the forward itself.
-        pending.effects.forward_pass_metrics.duration_ms = self
-            .core
-            .last_forward_ms()
-            .unwrap_or((end_ms - pending.started_at_ms).max(0.0));
+        pending.effects.metrics = self.metrics_after_destination_retry();
+        // Preserve a supplied scheduler's statistics and forward duration,
+        // which excludes any wait at the shared attention-DP boundary.
+        if !matches!(self.core, EngineCore::Custom(_)) {
+            pending.effects.metrics.sglang_cache_hit_tokens = sglang_cache_hit_tokens;
+            pending.effects.metrics.sglang_cache_total_tokens = sglang_cache_total_tokens;
+            // SGLang passes can include preselection write-back waits or end before
+            // their forward under the host loop. FPM telemetry wants the forward itself.
+            pending.effects.forward_pass_metrics.duration_ms = self
+                .core
+                .last_forward_ms()
+                .unwrap_or((end_ms - pending.started_at_ms).max(0.0));
+        }
         for output in &pending.effects.outputs {
             if output.completed {
-                self.handoff_requests
-                    .retain(|_, request_id| *request_id != output.request_id);
+                self.forget_request_handoffs(output.request_id);
             }
         }
         // vLLM `launch`: the engine loop returns this pass's outputs once it
@@ -549,7 +665,7 @@ impl RankEngine for SchedulerRank {
         Ok(Some(PassCompletionEffects {
             lifecycle_events,
             kv_events,
-            metrics: self.metrics(),
+            metrics: self.metrics_after_destination_retry(),
             forward_pass_metrics: ForwardPassMetrics {
                 duration_ms: (telemetry_end_ms - started_at_ms).max(0.0),
                 ..Default::default()
@@ -619,18 +735,70 @@ enum HandoffTrackingUpdate {
 }
 
 impl SchedulerRank {
+    fn metrics_after_destination_retry(&mut self) -> Metrics {
+        let mut metrics = self.metrics();
+        if let EngineCore::Vllm(core) = &mut self.core {
+            metrics.g1_destination_lookup = core.destination_lookup.take();
+        }
+        metrics
+    }
+
     fn apply_handoff_tracking_update(&mut self, update: HandoffTrackingUpdate) {
         match update {
             HandoffTrackingUpdate::None => {}
             HandoffTrackingUpdate::Insert(handoff_id, request_id) => {
-                self.handoff_requests.insert(handoff_id, request_id);
+                // A handoff id that is tracked again first leaves the list of
+                // the request it was tracked for.
+                if let Some(previous) = self.handoff_requests.insert(handoff_id, request_id) {
+                    self.unlink_request_handoff(previous, handoff_id);
+                }
+                self.request_handoffs
+                    .entry(request_id)
+                    .or_default()
+                    .push(handoff_id);
             }
             HandoffTrackingUpdate::RemoveHandoff(handoff_id) => {
-                self.handoff_requests.remove(&handoff_id);
+                if let Some(request_id) = self.handoff_requests.remove(&handoff_id) {
+                    self.unlink_request_handoff(request_id, handoff_id);
+                }
             }
-            HandoffTrackingUpdate::RemoveRequest(request_id) => self
+            HandoffTrackingUpdate::RemoveRequest(request_id) => {
+                self.forget_request_handoffs(request_id);
+            }
+        }
+    }
+
+    /// Stop tracking every handoff of a finished or cancelled request.
+    fn forget_request_handoffs(&mut self, request_id: Uuid) {
+        for handoff_id in self
+            .request_handoffs
+            .remove(&request_id)
+            .unwrap_or_default()
+        {
+            let tracked = self.handoff_requests.remove(&handoff_id);
+            debug_assert_eq!(
+                tracked,
+                Some(request_id),
+                "request index lists a handoff that is not tracked for its request"
+            );
+        }
+        // Debug builds still run the scan that the index replaces.
+        debug_assert!(
+            !self
                 .handoff_requests
-                .retain(|_, tracked_request| *tracked_request != request_id),
+                .values()
+                .any(|tracked| *tracked == request_id),
+            "request index missed a tracked handoff"
+        );
+    }
+
+    /// Drop one handoff from its request's entry in the request index.
+    fn unlink_request_handoff(&mut self, request_id: Uuid, handoff_id: HandoffId) {
+        if let Some(handoffs) = self.request_handoffs.get_mut(&request_id) {
+            handoffs.retain(|tracked| *tracked != handoff_id);
+            if handoffs.is_empty() {
+                self.request_handoffs.remove(&request_id);
+            }
         }
     }
 }
@@ -688,6 +856,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
         aic_nextn: config.aic_nextn,
         aic_nextn_accept_rates: config.aic_nextn_accept_rates.clone(),
         aic_mtp_seed: config.aic_mtp_seed,
+        nextn_acceptance_sampling: config.nextn_acceptance_sampling,
         disable_eagle_block_drop: config.disable_eagle_block_drop,
         kv_transfer_bytes_per_token: config.kv_transfer_bytes_per_token,
         kv_cache_bytes_per_token: config.kv_cache_bytes_per_token,
@@ -874,6 +1043,7 @@ fn map_metrics(metrics: MockerMetrics) -> Metrics {
         running_requests: metrics.running_requests,
         waiting_requests: metrics.waiting_requests,
         preemptions_total: metrics.vllm_preemptions_total,
+        g1_destination_lookup: None,
         sglang_cache_hit_tokens: metrics.sglang_cache_hit_tokens,
         sglang_cache_total_tokens: metrics.sglang_cache_total_tokens,
         sglang_token_usage: metrics.sglang_token_usage,
@@ -968,6 +1138,61 @@ mod tests {
         EncoderShape, HostOffloadObservation, HostOffloadObservationData, ImageSpec,
         NativeHostOffloadConfig, PressureKind, TimingModelConfig,
     };
+
+    #[test]
+    fn attention_dp_prefill_cadence_reaches_the_vllm_scheduler() {
+        let config = EngineConfig {
+            num_gpu_blocks: 64,
+            block_size: 4,
+            prefill_schedule_interval: 4,
+            ..EngineConfig::for_backend(Backend::Vllm)
+        };
+        let dp_size = NonZeroU32::new(2).unwrap();
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size,
+            },
+            &config,
+        )
+        .unwrap();
+        let mut now_ms = 0.0;
+        let mut submit = |rank: &mut SchedulerRank, id: u128, now_ms: f64| {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "request_id": Uuid::from_u128(id),
+                "tokens": vec![id as u32; 4],
+                "max_output_tokens": 8,
+            }))
+            .unwrap();
+            let context = CommandContext {
+                now_ms,
+                pass_in_flight: false,
+            };
+            rank.apply_command_effects(Command::Submit(request), context, None)
+                .unwrap();
+        };
+        // (prefills scheduled, prefills left waiting) in the pass of a step.
+        let mut prefills_at = |rank: &mut SchedulerRank, wave_step: u64| {
+            rank.prepare_group_pass(wave_step, dp_size);
+            let pass = rank.execute_pass(now_ms).unwrap();
+            let effects = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+            now_ms = pass.end_ms;
+            let metrics = effects.forward_pass_metrics;
+            (metrics.num_prefill_requests, metrics.num_queued_prefill)
+        };
+
+        submit(&mut rank, 1, 0.0);
+        assert_eq!(prefills_at(&mut rank, 0), (1, 0));
+        submit(&mut rank, 2, 0.0);
+        // Off the cadence the waiting prefill stays deferred behind the
+        // running decode. Three passes is longer than a new arrival waits
+        // for admission without the cadence.
+        for wave_step in [5, 6, 7] {
+            assert_eq!(prefills_at(&mut rank, wave_step), (0, 1), "{wave_step}");
+        }
+        assert_eq!(prefills_at(&mut rank, 8), (1, 0));
+    }
 
     #[rstest::rstest]
     fn cache_salt_rejects_unsupported_backends_before_mutating_request_state(
@@ -2321,6 +2546,158 @@ mod tests {
                 .any(|output| output.request_id == request_id && output.completed)
         );
         assert!(!rank.handoff_requests.contains_key(&handoff_id));
+    }
+
+    #[test]
+    fn cancel_that_retires_a_request_clears_its_other_handoff_tracking() {
+        let mut rank = rank_for_worker(WorkerType::Decode);
+        let first_handoff = HandoffId::from(Uuid::from_u128(95_001));
+        let second_handoff = HandoffId::from(Uuid::from_u128(95_002));
+        let request_id = Uuid::from_u128(95_003);
+        let reserve = |handoff_id| Command::ReserveDestination {
+            handoff_id,
+            request: Request {
+                cache_salt: None,
+                request_id,
+                tokens: vec![1, 2, 3, 4],
+                max_output_tokens: 1,
+                output_token_ids: Some(vec![5]),
+                session_id: None,
+                images: Vec::new(),
+                kv_hint: None,
+            },
+        };
+        let idle = CommandContext {
+            now_ms: 0.0,
+            pass_in_flight: false,
+        };
+        rank.apply_command_effects(reserve(first_handoff), idle, None)
+            .unwrap();
+        rank.apply_command_effects(
+            Command::ActivateDestination {
+                handoff_id: first_handoff,
+            },
+            idle,
+            None,
+        )
+        .unwrap();
+        // The pass in flight carries the request's final output, so the
+        // scheduler accepts a second reservation for the same request.
+        let pass = rank.execute_pass(0.0).unwrap();
+        let mut pending = pass.pending;
+        let mid_pass = CommandContext {
+            now_ms: 1.0,
+            pass_in_flight: true,
+        };
+        rank.apply_command_effects(reserve(second_handoff), mid_pass, Some(&mut pending))
+            .unwrap();
+        assert_eq!(rank.handoff_requests.get(&first_handoff), Some(&request_id));
+        assert_eq!(
+            rank.handoff_requests.get(&second_handoff),
+            Some(&request_id)
+        );
+
+        // Cancelling the second reservation drops that final output and
+        // retires the request, so no later completion clears the first one.
+        let cancellation = rank
+            .apply_command_effects(
+                Command::CancelDestination {
+                    handoff_id: second_handoff,
+                },
+                mid_pass,
+                Some(&mut pending),
+            )
+            .unwrap();
+        assert!(cancellation.suppressed_pending_output);
+        assert_eq!(cancellation.retired_requests, vec![request_id]);
+        assert!(rank.handoff_requests.is_empty());
+    }
+
+    #[test]
+    fn request_index_drops_the_same_handoffs_as_the_scan_it_replaces() {
+        let mut rank = rank_for_worker(WorkerType::Decode);
+        let mut reference: HashMap<HandoffId, Uuid> = HashMap::new();
+        let mut moved_between_requests = false;
+        let mut several_per_request = false;
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..20_000 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // 64 handoffs over 16 requests: a request holds several handoffs,
+            // and a handoff is tracked again for another request.
+            let handoff_id = HandoffId::from(Uuid::from_u128(u128::from((rng >> 33) % 64)));
+            let request_id = Uuid::from_u128(1_000 + u128::from((rng >> 20) % 16));
+            let update = match (rng >> 60) % 5 {
+                0..=2 => {
+                    let previous = reference.insert(handoff_id, request_id);
+                    moved_between_requests |= previous.is_some_and(|tracked| tracked != request_id);
+                    HandoffTrackingUpdate::Insert(handoff_id, request_id)
+                }
+                3 => {
+                    reference.remove(&handoff_id);
+                    HandoffTrackingUpdate::RemoveHandoff(handoff_id)
+                }
+                _ => {
+                    reference.retain(|_, tracked| *tracked != request_id);
+                    HandoffTrackingUpdate::RemoveRequest(request_id)
+                }
+            };
+            rank.apply_handoff_tracking_update(update);
+            assert_eq!(rank.handoff_requests, reference);
+            // The index lists every tracked handoff once, under its request,
+            // and keeps no entry for a request without handoffs.
+            let indexed: HashMap<HandoffId, Uuid> = rank
+                .request_handoffs
+                .iter()
+                .flat_map(|(request_id, handoffs)| {
+                    handoffs.iter().map(|handoff_id| (*handoff_id, *request_id))
+                })
+                .collect();
+            assert_eq!(indexed, reference);
+            let listed: usize = rank.request_handoffs.values().map(Vec::len).sum();
+            assert_eq!(listed, reference.len());
+            assert!(rank.request_handoffs.values().all(|list| !list.is_empty()));
+            several_per_request |= rank.request_handoffs.values().any(|list| list.len() > 1);
+        }
+        assert!(moved_between_requests && several_per_request);
+    }
+
+    #[test]
+    #[ignore = "explicit release-mode handoff tracking timing"]
+    fn handoff_tracking_large_table_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const N: u128 = 100_000;
+        const CALLS: u128 = 200;
+        let mut rank = rank_for_worker(WorkerType::Decode);
+        for i in 0..N {
+            rank.apply_handoff_tracking_update(HandoffTrackingUpdate::Insert(
+                HandoffId::from(Uuid::from_u128(i)),
+                Uuid::from_u128(N + i),
+            ));
+        }
+        // Finished requests spread over the table, one tracked handoff each.
+        let finished = |call: u128| Uuid::from_u128(N + call * (N / CALLS));
+        let mut scanned = rank.handoff_requests.clone();
+        let start = Instant::now();
+        for call in 0..CALLS {
+            let request_id = black_box(finished(call));
+            scanned.retain(|_, tracked| *tracked != request_id);
+        }
+        let reference = start.elapsed();
+        let start = Instant::now();
+        for call in 0..CALLS {
+            rank.forget_request_handoffs(black_box(finished(call)));
+        }
+        let optimized = start.elapsed();
+        assert_eq!(rank.handoff_requests, scanned);
+        assert_eq!(scanned.len(), (N - CALLS) as usize);
+        eprintln!(
+            "handoff_tracking_benchmark entries={N} calls={CALLS} reference_s={} optimized_s={}",
+            reference.as_secs_f64(),
+            optimized.as_secs_f64()
+        );
     }
 
     #[test]

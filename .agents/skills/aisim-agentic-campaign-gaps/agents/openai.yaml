@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Agentic Campaign Gaps"
+  short_description: "Close campaign accuracy gaps under attempt budgets"
+  default_prompt: "Use $aisim-agentic-campaign-gaps to run stage S6 for this campaign: pick the next gap, run one M1-M8 experiment within its target's attempt budget, and hand every owner approval back to the orchestrator."
+
+policy:
+  allow_implicit_invocation: true

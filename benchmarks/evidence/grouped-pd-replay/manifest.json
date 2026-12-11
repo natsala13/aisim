@@ -1,0 +1,270 @@
+{
+  "aggregate_archive_equivalent": "b12cc9555f8b9ff2c7230e01830273dcbaf9aa7e",
+  "archived_source_prerequisites": [
+    "5f56475b978be79993a2960a4a9099396e81df1a",
+    "09361dfef8a11034adab3d282bc6261282ce9b8e",
+    "fb5f325bfcd4a89d55eea9561cce7b7c075fd137",
+    "1d0b4ad7658483b8d5b8914f5551f5eba25c0842",
+    "79f817174d91aeee5757473c7a8d867e6e2f2b7f"
+  ],
+  "archived_source_ref": "refs/heads/evidence/grouped-archived-replay-tree",
+  "controls": {
+    "admission-and-prefix": {
+      "diagnostic": "a363d3ec18e9127f24da059f797a0ccf6f009f9a",
+      "parent": "b9aa0cc1e29bfd421fc68bb436b98c4c65b24cc7",
+      "patch": "controls/admission-and-prefix.patch",
+      "short_restoring_masks": {
+        "0.31.0 full_conv_ring neither True True": 1,
+        "0.31.0 full_state_window both True False": 5,
+        "0.31.0 full_state_window both True True": 4,
+        "0.31.0 full_state_window decode True False": 4,
+        "0.31.0 full_state_window decode True True": 4,
+        "0.31.0 full_state_window neither True True": 1,
+        "0.31.0 full_window neither True False": 1,
+        "0.31.0 full_window neither True True": 1,
+        "0.31.0 state_window decode True False": 1,
+        "0.31.0 state_window neither True True": 1,
+        "0.31.0 state_window prefill True True": 1,
+        "0.32.0 full_conv_ring neither True True": 1,
+        "0.32.0 full_state_window both True False": 4,
+        "0.32.0 full_state_window both True True": 4,
+        "0.32.0 full_state_window decode True False": 4,
+        "0.32.0 full_state_window decode True True": 4,
+        "0.32.0 full_state_window neither True True": 1,
+        "0.32.0 full_window neither True False": 1,
+        "0.32.0 full_window neither True True": 1,
+        "0.32.0 state_window decode True False": 1,
+        "0.32.0 state_window neither True True": 1,
+        "0.33.0 full_conv_ring neither True True": 1,
+        "0.33.0 full_state_window both True False": 4,
+        "0.33.0 full_state_window both True True": 4,
+        "0.33.0 full_state_window decode True False": 4,
+        "0.33.0 full_state_window decode True True": 4,
+        "0.33.0 full_state_window neither True True": 1,
+        "0.33.0 full_window neither True False": 1,
+        "0.33.0 full_window neither True True": 1,
+        "0.33.0 state_window decode True False": 1,
+        "0.33.0 state_window neither True True": 1
+      },
+      "tree": "7e5141dad7c252d9a96dec0242c0a88d9abcdbb7",
+      "variable": "AISIM_DIAGNOSTIC_REVERT"
+    },
+    "destination-queue": {
+      "changed_source": "crates/core/src/engine/scheduler/vllm/core.rs",
+      "native_sha256": "433d712d1f1c273dcc8c85c500ef07410825a9e75df5b55d91dc54927b2d46e4",
+      "original_patch_sha256": "d861f275c5110d1c2861e9214e17ccf5f5b735f81fc3a0721df475736ae3b7aa",
+      "parent": "4c830ee5919714658a2127b02e70ba136e3adacd",
+      "patch": "controls/destination-queue.patch",
+      "restored_cases": 288,
+      "restored_source": "178c225c8466b64a99e5f111ff8a061d411e1872",
+      "run_cases": 288,
+      "source_inputs": 287,
+      "tree": "f82e115a3f92eb02e115adb7429f55ce5650ae26",
+      "unchanged_source_inputs": 286
+    },
+    "sliding-window": {
+      "diagnostic": "b30a556fe1a4776451c586cb5f1432d0f3d35a20",
+      "parent": "130bd3b799d7f5d628dc269072aef746def92392",
+      "patch": "controls/sliding-window.patch",
+      "tree": "3084445bff93a2cfe3ddcd4089dd2a2871c4f051",
+      "variable": "AISIM_DIAGNOSTIC_DROP_WINDOW_HITS"
+    }
+  },
+  "hashes": {
+    "cli-runs.json.gz": "05cf1dd60a31022bd8dc56e3bbb5c4215ce74ea87063f04e0a9e0bcb275b4dc8",
+    "comparisons.json.gz": "0f115a870277e291d54751ae96a0590096201155314aba90bcc062b0b0ef9759",
+    "controls/admission-and-prefix.patch": "ee8986d151dbde9d8358fde0c74642ca6044fed7f0df8874077354f70fd646d4",
+    "controls/destination-queue.patch": "b8b45dc8409a04526a5f6e58ce7eec0221143263a273003ab23bd9b146b47c72",
+    "controls/historical-source.bundle": "6740c64fb90c4ead0bd46e4bb26cad8bc308848ee63c3d074b093898bdfa4842",
+    "controls/sliding-window.patch": "1f2f9b38120f9f87ebc2a75ae9be15a7f191615f24eb5efb2c248e9724c89098",
+    "controls/stage-diagnostics.json": "5ca9f8673b133c90224af6bb7ef686e56d048aef5a1d36149778be57ccec3942",
+    "inputs/checkpoint.json": "2f1ca5664cb5f96745232d1b1a51c901c567c08f5a7f677f89ec04b52cf89537",
+    "inputs/cold.jsonl.gz": "36496edf369142f584a9a6bf4eb873edad4feb5788e76f0be1631fdc5842de32",
+    "inputs/configs.json.gz": "5a7dcbbafdcbbad07bfd05dbdc4ed02d318abbfb9fc9fd1ff3179912611cd8c6",
+    "inputs/forward-timings.json.gz": "e71b1c1a42135f654fd960aeee54298d807c19af084ae22d91b2905a10aa621c",
+    "inputs/kimi.jsonl.gz": "7823d8ca64f036af900bc00df1600faa0d9c4f63720d054abcb6737535238ca2",
+    "inputs/short.json.gz": "24dce375fe5ccc48d24cba75bac3a28ebb295ad67386aa79fe2421344045fabe",
+    "inputs/warm.jsonl.gz": "3bdc853716b64c1862ebb3dd3e5845254bf02fdbfeef586842b143437a047e59",
+    "predictions.json.gz": "dc85bb47b133b5fab1e36d1cdc16b70da267d0f68641ef2aa4b4474502fcf6c3"
+  },
+  "implementation": "3a7498c97baad2367e04e540fe14d7c4d2239433",
+  "implementation_tree": "392d3b8fcd14c571c558dd4e286592fb8f3c187c",
+  "matrices": {
+    "aggregate": {
+      "cases": 22,
+      "comparisons": {
+        "different_from_archived": "366606e69",
+        "different_from_base": "48d70f8ce"
+      },
+      "repeats": 2,
+      "sources": [
+        "48d70f8ce",
+        "366606e69",
+        "178c225c8",
+        "1fd677fe6",
+        "4c830ee59",
+        "3a7498c97"
+      ]
+    },
+    "pd": {
+      "cases": 34,
+      "comparisons": {
+        "different_from_archived": "da8b34af7",
+        "different_from_reviewed": "178c225c8"
+      },
+      "repeats": 2,
+      "sources": [
+        "da8b34af7",
+        "0b17c18d4",
+        "b9aa0cc1e",
+        "178c225c8",
+        "1fd677fe6",
+        "4c830ee59",
+        "3a7498c97"
+      ]
+    },
+    "short": {
+      "cases": 288,
+      "comparisons": {
+        "different_from_archived": "da8b34af7",
+        "different_from_reviewed": "178c225c8"
+      },
+      "repeats": 1,
+      "sources": [
+        "da8b34af7",
+        "0b17c18d4",
+        "b9aa0cc1e",
+        "2b0cf36cf",
+        "178c225c8",
+        "1fd677fe6",
+        "4c830ee59",
+        "3a7498c97"
+      ]
+    }
+  },
+  "native_builds": {
+    "0b17c18d4": {
+      "native_sha256": "4868f98edafe3c39d1a375a3bc7a1d199cb1a3e8d1a81f7cf1a6800d240d25fa",
+      "python": "Python 3.13.3",
+      "source": "0b17c18d4f910218be02a812608e6c12715c1f5c"
+    },
+    "178c225c8": {
+      "native_sha256": "bb44245e84f46f1f8836f638bf44f91413c3080d34061980a6bf27b08b192fb8",
+      "python": "Python 3.13.3",
+      "source": "178c225c8466b64a99e5f111ff8a061d411e1872"
+    },
+    "1fd677fe6": {
+      "native_sha256": "72399982ee6fe2c40e8dd099b5a3016f70ce5f28225c56da8f4b59ac854a5af8",
+      "python": "Python 3.13.3",
+      "source": "1fd677fe6fa896c662f496f5205162a4bfefd519"
+    },
+    "2b0cf36cf": {
+      "native_sha256": "aa1856eb002be6278bc70c145de1b44d91745dacf706803762491693ca1f15e6",
+      "source": "2b0cf36cfdaafe51a527b6d93de5a9ad74aaab4a"
+    },
+    "366606e69": {
+      "native_sha256": "14d8954f277674434f3b4baa166604917658ea99164dee023375c74be7da4c25",
+      "python": "Python 3.13.3",
+      "source": "366606e69fcbf1bf2e1a89f76db3426e21e2bfc8"
+    },
+    "3a7498c97": {
+      "native_sha256": "199a083491195c5480473ac8e4e706dc155ffe31874508231ed922a99e1b54b3",
+      "python": "Python 3.12.12",
+      "source": "3a7498c97baad2367e04e540fe14d7c4d2239433"
+    },
+    "48d70f8ce": {
+      "native_sha256": "fba269f6dddf46f00b3cff28446ad7979e1db582bedd312e7a4dd43e1b36f8eb",
+      "python": "Python 3.13.3",
+      "source": "48d70f8ce3603a15e685f52a57d75e3bd2cd1ad9"
+    },
+    "4c830ee59": {
+      "native_sha256": "88875f3318b9b93f3509f5a06bba10b14a9a358fb70aa0fd13fe1955a16141e0",
+      "python": "Python 3.13.3",
+      "source": "4c830ee5919714658a2127b02e70ba136e3adacd"
+    },
+    "b9aa0cc1e": {
+      "native_sha256": "2f0ae901552e4f92fbdc5d42e0f195d9b7a7af0a890510e005cc2e118ebdca3f",
+      "python": "Python 3.13.3",
+      "source": "b9aa0cc1e29bfd421fc68bb436b98c4c65b24cc7"
+    },
+    "da8b34af7": {
+      "native_sha256": "2e4f758a92b3c501ba97fc04c5fbf7f64e077c857fb09059dad995eba24fbf00",
+      "python": "Python 3.13.3",
+      "source": "da8b34af7a1d1b77e58bfe368025cd42cf0c332a"
+    }
+  },
+  "native_short_input_sha256": "32a2acae3003a86d84559e13d23f5066a633095b8c88bbcce35cbba6a41c8afc",
+  "portable_forward_fixture": {
+    "kimi_config": "python/aisim/src/aisim_core/model_configs/moonshotai--Kimi-K3_config.json",
+    "kimi_config_sha256": "9710e121a58d03ac92c8d6da287a19541994319afbbe6d6202af001ffd379213",
+    "normalized_timing_sha256": "1fd1876a8d0d2bb2d0e4b3f8f59444904f2e1a156646f1e7a7d5975eb0f6831d",
+    "rows_per_version": 272,
+    "system_file": "python/aisim/src/aisim_core/systems/h200_sxm.yaml",
+    "system_sha256": "1d7359c1a6615efb6c09bb0edcac05fd35ba0a3743a9908e041c4a6c1ec3909d",
+    "units": "milliseconds per forward pass",
+    "versions": [
+      "0.31.0",
+      "0.32.0",
+      "0.33.0"
+    ]
+  },
+  "revisions": {
+    "0b17c18d4": {
+      "commit": "0b17c18d4f910218be02a812608e6c12715c1f5c",
+      "tree": "4c77a9bd5ae82e1610a60ef3905d7f081c536c11"
+    },
+    "178c225c8": {
+      "commit": "178c225c8466b64a99e5f111ff8a061d411e1872",
+      "tree": "f2fe67516a296b6ed335a98cceebc2fc4c383338"
+    },
+    "1fd677fe6": {
+      "commit": "1fd677fe6fa896c662f496f5205162a4bfefd519",
+      "tree": "2c1a910c8a5a69b92a9136dcec7c509002ff8eb7"
+    },
+    "2b0cf36cf": {
+      "commit": "2b0cf36cfdaafe51a527b6d93de5a9ad74aaab4a",
+      "tree": "040da90d1fb600322e29b09f8f90179bcef3464b"
+    },
+    "366606e69": {
+      "commit": "366606e69fcbf1bf2e1a89f76db3426e21e2bfc8",
+      "tree": "5337a6774794c7808bd46eccd7f3b8146d225c22"
+    },
+    "3a7498c97": {
+      "commit": "3a7498c97baad2367e04e540fe14d7c4d2239433",
+      "tree": "392d3b8fcd14c571c558dd4e286592fb8f3c187c"
+    },
+    "48d70f8ce": {
+      "commit": "48d70f8ce3603a15e685f52a57d75e3bd2cd1ad9",
+      "tree": "21066eecfbc0d6511c359dc90a1eefb70f391e22"
+    },
+    "4c830ee59": {
+      "commit": "4c830ee5919714658a2127b02e70ba136e3adacd",
+      "tree": "09d9232a232deef73b8283decafda98b727e92e1"
+    },
+    "b9aa0cc1e": {
+      "commit": "b9aa0cc1e29bfd421fc68bb436b98c4c65b24cc7",
+      "tree": "373f62ab908783bfa7c5e0bc115a86006e2aa886"
+    },
+    "da8b34af7": {
+      "commit": "da8b34af7a1d1b77e58bfe368025cd42cf0c332a",
+      "tree": "1324ba2ab13e2a46e4a6607c1092e62d3be72ac4"
+    }
+  },
+  "traces": {
+    "cold": {
+      "file": "inputs/cold.jsonl.gz",
+      "requests": 12000,
+      "uncompressed_sha256": "e5c61328321f3c9ae5c853d151234ca212a7ca4c8bce9d6b7df3d5b6fa2704fb"
+    },
+    "kimi": {
+      "file": "inputs/kimi.jsonl.gz",
+      "requests": 32,
+      "uncompressed_sha256": "882c8a8b23e3e2e58844d87499e1a725be8fdbc1f8c0f8d006f0e20ba39f60ce"
+    },
+    "warm": {
+      "file": "inputs/warm.jsonl.gz",
+      "requests": 12000,
+      "uncompressed_sha256": "918bba90366834b0c89258fd695cd1a01428e944024201996b46f473a760756e"
+    }
+  }
+}

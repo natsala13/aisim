@@ -14,6 +14,7 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import IntEnum, auto
 from importlib.resources import files
 from importlib.util import find_spec, module_from_spec
 from pathlib import Path
@@ -22,11 +23,15 @@ from typing import Any
 import yaml
 
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
-from aisim.config.engine import GROUPED_PREFIX_CACHING_VERSIONS, grouped_prefix_caching_requirements
+from aisim.config.engine import (
+    GROUPED_PREFIX_CACHING_VERSIONS,
+    GroupedPrefixGeometryError,
+    grouped_prefix_caching_requirements,
+)
 
 from .config_profile import _cache_group_shapes, linear_block_size, linear_runtime_resources
 from .fpm import fpm_cli_args
-from .schema import SupportRequest
+from .schema import EXTERNAL_SYSTEM_COLLECTION, SupportRequest
 
 _LOCK_NAME = ".support.lock"
 # The collection plan of this architecture freezes a point list that the planner generates. Planning must not import
@@ -36,6 +41,23 @@ _GLM_ARCHITECTURE = "Glm5NextForConditionalGeneration"
 # and audited_release; onboard init must not import the observer. A test keeps the copies equal.
 MEMORY_OBSERVATION_VERSIONS = ("0.27.0", "0.32.0", "0.33.0")
 SOURCE_MANIFEST_RELEASES = ("0.32.0", "0.33.0")
+
+
+class _PlannerVersion(IntEnum):
+    """The successive planner changes that altered a grouped plan's files or cache bound."""
+
+    BEFORE_CLI_RENAME = auto()
+    BEFORE_GROUPED_PREFIX_CACHING = auto()
+    BEFORE_STATE_STARTUP_BOUND = auto()
+    BEFORE_WINDOW_STARTUP_BOUND = auto()
+    BEFORE_CONVOLUTION_PREFIX_CACHING = auto()
+    BEFORE_COLD_REASON = auto()
+    BEFORE_NATIVE_GEOMETRY_CHECK = auto()
+    CURRENT = auto()
+
+
+class _PoolRefusal(ValueError):
+    """The planner's refusal of a pool that cannot hold the grouped cache peak of one request."""
 
 
 def audited_memory_release(version: str | None) -> str | None:
@@ -136,8 +158,9 @@ def _probe_observed_resources(request: SupportRequest) -> dict[str, Any] | None:
 
 
 def _configs(
-    request: SupportRequest, root: Path, *, grouped_cold: bool = False
+    request: SupportRequest, root: Path, *, grouped_cold: bool = False, restore_unchecked_geometry: bool = False
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, int]], str | None]:
+    historical_warm = False
     preset = request.parallelism()
     workload = request.workload
     common = {
@@ -177,11 +200,21 @@ def _configs(
         if resources.cache_layout == "grouped":
             # Replay reuses prefixes only when the deployment passes the grouped prefix-caching requirements that the
             # prediction checks. Replay takes the grouped rules from the label, so the vLLM version of the evidence
-            # must also be the label. Otherwise the plan keeps the cold replay and records why. The plan of an earlier
-            # planner (grouped_cold) is cold, and this function computes no reason for it.
+            # must also be the label. Otherwise the plan keeps the cold replay and records why.
             if not grouped_cold:
-                reason = _grouped_cold_reason(request, deployment, worker["scheduler"]["max_batched_tokens"])
-            worker.setdefault("kv_cache", {})["prefix_caching"] = not grouped_cold and reason is None
+                try:
+                    reason = _grouped_cold_reason(
+                        request,
+                        deployment,
+                        worker["scheduler"]["max_batched_tokens"],
+                        raise_geometry_error=restore_unchecked_geometry,
+                    )
+                except GroupedPrefixGeometryError:
+                    # These planners did not apply the native geometry check to convolution or P/D workers.
+                    historical_warm = True
+            worker.setdefault("kv_cache", {})["prefix_caching"] = (
+                not grouped_cold and reason is None and not historical_warm
+            )
         else:
             # Replay of a linear profile with runtime probe evidence uses the measured block size.
             observed = _probe_observed_resources(request)
@@ -191,6 +224,8 @@ def _configs(
     if request.worker_type in {"prefill", "decode"}:
         # A role is independently collectable. A complete P/D serving config
         # also needs the independently accepted counterpart and runtime support.
+        if historical_warm:
+            worker["kv_cache"]["prefix_caching"] = True
         worker["timing"]["systems_paths"] = [str(root / "systems")]
         return (
             {
@@ -225,6 +260,9 @@ def _configs(
         "optimizer": {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": request.search.seed},
     }
     CoreRecommendationConfig.model_validate(recommendation)
+    if historical_warm:
+        # The two validated pilot documents share this worker's cache settings.
+        worker["kv_cache"]["prefix_caching"] = True
     return prediction, {"pilot": recommendation}, [preset], reason
 
 
@@ -240,7 +278,9 @@ def _evidence_version(request: SupportRequest, deployment) -> str:
     return recorded or request.identity.runtime_framework_version or deployment.backend_version
 
 
-def _grouped_cold_reason(request: SupportRequest, deployment, max_batched_tokens: int) -> str | None:
+def _grouped_cold_reason(
+    request: SupportRequest, deployment, max_batched_tokens: int, *, raise_geometry_error: bool = False
+) -> str | None:
     """Why the plan of a grouped profile runs without prefix caching; None when it runs with it."""
     memory = deployment.resources.runtime_memory
     if memory is not None and memory.enable_prefix_caching is True:
@@ -264,8 +304,11 @@ def _grouped_cold_reason(request: SupportRequest, deployment, max_batched_tokens
             architecture=request.fpm_profile.architecture,
             prefix_match_unit=None,
             max_batched_tokens=max_batched_tokens,
+            pd_rank=request.worker_type in {"prefill", "decode"},
         )
     except ValueError as exc:
+        if raise_geometry_error and isinstance(exc, GroupedPrefixGeometryError):
+            raise
         return f"The plan of this profile runs without prefix caching: {exc}"
     return None
 
@@ -332,11 +375,15 @@ def _commands(
         commands["recommend"] = []
     from .runtime import runtime_collection_inputs, runtime_probe_manifest
 
+    if request.system_spec is not None:
+        commands.pop("fpm_run_local")
+        return commands
     if runtime_probe_manifest(request) is not None:
         _, deployment = runtime_collection_inputs(request, None)
         for name, value in deployment.model_dump(exclude_none=True).items():
             for item in value if name == "container_mount" else [value]:
-                commands["fpm_run_local"].extend(("--" + name.replace("_", "-"), str(item)))
+                encoded = json.dumps(item, ensure_ascii=False) if name == "extra_env" else str(item)
+                commands["fpm_run_local"].extend(("--" + name.replace("_", "-"), encoded))
     if request.fpm_profile is not None and (
         not request.profile_deployment().resources.memory_ready or runtime_probe_manifest(request) is not None
     ):
@@ -358,23 +405,39 @@ def _plan_documents(
     request: SupportRequest,
     root: Path,
     *,
-    legacy_cli: bool = False,
-    grouped_cold: bool = False,
+    planner: _PlannerVersion = _PlannerVersion.CURRENT,
     recorded_reason: str | None = None,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
-    package_spec = find_spec("aisim_core")
-    if package_spec is None:
-        raise ValueError("aisim_core package resources are required for packaged system specifications")
-    # Consult the resource loader without executing the package's native imports.
-    source_spec = files(module_from_spec(package_spec)) / "systems" / f"{request.identity.gpu}.yaml"
-    if not source_spec.is_file():
-        raise ValueError(
-            f"GPU {request.identity.gpu!r} has no packaged system specification; "
-            "new GPU architectures require integration"
-        )
+    spec_name = f"{request.identity.gpu}.yaml"
+    if request.system_spec is None:
+        package_spec = find_spec("aisim_core")
+        if package_spec is None:
+            raise ValueError("aisim_core package resources are required for packaged system specifications")
+        # Consult the resource loader without executing the package's native imports.
+        source_spec = files(module_from_spec(package_spec)) / "systems" / spec_name
+        if not source_spec.is_file():
+            raise ValueError(
+                f"GPU {request.identity.gpu!r} has no packaged system specification; "
+                "provide --system-spec at init to use existing FPM data"
+            )
+    legacy_cli = planner == _PlannerVersion.BEFORE_CLI_RENAME
     if request.identity.framework_version is None:
         return _pending_version_documents(request, root, legacy_cli=legacy_cli)
-    prediction, recommendations, presets, reason = _configs(request, root, grouped_cold=grouped_cold)
+    grouped_cold = planner <= _PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
+    if not grouped_cold and planner < _PlannerVersion.CURRENT and request.fpm_profile is not None:
+        deployment = request.profile_deployment()
+        # These were the releases supported by the original grouped planner.
+        release = _evidence_version(request, deployment)
+        grouped_cold = release not in ("0.31.0", "0.32.0", "0.33.0") or (
+            planner <= _PlannerVersion.BEFORE_CONVOLUTION_PREFIX_CACHING
+            and any(group.kind == "convolution" for group in deployment.resources.cache_groups)
+        )
+    prediction, recommendations, presets, reason = _configs(
+        request,
+        root,
+        grouped_cold=grouped_cold,
+        restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
+    )
     commands = _commands(request, root, list(recommendations), legacy_cli=legacy_cli)
     runtime_prerequisite = (
         "Prepare and verify the declared model/tokenizer snapshots, visible GPUs, model access and compatible "
@@ -454,7 +517,7 @@ def _plan_documents(
             "systems_root": str(root / "systems"),
         },
     }
-    if reason is not None:
+    if reason is not None and (planner == _PlannerVersion.CURRENT or recorded_reason is not None):
         # check_plan passes the reason text of a saved plan, which this rendering keeps only when it records a reason.
         plan["fpm"]["prefix_caching_reason"] = reason if recorded_reason is None else recorded_reason
     elif (
@@ -494,6 +557,9 @@ def _plan_documents(
                 moe_ep_size=deployment.moe_ep,
                 fpm_profile=request.fpm_profile,
                 context_length=request.search.context_length,
+                gpu_memory_capacity_bytes_override=(
+                    yaml.safe_load(request.system_spec)["gpu"]["mem_capacity"] if request.system_spec else None
+                ),
                 **({"worker_type": request.worker_type} if request.worker_type is not None else {}),
             )
             if deployment.resources.memory_ready
@@ -507,9 +573,31 @@ def _plan_documents(
                 else "Native timing collection policy; runtime memory observation is unavailable for this vLLM version."
             )
         elif deployment.resources.cache_layout == "grouped":
+            if planner <= _PlannerVersion.BEFORE_WINDOW_STARTUP_BOUND:
+                # Windows used one chunk before e08c69e70. Align state added its startup pages in 900472e40.
+                memory = deployment.resources.runtime_memory
+                state_startup = (
+                    planner == _PlannerVersion.BEFORE_WINDOW_STARTUP_BOUND
+                    and memory is not None
+                    and memory.mamba_cache_mode == "align"
+                )
+                context, chunk = request.search.context_length, scheduler["max_batched_tokens"]
+                peak = 0
+                for group in estimate["cache_groups"]:
+                    block, window = group["block_size_tokens"], group.get("sliding_window")
+                    if group["kind"] == "state":
+                        pages = group["blocks_per_request"]
+                        if state_startup and group.get("prefix_cacheable"):
+                            pages += 1 + (group.get("prefill_checkpoint_blocks") or 0)
+                    elif window is not None:
+                        pages = min(-(-context // block), -(-(window - 1 + chunk + block - 1) // block))
+                    else:
+                        pages = -(-context // block)
+                    peak += pages * group["page_size_bytes"]
+                estimate["request_peak_cache_bytes"] = peak
             if estimate["request_peak_cache_bytes"] > estimate["total_kv_size_bytes"]:
                 source = "observed" if deployment.resources.memory_source == "runtime" else "declared"
-                raise ValueError(
+                raise _PoolRefusal(
                     f"{source} FPM resources leave insufficient rank-local bytes for grouped cache peak allocation"
                 )
         elif deployment.resources.memory_source == "runtime":
@@ -636,6 +724,17 @@ def _plan_documents(
                 "GLM-5.3-Flash producer measures the point list that the collection plan freezes. Initialization and "
                 "planning do not launch GPUs."
             )
+    if request.system_spec is not None:
+        plan["fpm"]["collection_execution"] = "external_launcher_required"
+        plan["fpm"]["launch"] = EXTERNAL_SYSTEM_COLLECTION
+        plan["fpm"]["sampling"] = "Use timings collected for the selected model, runtime, topology and serving role."
+        plan["prerequisites"][1]["detail"] = EXTERNAL_SYSTEM_COLLECTION
+        if request.fpm_profile is not None and not deployment.resources.memory_ready:
+            plan["search"]["baseline_rule"] = "The selected profile still needs resolved memory for Replay."
+            plan["prerequisites"][0]["detail"] = (
+                "Supply a matching FPM profile with resolved memory to use the generated prediction "
+                "and recommendation configurations."
+            )
     yaml_documents = {
         Path("request.yaml"): request.model_dump(mode="json", exclude_none=True),
         Path("worker.yaml" if role_only else "predict/pilot.yaml"): prediction,
@@ -651,7 +750,9 @@ def _plan_documents(
         manifest = finalization_manifest(request)
         if manifest is not None:
             documents[Path("finalization.json")] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
-    documents[Path("systems") / source_spec.name] = source_spec.read_bytes()
+    documents[Path("systems") / spec_name] = (
+        request.system_spec.encode("utf-8") if request.system_spec is not None else source_spec.read_bytes()
+    )
     documents[Path("commands.json")] = (json.dumps(commands, indent=2, sort_keys=True) + "\n").encode()
     plan["generated_files_sha256"] = {
         path.as_posix(): hashlib.sha256(content).hexdigest() for path, content in documents.items()
@@ -791,22 +892,34 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     recorded_reason = saved_fpm.get("prefix_caching_reason") if isinstance(saved_fpm, dict) else None
     if not isinstance(recorded_reason, str):
         recorded_reason = None
-    expected, documents = _plan_documents(saved, root, recorded_reason=recorded_reason)
+    try:
+        expected, documents = _plan_documents(saved, root, recorded_reason=recorded_reason)
+        refusal, completed = None, True
+    except _PoolRefusal as exc:
+        expected, refusal, completed = None, exc, False
     if prior != expected:
         # Validate the entire original presentation, including its generated-file
         # hashes. Do not rewrite saved commands/evidence or ignore differing fields.
         # A plan saved before replay modeled grouped prefix caching keeps its
         # grouped replay cold until `onboard plan --overwrite` writes it again.
-        # The grouped_cold rendering computes no reason and keeps the saved one of a
-        # grouped plan, so it is also a plan that was saved cold before plans recorded
-        # fpm.prefix_caching_reason, and a plan saved cold with its reason.
-        for legacy_cli, grouped_cold in ((True, False), (False, True), (True, True)):
-            expected, documents = _plan_documents(
-                saved, root, legacy_cli=legacy_cli, grouped_cold=grouped_cold, recorded_reason=recorded_reason
-            )
+        # A plan saved before the peak bound counted vLLM's startup blocks keeps
+        # its value until `onboard plan --overwrite` writes it again. When its
+        # pool is too small for the plan of this checkout, it keeps its value,
+        # because the planner refuses to write it again. Only the pool refusal of
+        # a rendering is caught; every other error of a rendering is raised.
+        # Only combinations that one planner could have produced are valid.
+        for planner in reversed(tuple(_PlannerVersion)[:-1]):
+            try:
+                expected, documents = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
+            except _PoolRefusal:
+                continue
+            completed = True
             if prior == expected:
                 break
         else:
+            # The pool refusal stands only when every rendering refused the pool.
+            if not completed:
+                raise refusal
             raise ValueError(
                 f"generated plan input {root / 'support-plan.json'} was modified; choose a new output directory"
             )

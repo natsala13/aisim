@@ -142,9 +142,7 @@ def test_native_sm121_maturity_gate_prevents_import_and_queueing(phase):
     from collector.version_resolver import build_collections
 
     _Checkpoint.instances.clear()
-    (collection,) = build_collections(
-        REGISTRY, "sglang", RUNTIME_VERSION, [f"kimi_k31_dsa_{phase}_module"]
-    )
+    (collection,) = build_collections(REGISTRY, "sglang", RUNTIME_VERSION, [f"kimi_k31_dsa_{phase}_module"])
     assert 103 not in collection["unverified_sms"]
     errors = fullnode.collect_sglang_fullnode_op(
         {**collection, "module": "must_not_import"},

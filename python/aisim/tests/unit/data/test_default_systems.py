@@ -83,6 +83,28 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     assert ds.default_systems_path() == str(first)
 
 
+def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):
+    """After ``aisim data clear`` nothing in the cache can serve a prediction, offline or in this process."""
+    import json
+
+    from aisim.main import main
+
+    first = Path(ds.default_systems_path(transport=DirTransport(published)))
+    capsys.readouterr()
+
+    assert main(["data", "clear", "--yes"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed_revisions"] == 1 and not first.exists() and not first.parent.exists()
+
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    with pytest.raises(MissingDataError, match="not fully cached"):
+        ds.default_systems_path()  # no ``clear_default_systems_cache()``: the command forgot the root itself
+
+    monkeypatch.delenv("AISIM_DATA_OFFLINE")
+    again = DirTransport(published)
+    assert Path(ds.default_systems_path(transport=again)) == first and again.opened  # downloaded and built again
+
+
 def test_a_branch_revision_is_resolved_through_the_dataset(published, monkeypatch):
     monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
     root = Path(ds.default_systems_path(transport=DirTransport(published)))
@@ -245,23 +267,3 @@ def test_restoring_an_unresolved_state_never_composes_the_default(cold_offline, 
     cold_offline.set_systems_paths(str(custom))
     cold_offline.restore_systems_paths([str(other)])
     assert cold_offline.explicit_systems_paths() == [str(other)]
-
-
-def test_an_estimate_with_explicit_roots_never_composes_the_default(cold_offline, tmp_path, monkeypatch):
-    import aisim.legacy_cli.api as api
-
-    custom = tmp_path / "custom"
-    custom.mkdir()
-    seen = []
-    monkeypatch.setattr(cold_offline, "get_latest_database_version", lambda system, backend, systems_paths=None: "v1")
-    monkeypatch.setattr(api, "_run_agg_estimate", lambda **kwargs: seen.append(kwargs["resolved_version"]) or "done")
-    result = api.cli_estimate(
-        model_path="Qwen/Qwen3-32B",
-        system_name="h200_sxm",
-        mode="agg",
-        database_mode="SOL",
-        batch_size=1,
-        systems_paths=str(custom),
-    )
-    assert result == "done" and seen == ["v1"]
-    assert cold_offline.explicit_systems_paths() is None  # the call left the process as it found it

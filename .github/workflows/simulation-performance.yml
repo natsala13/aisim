@@ -45,7 +45,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Select from the complete PR change set
@@ -161,9 +161,90 @@ jobs:
           echo "base_sha=${base_sha}" >> "${GITHUB_OUTPUT}"
           echo "run_comparison=true" >> "${GITHUB_OUTPUT}"
 
-  build:
-    environment: pr-wheel-staging
+  op-latency-data:
+    name: Prefetch simulation op-latency data
     needs: select
+    if: needs.select.outputs.run_comparison == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      has-data: ${{ steps.pins.outputs.has-data }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.select.outputs.head_sha }}
+          path: evaluated
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Read the exact base and head data pins
+        id: pins
+        env:
+          BASE_SHA: ${{ needs.select.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.select.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          data_path=python/aisim/src/aisim_core/data
+          pins="${RUNNER_TEMP}/simulation-op-latency-pins"
+          : > "${pins}"
+          for sha in "${BASE_SHA}" "${HEAD_SHA}"; do
+            git -C evaluated cat-file -e "${sha}^{commit}"
+            if ! git -C evaluated cat-file -e "${sha}:${data_path}/default_systems.py"; then
+              continue  # Older wheels package their operation tables.
+            fi
+            git -C evaluated show "${sha}:${data_path}/op_latency_pin.json" | jq -ers '
+              select(length == 1) | .[0] | select(.repo_id == "ai-dynamo/aisim-data")
+              | .revision | select(type == "string" and length == 40 and test("^[0-9a-f]+$"))
+            ' >> "${pins}"
+          done
+          sort -u -o "${pins}" "${pins}"
+          if [[ -s "${pins}" ]]; then
+            echo 'has-data=true' >> "${GITHUB_OUTPUT}"
+          else
+            echo 'has-data=false' >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Install trusted prefetch dependencies
+        if: steps.pins.outputs.has-data == 'true'
+        run: python -m pip install --quiet pydantic pyarrow pyyaml huggingface_hub
+      - name: Download each pinned dataset once
+        if: steps.pins.outputs.has-data == 'true'
+        working-directory: trusted
+        env:
+          HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
+          AISIM_DATA_CACHE: ${{ runner.temp }}/simulation-op-latency-cache
+        run: |
+          set -euo pipefail
+          export PYTHONPATH=python/aisim/src
+          while IFS= read -r revision; do
+            export AISIM_OP_LATENCY_DATASET="ai-dynamo/aisim-data@${revision}"
+            if ! python scripts/performance/prefetch_op_latency.py; then
+              env -u HF_TOKEN python scripts/performance/prefetch_op_latency.py
+            fi
+          done < "${RUNNER_TEMP}/simulation-op-latency-pins"
+          python scripts/ci/op_latency_handoff.py pack --no-download \
+            --output "${RUNNER_TEMP}/simulation-op-latency-data.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.pins.outputs.has-data == 'true'
+        with:
+          name: simulation-op-latency-data
+          path: ${{ runner.temp }}/simulation-op-latency-data.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  build:
+    environment:
+      name: pr-wheel-staging
+      deployment: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/pull-request/') }}
+    needs: [select, op-latency-data]
     if: needs.select.outputs.run_comparison == 'true'
     name: Build simulation wheel (${{ matrix.side }})
     runs-on: prod-aisim-default-amd64-v1
@@ -200,7 +281,7 @@ jobs:
           ref: ${{ matrix.sha }}
           path: source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Configure Python linker path
@@ -226,11 +307,23 @@ jobs:
           if [[ "$(id -u)" != 0 ]]; then as_root=(sudo); fi
           "${as_root[@]}" apt-get update
           "${as_root[@]}" apt-get install --yes --no-install-recommends protobuf-compiler libprotobuf-dev clang libclang-dev pkg-config libssl-dev libudev-dev cmake unzip patchelf
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.op-latency-data.outputs.has-data == 'true'
+        with:
+          name: simulation-op-latency-data
+          path: ${{ runner.temp }}/simulation-op-latency-data
+      - name: Restore the shared op-latency cache
+        if: needs.op-latency-data.outputs.has-data == 'true'
+        env:
+          AISIM_DATA_CACHE: ${{ runner.temp }}/simulation-op-latency-cache
+        run: python scripts/ci/op_latency_handoff.py unpack "${RUNNER_TEMP}/simulation-op-latency-data/simulation-op-latency-data.tar"
       - name: Build exact revision
         env:
           SOURCE_SHA: ${{ matrix.sha }}
           BUILD_SIDE: ${{ matrix.side }}
           BUILD_CONTAINER: ${{ vars.CI_JOB_CONTAINER_IMAGE }}
+          AISIM_DATA_CACHE: ${{ runner.temp }}/simulation-op-latency-cache
+          AISIM_DATA_OFFLINE: "1"
         run: |
           set -euo pipefail
           started="$(date +%s)"
@@ -249,7 +342,7 @@ jobs:
             -r "${RUNNER_TEMP}/wheel/requirements.txt"
           "${RUNNER_TEMP}/callback-venv/bin/python" -m pip install --no-deps \
             "$(python scripts/release/package_identity.py "${RUNNER_TEMP}/wheel")"
-          # The callback check runs with the Hub offline; fetch this revision's pinned data first.
+          # Compose this wheel's systems root from the shared cache.
           "${RUNNER_TEMP}/callback-venv/bin/python" scripts/performance/prefetch_op_latency.py
           "${RUNNER_TEMP}/callback-venv/bin/python" \
             scripts/performance/check_dynamo_callback.py source dynamo
@@ -273,8 +366,10 @@ jobs:
           retention-days: 30
 
   compare:
-    environment: pr-wheel-staging
-    needs: [select, build]
+    environment:
+      name: pr-wheel-staging
+      deployment: false
+    needs: [select, build, op-latency-data]
     if: needs.select.outputs.run_comparison == 'true'
     name: Simulation Performance (advisory)
     runs-on: prod-aisim-default-amd64-v1
@@ -290,6 +385,7 @@ jobs:
     env:
       BASE_SHA: ${{ needs.select.outputs.base_sha }}
       HEAD_SHA: ${{ needs.select.outputs.head_sha }}
+      AISIM_DATA_OFFLINE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -302,9 +398,23 @@ jobs:
           path: .wheel-tooling
           sparse-checkout: .github/actions/wheel-storage
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.op-latency-data.outputs.has-data == 'true'
+        with:
+          name: simulation-op-latency-data
+          path: ${{ runner.temp }}/simulation-op-latency-data
+      - name: Set up the shared op-latency cache
+        env:
+          AISIM_DATA_CACHE: ${{ runner.temp }}/simulation-op-latency-cache
+          HAS_DATA: ${{ needs.op-latency-data.outputs.has-data }}
+        run: |
+          if [[ "${HAS_DATA}" == "true" ]]; then
+            python scripts/ci/op_latency_handoff.py unpack "${RUNNER_TEMP}/simulation-op-latency-data/simulation-op-latency-data.tar"
+          fi
+          echo "AISIM_DATA_CACHE=${AISIM_DATA_CACHE}" >> "${GITHUB_ENV}"
       - name: Prepare comparison environments
         run: |
           set -euo pipefail
@@ -376,7 +486,7 @@ jobs:
             "${venv}/bin/python" -m pip install --require-hashes -r "${dist}/requirements.txt"
             "${venv}/bin/python" -m pip install --require-hashes -r "${dist}/dynamo-requirements.txt"
             "${venv}/bin/python" -m pip install --no-deps "${dist}"/*.whl
-            # Benchmark workers run with the Hub offline; fetch this revision's pinned data first.
+            # Compose each wheel's systems root from its own pin in the shared cache.
             "${venv}/bin/python" scripts/performance/prefetch_op_latency.py
             cp "${dist}/requirements.txt" "${RESULTS_DIR}/provenance/${side}-requirements.txt"
             cp "${dist}/dynamo-requirements.txt" "${RESULTS_DIR}/provenance/${side}-dynamo-requirements.txt"
@@ -460,7 +570,7 @@ jobs:
 
       - name: Upload benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: simulation-performance-pr-${{ needs.select.outputs.number }}
           path: ${{ env.RESULTS_DIR }}

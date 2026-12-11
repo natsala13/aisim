@@ -4,8 +4,8 @@
 import pytest
 from tools.support_matrix.support_matrix import SupportMatrix
 
-from aisim.sdk import common
-from aisim.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk import common
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 
@@ -31,7 +31,7 @@ def test_retired_matrix_models_keep_bundled_offline_configs(model, monkeypatch):
     def fail_network(*_args, **_kwargs):
         raise AssertionError("retired bundled model unexpectedly attempted a network download")
 
-    monkeypatch.setattr("aisim.sdk.utils._download_hf_config", fail_network)
+    monkeypatch.setattr("aisim_core.sdk.utils._download_hf_config", fail_network)
     get_model_config_from_model_path.cache_clear()
 
     try:

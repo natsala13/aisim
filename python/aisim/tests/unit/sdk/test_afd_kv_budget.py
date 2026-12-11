@@ -9,7 +9,7 @@ from typing import ClassVar
 
 import pytest
 
-from aisim.sdk import afd_memory
+from aisim import afd_memory
 
 pytestmark = pytest.mark.unit
 

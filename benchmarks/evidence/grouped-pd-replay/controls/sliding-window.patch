@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/engine/kv_manager/grouped_prefix.rs b/crates/core/src/engine/kv_manager/grouped_prefix.rs
+index f522641f37791e693e6cc5a49dba2ac8e3e770c3..84f921b85e787d58516fdf34fb3f4fe812eaf08f 100644
+--- a/crates/core/src/engine/kv_manager/grouped_prefix.rs
++++ b/crates/core/src/engine/kv_manager/grouped_prefix.rs
+@@ -1266,7 +1266,7 @@ impl GroupedPrefixCoordinator {
+         let first = (tokens / block)
+             .saturating_sub(run)
+             .max(loaded.saturating_sub(window - 1) / block);
+-        if first < end {
++        if first < end && std::env::var_os("AISIM_DIAGNOSTIC_DROP_WINDOW_HITS").is_none() {
+             for &g in &spec.groups {
+                 let keys = (first..end)
+                     .map(|index| grouped_key(g, lease.prefix_hash_at((index + 1) * block)))

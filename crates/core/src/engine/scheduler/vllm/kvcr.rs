@@ -585,7 +585,7 @@ impl VllmKvcrAdapter {
         let room = tier.room_epoch(now);
         let (held_len, mut deferred) = held.refresh(tier, keys);
         let mut registry = self.registry.lock().unwrap();
-        let peer = source.and_then(|source| registry.source(source));
+        let peer = source.and_then(|source| registry.source_for_staging(source));
         let mut src = peer.as_ref().map(|(g2, _)| g2.lock());
         let mut src_local = peer
             .as_ref()
@@ -626,6 +626,7 @@ impl VllmKvcrAdapter {
         }
         let own_g3 = self.local.as_ref().and_then(|local| local.g3.as_ref());
         let (mut plan, mut no_room) = (None::<ExternalPlan>, None);
+        // TODO: Count target-capacity truncation separately; an ordinary follow-up extending the source is also partial.
         let (mut partial, mut asks_absent) = (false, false);
         // The reserved blocks KVCR copies from its memory and reads from its
         // disk, and those the peer serves from its memory and its G2.

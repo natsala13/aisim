@@ -26,13 +26,39 @@ from packaging.version import Version
 from tqdm import tqdm
 
 from aisim.generator.naive import _estimate_model_weight_bytes
-from aisim.sdk import common, perf_database
-from aisim.sdk import config as sdk_config
-from aisim.sdk.models import _get_model_info
-from aisim.sdk.models.helpers import _apply_model_quant_defaults
-from aisim.sdk.operations.attention import EncoderAttention
-from aisim.sdk.operations.util_empirical import PROVENANCE_ORDER, capture_provenance, worst_provenance
-from aisim.sdk.task_v2 import Task
+
+# The MoE communication resolver has no home outside the legacy AIC SDK yet.
+from aisim.sdk.moe_comm_resolver import (
+    a2a_covers_parallel,
+    moe_compute_coverage,
+    resolve_model_config_moe_comm,
+    select_moe_comm_backend,
+)
+from aisim_core.sdk import common, perf_database
+from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.models import (
+    _get_model_info,
+    _infer_quant_modes_from_raw_config,
+    attention_op_keys,
+    check_is_moe,
+    get_model_family,
+    resolve_dsv4_moe_arch_mode,
+    resolve_kimi_k3_moe_arch_mode,
+    resolve_sglang_mla_compute,
+    resolve_vllm_moe_execution_mode,
+)
+from aisim_core.sdk.models.base import _MODEL_REGISTRY
+from aisim_core.sdk.models.blocks.moe import LARGE_EP_READY_FAMILIES, MoEBlockShape
+from aisim_core.sdk.models.helpers import (
+    _apply_model_quant_defaults,
+    attention_projection_exclusions,
+    trtllm_mla_runs_fp8,
+)
+from aisim_core.sdk.operations.attention import EncoderAttention
+from aisim_core.sdk.operations.moe_comm import MOE_A2A_BACKENDS, nodes_for
+from aisim_core.sdk.operations.util_empirical import PROVENANCE_ORDER, capture_provenance, worst_provenance
+from aisim_core.sdk.parallel_lists import build_disagg_parallel_lists
+from aisim_core.sdk.utils import enumerate_parallel_config, get_model_config_from_model_path
 
 logger = logging.getLogger(__name__)
 
@@ -683,6 +709,365 @@ def _terminate_process_pool(executor: ProcessPoolExecutor) -> None:
     executor.shutdown(wait=True, cancel_futures=True)
 
 
+# Models whose experts TRT-LLM runs as MXFP4 weights with MXFP8 activations on Blackwell.
+_GPTOSS_BLACKWELL_MODELS = frozenset({"openai/gpt-oss-120b", "openai/gpt-oss-20b"})
+# Native FP4 routed-expert DeepSeek-V4 checkpoints, unsupported on Hopper, and their FP8 builds.
+_DSV4_NATIVE_FP4_TO_FP8_MODEL = {
+    "deepseek-ai/DeepSeek-V4-Flash": "sgl-project/DeepSeek-V4-Flash-FP8",
+    "deepseek-ai/DeepSeek-V4-Pro": "sgl-project/DeepSeek-V4-Pro-FP8",
+    "nvidia/DeepSeek-V4-Flash-NVFP4": "sgl-project/DeepSeek-V4-Flash-FP8",
+    "nvidia/DeepSeek-V4-Pro-NVFP4": "sgl-project/DeepSeek-V4-Pro-FP8",
+}
+# MoE families that also get PP=2 / TP=8 / 16-GPU workers on Blackwell.
+_LARGE_PIPELINE_PARALLEL_MODEL_FAMILIES = frozenset({"DEEPSEEKV32", "DEEPSEEKV4"})
+_LARGE_PIPELINE_PARALLEL_LISTS = {
+    "num_gpu_list": [16],
+    "tp_list": [8],
+    "pp_list": [2],
+    "dp_list": [1],
+    "moe_tp_list": [1, 2, 4, 8],
+    "moe_ep_list": [1, 2, 4, 8],
+}
+# Multi-node EP ladder of an aggregated MoE worker: the GPU, attention-DP and EP sizes it also
+# explores when the perf data covers large EP. vLLM has none: its ladder is the covered EP sizes.
+_AGG_LARGE_EP_SIZES = {"trtllm": [2, 4, 8, 16, 32, 64], "sglang": [8, 16, 32, 64]}
+# Phases whose large-EP data a role needs: the ones it runs, plus context, because a worker's
+# weights are sized from its context ops.
+_LARGE_EP_PHASES = {
+    "agg": ("context", "generation"),
+    "prefill": ("context",),
+    "decode": ("generation", "context"),
+}
+
+
+class MatrixTask:
+    """One (mode, model, system, backend, version) matrix cell, resolved for the FPE planner.
+
+    The flat task fields stay readable as attributes: the role identity (``model_path`` for
+    aggregated serving, ``prefill_*`` / ``decode_*`` for disaggregated serving, which share one
+    model, system, backend and version) and the workload. Construction resolves the quant modes
+    of the checkpoint and the parallel search lists of each role; ``iter_parallel`` and
+    ``build_model_config`` then give the planner each worker topology and its model configuration.
+    """
+
+    def __init__(self, **fields: object) -> None:
+        vars(self).update(fields)
+        self.forward_model = "op_level"
+        self._roles = ("agg",) if self.serving_mode == "agg" else ("prefill", "decode")
+        prefix = "" if self.serving_mode == "agg" else "prefill_"
+        self._model = fields[f"{prefix}model_path"]
+        self._system = fields[f"{prefix}system_name"]
+        self._backend = fields[f"{prefix}backend_name"]
+        self._version = fields[f"{prefix}backend_version"]
+
+        replacement = _DSV4_NATIVE_FP4_TO_FP8_MODEL.get(self._model)
+        if replacement and perf_database.is_hopper_system(self._system):
+            raise ValueError(
+                f"{self._model} uses native FP4 routed-expert weights and is not supported on "
+                f"Hopper systems. Use {replacement} instead."
+            )
+        info = get_model_config_from_model_path(self._model)
+        self._raw_config = info.get("raw_config", {})
+        self._architecture = info["architecture"]
+        self._family = get_model_family(self._model)
+        self._is_moe = check_is_moe(self._model)
+
+        modes = self._checkpoint_quant_modes()
+        self._quant = {role: dict(modes) for role in self._roles}
+        # Large-EP coverage is keyed on the checkpoint MoE mode, before any hardware remap.
+        self._coverage = self._large_ep_coverage(modes["moe_quant_mode"])
+        self._lists = self._agg_lists() if self.serving_mode == "agg" else self._disagg_lists()
+        large_pp = (
+            self._is_moe
+            and self._family in _LARGE_PIPELINE_PARALLEL_MODEL_FAMILIES
+            and self.total_gpus >= 16
+            and perf_database.is_blackwell_system(self._system)
+        )
+        cp_list = [1, 2, 4, 8] if self._supports_cp() else [1]
+        # Disaggregated serving needs a GPU for each of its two workers.
+        if self.serving_mode == "agg":
+            if self.total_gpus < 0:
+                raise ValueError(f"total_gpus of agg must be no smaller than 0, got {self.total_gpus}")
+        elif self.total_gpus < 2:
+            raise ValueError(f"total_gpus must be greater than 2 for disagg, got {self.total_gpus}")
+        for role, lists in self._lists.items():
+            if large_pp:
+                for dim, extra in _LARGE_PIPELINE_PARALLEL_LISTS.items():
+                    lists[dim] = sorted(set(lists[dim]) | set(extra))
+            lists["num_gpu_list"] = [n for n in lists["num_gpu_list"] if n <= self.total_gpus]
+            # Prefill CP never runs on a decode worker.
+            lists["cp_list"] = [1] if role == "decode" else cp_list
+        self._fmha_from_data: set[str] = set()
+        for role in self._roles:
+            self._resolve_runtime_quant_modes(role)
+
+    def _checkpoint_quant_modes(self) -> dict[str, object]:
+        """Quant modes of the checkpoint, with the MoE mode mapped to the lane the backend runs."""
+        inferred = _infer_quant_modes_from_raw_config(self._raw_config)
+        moe = resolve_dsv4_moe_arch_mode(self._model, self._system, self._backend, None)
+        if moe is None:
+            moe = resolve_kimi_k3_moe_arch_mode(self._model, self._system, self._backend)
+        if moe is None:
+            moe = inferred.get("moe_quant_mode")
+        architectures = self._raw_config.get("architectures")
+        moe = resolve_vllm_moe_execution_mode(
+            moe,
+            self._backend,
+            architectures[0] if isinstance(architectures, list) else self._raw_config.get("architecture"),
+        )
+        if (
+            self._backend == "trtllm"
+            and self._model in _GPTOSS_BLACKWELL_MODELS
+            and perf_database.is_blackwell_system(self._system)
+        ):
+            moe = common.MoEQuantMode.w4a8_mxfp4_mxfp8
+        fallbacks = {
+            "gemm_quant_mode": common.GEMMQuantMode.bfloat16,
+            "moe_quant_mode": common.MoEQuantMode.bfloat16,
+            "kvcache_quant_mode": common.KVCacheQuantMode.bfloat16,
+            "fmha_quant_mode": common.FMHAQuantMode.bfloat16,
+            "comm_quant_mode": common.CommQuantMode.half,
+        }
+        resolved = dict(inferred, moe_quant_mode=moe)
+        return {key: fallback if resolved.get(key) is None else resolved[key] for key, fallback in fallbacks.items()}
+
+    def _resolve_runtime_quant_modes(self, role: str) -> None:
+        """Map the role's checkpoint quant modes to what the system, backend and perf data serve."""
+        modes = self._quant[role]
+        if not perf_database.is_blackwell_system(self._system):
+            # No native FP4 tensor cores: the runtimes dequantize FP4 weights to BF16.
+            if modes["gemm_quant_mode"] == common.GEMMQuantMode.nvfp4:
+                modes["gemm_quant_mode"] = common.GEMMQuantMode.nvfp4_wo
+            if modes["moe_quant_mode"] == common.MoEQuantMode.nvfp4:
+                modes["moe_quant_mode"] = common.MoEQuantMode.nvfp4_wo
+        if role == "decode":
+            return  # No generation table is keyed on the FMHA mode.
+        fp8, bf16 = common.FMHAQuantMode.fp8, common.FMHAQuantMode.bfloat16
+        if modes["fmha_quant_mode"] == bf16:
+            sm_version = perf_database.load_system_spec(self._system).get("gpu", {}).get("sm_version")
+            if trtllm_mla_runs_fp8(self._backend, sm_version, self._model, modes["kvcache_quant_mode"]):
+                modes["fmha_quant_mode"] = fp8  # TRT-LLM runs MLA attention in FP8 on an FP8 KV cache.
+        if modes["fmha_quant_mode"] != fp8:
+            return
+
+        # An inferred fp8 falls back to bfloat16 when bfloat16 has data in more of the context
+        # attention tables the role's topologies reach (fused and large-EP) than fp8 has.
+        regimes = {self._is_large_ep(role, topology) for topology in self.iter_parallel(role)} or {False}
+        ctx_ops = [
+            attention_op_keys(self._family, self._backend, large_ep, architecture=self._architecture)[0]
+            for large_ep in sorted(regimes)
+        ]
+        database = self._database()
+        if database is None:
+            return
+        gemm = modes["gemm_quant_mode"]
+        supported: dict[str, list[str]] = {}
+        for ctx_op in ctx_ops:
+            table = ctx_op
+            if ctx_op == "context_mla" and gemm != common.GEMMQuantMode.bfloat16:
+                # Mixed-precision attention projections bypass the profiled MLA module row.
+                excluded = attention_projection_exclusions(self._raw_config) & {"q", "kv", "o"}
+                if excluded and excluded != {"q", "kv", "o"}:
+                    table = "context_mla_granular"
+            supported[ctx_op] = perf_database.context_fmha_supported_modes(
+                database, table, modes["kvcache_quant_mode"], architecture=self._architecture, gemm_quant_mode=gemm
+            )
+        informative = [names for names in supported.values() if names]
+        if sum(bf16.name in names for names in informative) > sum(fp8.name in names for names in informative):
+            modes["fmha_quant_mode"] = bf16
+            self._fmha_from_data.add(role)
+
+    def _database(self):
+        """The cell's perf database view, or None when its data is not packaged."""
+        try:
+            return perf_database.get_database_view(
+                self._system,
+                self._backend,
+                self._version,
+                allow_missing_data=self.database_mode != common.DatabaseMode.SILICON.name,
+                database_mode=self.database_mode,
+                transfer_policy=self.transfer_policy,
+            )
+        except Exception as exc:
+            if isinstance(exc, FileNotFoundError) or perf_database.has_perf_data_not_available_cause(exc):
+                return None
+            raise
+
+    def _gpus_per_node(self) -> int:
+        spec = perf_database.load_system_spec(self._system)
+        return int(spec.get("node", {}).get("num_gpus_per_node", 0) or 0)
+
+    def _supports_cp(self) -> bool:
+        model_class = _MODEL_REGISTRY.get(self._family)
+        return model_class is not None and model_class.supports_cp(self._backend)
+
+    def _large_ep_coverage(self, moe_quant_mode: common.MoEQuantMode) -> dict[str, dict[str, set[int]]]:
+        """``{phase: {comm_backend: {moe_ep, ...}}}`` the perf data can price as large EP.
+
+        An EP size counts for a phase when a communication backend of this framework has
+        all-to-all data for the model shape at that EP and node span, admits the configuration,
+        and the expert-compute table covers the shape. Missing data gives ``{}``.
+        """
+        if not self._is_moe or self._family not in LARGE_EP_READY_FAMILIES:
+            return {}
+        try:
+            shape = MoEBlockShape.from_model_info(_get_model_info(self._model))
+        except Exception:  # not a MoE checkpoint, or an unparsable config
+            return {}
+        gpus_per_node = self._gpus_per_node()
+        sm_version = perf_database.load_system_spec(self._system).get("gpu", {}).get("sm_version")
+        sm_version = int(sm_version) if sm_version is not None else None
+        database = self._database()
+        a2a_probe = getattr(database, "moe_a2a_coverage", None)
+        coverage: dict[str, dict[str, set[int]]] = {}
+        if not gpus_per_node or a2a_probe is None:
+            return coverage
+        for phase in ("context", "generation"):
+            a2a = a2a_probe(shape.hidden_size, shape.topk, shape.num_experts, moe_quant_mode, phase)
+            compute = moe_compute_coverage(
+                database,
+                backend_name=self._backend,
+                hidden_size=shape.hidden_size,
+                inter_size=shape.moe_inter_size,
+                topk=shape.topk,
+                num_experts=shape.num_experts,
+                quant_mode=moe_quant_mode,
+                phase=phase,
+            )
+            per_backend: dict[str, set[int]] = {}
+            for name, comm_backend in MOE_A2A_BACKENDS.items():
+                if self._backend not in comm_backend.frameworks or phase not in comm_backend.inference_phases:
+                    continue
+                eps = {
+                    ep
+                    for ep in compute
+                    if a2a_covers_parallel(
+                        a2a.get(name, set()),
+                        framework=self._backend,
+                        comm_backend=name,
+                        moe_ep_size=ep,
+                        expected_nodes=nodes_for(ep, gpus_per_node),
+                        gpus_per_node=gpus_per_node,
+                    )
+                    and comm_backend.feasible(
+                        topk=shape.topk,
+                        num_experts=shape.num_experts,
+                        moe_tp_size=1,
+                        moe_ep_size=ep,
+                        sm_version=sm_version,
+                    )
+                }
+                if eps:
+                    per_backend[name] = eps
+            if per_backend:
+                coverage[phase] = per_backend
+        return coverage
+
+    def _large_ep_eps(self, role: str) -> set[int]:
+        """Covered EP sizes, in every phase the role needs, that span more than one node."""
+        gpus_per_node = self._gpus_per_node()
+        per_phase = [set().union(*self._coverage.get(phase, {}).values()) for phase in _LARGE_EP_PHASES[role]]
+        return {ep for ep in set.intersection(*per_phase) if ep > gpus_per_node}
+
+    def _is_large_ep(self, role: str, topology) -> bool:
+        """Whether the perf data prices this topology with a MoE communication backend."""
+        _tp, _pp, dp, moe_tp, moe_ep, _cp = topology
+        if moe_tp != 1 or moe_ep <= 1:
+            return False
+        resolved = select_moe_comm_backend(
+            self._coverage, backend_name=self._backend, attention_dp_size=dp, moe_ep_size=moe_ep
+        )
+        return set(_LARGE_EP_PHASES[role]) <= set(resolved)
+
+    def _agg_lists(self) -> dict[str, dict[str, list[int]]]:
+        sizes = [1, 2, 4, 8, 16] if self._is_moe or self._system in ("gb200", "gb300") else [1, 2, 4, 8]
+        moe_sizes = sizes if self._is_moe else [1]
+        lists = {"num_gpu_list": sizes, "tp_list": sizes, "pp_list": [1], "dp_list": moe_sizes}
+        lists.update(moe_tp_list=moe_sizes, moe_ep_list=moe_sizes)
+        eps = sorted(self._large_ep_eps("agg"))
+        if eps:
+            # The worker explores both regimes: the fused defaults and the multi-node EP ladder.
+            ladder = _AGG_LARGE_EP_SIZES.get(self._backend, eps)
+            for dim in ("num_gpu_list", "dp_list", "moe_ep_list"):
+                lists[dim] = sorted(set(lists[dim]) | set(ladder))
+        return {"agg": lists}
+
+    def _disagg_lists(self) -> dict[str, dict[str, list[int]]]:
+        def defaults(large_ep: bool) -> dict[str, dict[str, list[int]]]:
+            pair = build_disagg_parallel_lists(
+                backend_name=self._backend,
+                is_moe=self._is_moe,
+                prefill_system=self._system,
+                decode_system=self._system,
+                prefill_enable_wideep=large_ep,
+                decode_enable_wideep=large_ep,
+                moe_backend=None,
+            )
+            return dict(zip(self._roles, pair, strict=True))
+
+        fused, wide = defaults(False), defaults(True)
+        resolved = {}
+        for role in self._roles:
+            lists = fused[role]
+            eps = sorted(self._large_ep_eps(role))
+            if eps:
+                # A covered role explores both regimes; vLLM's ladder is the covered EP sizes.
+                lists = {dim: sorted(set(values) | set(wide[role][dim])) for dim, values in lists.items()}
+                if self._backend == "vllm":
+                    for dim in ("num_gpu_per_worker", "dp_list", "moe_ep_list"):
+                        lists[dim] = sorted(set(lists[dim]) | set(eps))
+            lists = dict(lists)
+            lists["num_gpu_list"] = lists.pop("num_gpu_per_worker")
+            resolved[role] = lists
+        return resolved
+
+    def iter_parallel(self, role: str):
+        """Yield the role's ``[tp, pp, dp, moe_tp, moe_ep, cp]`` worker topologies."""
+        backend = common.BackendName[self._backend]
+        parallel = enumerate_parallel_config(**self._lists[role], is_moe=self._is_moe, backend=backend)
+        if self._family == "MUSEGLIMMER" and backend == common.BackendName.sglang:
+            # SGLang rejects a mixed attention TP/CP topology for Muse.
+            parallel = [cfg for cfg in parallel if cfg[5] == 1 or (cfg[0] == 1 and cfg[2] == 1)]
+        return iter(parallel)
+
+    def build_model_config(self, *, role: str, parallel) -> sdk_config.ModelConfig:
+        """Model configuration of one worker topology of the role."""
+        tp, pp, dp, moe_tp, moe_ep, cp = parallel
+        model_config = sdk_config.ModelConfig(
+            tp_size=tp,
+            pp_size=pp,
+            attention_dp_size=dp,
+            moe_tp_size=moe_tp,
+            moe_ep_size=moe_ep,
+            cp_size=cp,
+            **self._quant[role],
+            forward_model=self.forward_model or "op_level",
+            num_gpus_per_node=self._gpus_per_node() or None,
+            system=self._system,
+            _gemm_quant_mode_is_explicit=False,
+            _fmha_quant_mode_from_data=role in self._fmha_from_data,
+        )
+        # Large EP is a property of the topology: the data decides its communication backend.
+        resolve_model_config_moe_comm(
+            model_config,
+            model_path=self._model,
+            backend_name=self._backend,
+            database=self._database(),
+            required_phases=_LARGE_EP_PHASES[role],
+            coverage_snapshot=self._coverage,
+        )
+        if role != "decode":
+            resolve_sglang_mla_compute(
+                model_config,
+                self._model,
+                self._backend,
+                self._version,
+                perf_database.load_system_spec(self._system),
+                fmha_quant_mode_explicit=False,
+            )
+        return model_config
+
+
 class SupportMatrix:
     """
     Helper to generate and validate the model/system/backend/version support matrix.
@@ -753,7 +1138,10 @@ class SupportMatrix:
         constraints: TestConstraints,
         image_workload: ImageWorkload | None = None,
         database_mode: str | None = None,
-    ) -> Task:
+        task_type: type | None = None,
+    ) -> MatrixTask:
+        # ``task_type`` is the legacy AIC Task for _run_mode; the FPE planner takes the default.
+        task_type = task_type or MatrixTask
         # ``database_mode`` is supplied per-pass by run_single_test's silicon-first /
         # hybrid-rescue two-pass ("SILICON" then "HYBRID"); the env is only a fallback
         # default for any direct caller.
@@ -783,7 +1171,7 @@ class SupportMatrix:
             )
         if mode == "disagg":
             # v2 disagg forbids shared top-level worker fields; fan out to both roles.
-            return Task(
+            return task_type(
                 serving_mode="disagg",
                 prefill_model_path=model,
                 decode_model_path=model,
@@ -795,7 +1183,7 @@ class SupportMatrix:
                 decode_backend_version=version,
                 **common_kwargs,
             )
-        return Task(
+        return task_type(
             serving_mode="agg",
             model_path=model,
             system_name=system,
@@ -816,6 +1204,9 @@ class SupportMatrix:
         image_workload: ImageWorkload | None = None,
         database_mode: str | None = None,
     ) -> pd.DataFrame | None:
+        # The legacy AIC sweep: this runner and its Task go away together with that sweep.
+        from aisim.sdk.task_v2 import Task
+
         task = SupportMatrix._create_task(
             mode=mode,
             model=model,
@@ -825,6 +1216,7 @@ class SupportMatrix:
             constraints=constraints,
             image_workload=image_workload,
             database_mode=database_mode,
+            task_type=Task,
         )
         pareto_df = task.run()
         if pareto_df is None:

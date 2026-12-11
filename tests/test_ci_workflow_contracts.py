@@ -30,7 +30,6 @@ import yaml
 
 from scripts.ci import check_python_licenses as python_licenses
 from scripts.ci import generate_license_evidence as license_evidence
-from scripts.ci import readme_rc_wheels as rc_wheels
 from scripts.ci import select_full_ci as full_ci_selector
 from scripts.ci.check_application_test_inventory import Inventory, assignment
 from scripts.ci.require_fast_ci import REQUIRED_JOBS, GateError, latest_run, require_fast_ci, verify_jobs
@@ -645,6 +644,84 @@ def test_fast_prerequisite_waits_with_a_bounded_timeout(status):
     assert now[0] == 20
 
 
+@pytest.mark.parametrize("status", ["queued", "in_progress", "completed"])
+def test_fast_prerequisite_waits_for_job_metadata_after_run_completion(status):
+    now = [0]
+    job_reads = []
+
+    def api(endpoint):
+        if "/jobs?" in endpoint:
+            assert "/attempts/1/" in endpoint
+            jobs = _fast_jobs()
+            if not job_reads:
+                jobs[0].update(status=status, conclusion=None)
+            job_reads.append(endpoint)
+            return [{"jobs": jobs}]
+        return [{"workflow_runs": [_fast_run()]}]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    assert _require_fast(api, timeout=20, interval=15, clock=lambda: now[0], sleep=sleep) == _fast_run()
+    assert len(job_reads) == 2
+    assert now[0] == 15
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "completed"])
+def test_fast_prerequisite_never_accepts_persistently_incomplete_job_metadata(status):
+    now = [0]
+    jobs = _fast_jobs()
+    jobs[0].update(status=status, conclusion=None)
+
+    def api(endpoint):
+        return [{"jobs": jobs}] if "/jobs?" in endpoint else [{"workflow_runs": [_fast_run()]}]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    with pytest.raises(GateError, match="No complete Fast CI evidence.*within 20s"):
+        _require_fast(api, timeout=20, interval=15, clock=lambda: now[0], sleep=sleep)
+    assert now[0] == 20
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"head_sha": "b" * 40},
+        *({"conclusion": result} for result in ["failure", "cancelled", "skipped", "neutral", "timed_out"]),
+    ],
+)
+def test_fast_prerequisite_does_not_retry_invalid_job_evidence(override):
+    jobs = _fast_jobs()
+    jobs[0].update(override)
+
+    def api(endpoint):
+        return [{"jobs": jobs}] if "/jobs?" in endpoint else [{"workflow_runs": [_fast_run()]}]
+
+    def sleep(_):
+        pytest.fail("Invalid job evidence must fail immediately")
+
+    with pytest.raises(GateError, match="wrong-commit job"):
+        _require_fast(api, sleep=sleep)
+
+
+def test_fast_prerequisite_checks_for_a_new_failed_attempt_while_job_metadata_is_pending():
+    reads = []
+
+    def api(endpoint):
+        if "/jobs?" in endpoint:
+            jobs = _fast_jobs()
+            jobs[0].update(status="in_progress", conclusion=None)
+            return [{"jobs": jobs}]
+        run = _fast_run() if not reads else _fast_run(run_attempt=2, conclusion="failure")
+        reads.append(endpoint)
+        return [{"workflow_runs": [run]}]
+
+    with pytest.raises(GateError, match="Latest Fast CI run 10 finished with failure"):
+        _require_fast(api, sleep=lambda _: None)
+    assert len(reads) == 2
+
+
 def test_fast_prerequisite_rechecks_a_rerun_started_during_job_inspection():
     reads = [0]
 
@@ -745,7 +822,6 @@ def test_fast_prerequisite_cli_errors_leave_success_summary_unwritten(tmp_path, 
         ("tests/golden/generator/test_contract.py", set(), "unit"),
         ("tests/integration/test_new.py", set(), "integration-build"),
         ("tests/cross_package/test_public_api.py", set(), "contracts"),
-        ("tests/e2e/cli/test_new.py", {"build"}, "cli-build"),
         ("tests/e2e/support_matrix/test_new.py", {"build"}, "integration-build"),
         ("tests/e2e/tools/test_new.py", {"build"}, "integration-build"),
     ],
@@ -758,7 +834,7 @@ def test_collected_inventory_assigns_cases_without_requiring_unit_markers(path, 
 
 
 def test_collected_inventory_requires_explicit_manual_exceptions():
-    path = "tests/e2e/cli/test_full_sweep.py"
+    path = "tests/e2e/tools/test_full_sweep.py"
     with pytest.raises(ValueError, match="unassigned collected test"):
         assignment(path, {"e2e", "sweep"}, {})
     assert assignment(path, {"e2e", "sweep"}, {path: "manual compatibility sweep"}) == (
@@ -1129,7 +1205,6 @@ def test_full_ci_owns_migrated_expensive_suites() -> None:
         "contracts",
         "unit",
         "integration-build",
-        "cli-build",
     }
     application_commands = _run_commands(jobs["application-tests"])
     compatibility_commands = _run_commands(jobs["python-compatibility"])
@@ -1147,7 +1222,6 @@ def test_full_ci_owns_migrated_expensive_suites() -> None:
     ]
     assert all(step["working-directory"] == "python/aisim" for step in integration_build_steps)
     assert "scripts/ci/check_application_test_inventory.py" in application_commands
-    assert "tests/e2e/cli" in application_commands
     assert "tests/e2e/support_matrix" in application_commands
     assert "tests/e2e/tools" in application_commands
     assert "test_core_public_api.py" not in application_commands
@@ -1163,24 +1237,13 @@ def test_full_ci_owns_migrated_expensive_suites() -> None:
     assert "--ignore=tests/fpm_accuracy" not in contract_command
     assert "--ignore=tests/test_ci_workflow_contracts.py" in contract_command
 
-    recommendation_path = "tests/e2e/cli/test_cli_recommend.py"
-    recommendation_steps = [
-        step for step in jobs["application-tests"]["steps"] if recommendation_path in step.get("run", "")
-    ]
-    assert len(recommendation_steps) == 2
-    assert "-n auto" not in recommendation_steps[0]["run"]
-    assert f"--ignore={recommendation_path}" in recommendation_steps[1]["run"]
-
     build_marker_files = {
         path.relative_to(REPOSITORY_ROOT / "python" / "aisim").as_posix()
         for path in (REPOSITORY_ROOT / "python" / "aisim" / "tests").rglob("test_*.py")
         if "pytest.mark.build" in path.read_text(encoding="utf-8")
     }
     assert build_marker_files
-    assert all(
-        path.startswith(("tests/e2e/cli/", "tests/e2e/support_matrix/", "tests/e2e/tools/"))
-        for path in build_marker_files
-    )
+    assert all(path.startswith(("tests/e2e/support_matrix/", "tests/e2e/tools/")) for path in build_marker_files)
 
     regression = jobs["engine-golden-regression"]
     regression_commands = _run_commands(regression)
@@ -1235,464 +1298,48 @@ def test_readme_checks_remain_in_full_ci_without_standalone_daily_jobs() -> None
         assert all(name not in path.read_text() for path in WORKFLOW_ROOT.glob("*.yml"))
 
 
-def _rc_producer():
-    artifact = {
-        "name": "bundle-manifest",
-        "expired": False,
-        "workflow_run": {
-            "id": 10,
-            "repository_id": 123,
-            "head_repository_id": 123,
-            "head_sha": "a" * 40,
-        },
-    }
-    run = {
-        "id": 10,
-        "status": "completed",
-        "conclusion": "success",
-        "path": ".github/workflows/ci.yml",
-        "event": "push",
-        "head_branch": "main",
-        "head_sha": "a" * 40,
-        "repository": {"id": 123},
-        "head_repository": {"id": 123},
-    }
-    env = {
-        "GITHUB_REPOSITORY": "ai-dynamo/aisim",
-        "GITHUB_REPOSITORY_ID": "123",
-        "GITHUB_RUN_ID": "20",
-        "GITHUB_REF_NAME": "pull-request/42",
-        "GITHUB_SHA": "b" * 40,
-        "RC_PR_NUMBER": "42",
-    }
-    return artifact, run, env
-
-
-def test_rc_wheels_reuse_only_successful_main_or_exact_current_pr():
-    artifact, run, env = _rc_producer()
-
-    def request(endpoint):
-        return {"artifacts": [artifact]} if "/artifacts?" in endpoint else run
-
-    assert rc_wheels.find_producer("bundle", env, request) == {
-        "run-id": "10",
-        "scope": "preview",
-        "pr-number": "",
-    }
-    run["head_branch"] = env["GITHUB_REF_NAME"]
-    run["head_sha"] = artifact["workflow_run"]["head_sha"] = env["GITHUB_SHA"]
-    assert rc_wheels.find_producer("bundle", env, request) == {
-        "run-id": "10",
-        "scope": "pr",
-        "pr-number": "42",
-    }
-    run["head_sha"] = artifact["workflow_run"]["head_sha"] = "c" * 40
-    assert rc_wheels.find_producer("bundle", env, request)["run-id"] == ""
-
-
-@pytest.mark.parametrize(
-    ("target", "key", "value"),
-    [
-        ("artifact", "expired", True),
-        ("artifact", "name", "other-manifest"),
-        ("producer", "head_repository_id", 999),
-        ("producer", "repository_id", 999),
-        ("producer", "id", 20),
-        ("run", "status", "in_progress"),
-        ("run", "conclusion", "failure"),
-        ("run", "path", ".github/workflows/untrusted.yml"),
-        ("run", "event", "pull_request"),
-        ("run", "head_branch", "pull-request/99"),
-        ("run", "head_sha", "d" * 40),
-        ("run", "repository", {"id": 999}),
-        ("run", "head_repository", {"id": 999}),
-    ],
-)
-def test_rc_wheels_reject_untrusted_incomplete_or_superseded_producers(target, key, value):
-    artifact, run, env = _rc_producer()
-    {"artifact": artifact, "producer": artifact["workflow_run"], "run": run}[target][key] = value
-
-    def request(endpoint):
-        return {"artifacts": [artifact]} if "/artifacts?" in endpoint else run
-
-    assert rc_wheels.find_producer("bundle", env, request)["run-id"] == ""
-
-
-def test_rc_wheels_discovery_paginates_past_expired_manifests():
-    artifact, run, env = _rc_producer()
-    calls = []
-
-    def request(endpoint):
-        calls.append(endpoint)
-        if parse_qs(urlsplit(endpoint).query).get("page") == ["1"]:
-            return {"artifacts": [{**artifact, "expired": True}] * 100}
-        return {"artifacts": [artifact]} if "/artifacts?" in endpoint else run
-
-    assert rc_wheels.find_producer("bundle", env, request)["run-id"] == "10"
-    assert any("page=2" in call for call in calls)
-
-
-RC_OS_RELEASE = (
-    'PRETTY_NAME="Ubuntu 24.04.3 LTS"\nID=ubuntu\nVERSION_ID="24.04"\nVERSION="24.04.3 LTS (Noble Numbat)"\n'
-)
-
-
-def _rc_dpkg_database():
-    """A trimmed noble runner database: package -> (version, Pre-Depends/Depends, Provides, status)."""
-    return {
-        "build-essential": ("12.10ubuntu1", "libc6-dev | libc-dev, gcc (>= 4:12.3), g++, make, dpkg-dev", ""),
-        "gcc": ("4:13.2.0-7ubuntu1", "cpp (= 4:13.2.0-7ubuntu1), gcc-13 (>= 13.2.0-11~)", "c-compiler"),
-        "g++": ("4:13.2.0-7ubuntu1", "gcc (= 4:13.2.0-7ubuntu1), g++-13 (>= 13.2.0-11~)", "c++-compiler"),
-        "cpp": ("4:13.2.0-7ubuntu1", "cpp-13 (>= 13.2.0-11~)", ""),
-        "cpp-13": ("13.3.0-6ubuntu2~24.04.1", "gcc-13-base (= 13.3.0-6ubuntu2~24.04.1)", ""),
-        "gcc-13": ("13.3.0-6ubuntu2~24.04.1", "cpp-13 (= 13.3.0-6ubuntu2~24.04.1), binutils (>= 2.42), libc6", ""),
-        "gcc-13-base": ("13.3.0-6ubuntu2~24.04.1", "", ""),
-        "g++-13": ("13.3.0-6ubuntu2~24.04.1", "gcc-13 (= 13.3.0-6ubuntu2~24.04.1), libstdc++-13-dev", ""),
-        "libstdc++-13-dev": ("13.3.0-6ubuntu2~24.04.1", "libc6-dev (>= 2.13-0ubuntu6), libstdc++6", ""),
-        "libstdc++6": ("14.2.0-4ubuntu2~24.04.1", "libgcc-s1, libc6 (>= 2.36)", ""),
-        "libgcc-s1": ("14.2.0-4ubuntu2~24.04.1", "libc6 (>= 2.35)", ""),
-        "binutils": ("2.42-4ubuntu2.10", "libc6 (>= 2.38)", ""),
-        "make": ("4.3-4.1build2", "libc6 (>= 2.34)", ""),
-        "dpkg-dev": ("1.22.6ubuntu6.6", "perl:any, make, binutils", ""),
-        "libc6": ("2.39-0ubuntu8.12", "libgcc-s1", ""),
-        "libc6-dev": ("2.39-0ubuntu8.12", "libc6 (= 2.39-0ubuntu8.12), libc-dev-bin, linux-libc-dev", "libc-dev"),
-        "libc-dev-bin": ("2.39-0ubuntu8.11", "libc6", "", "rc "),
-        "linux-libc-dev": ("6.8.0-149.149", "", ""),
-        "cmake": ("3.28.3-1build7", "cmake-data (= 3.28.3-1build7), libc6, libstdc++6", ""),
-        "cmake-data": ("3.28.3-1build7", "", ""),
-        "libclang-dev": ("1:18.0-59~exp2", "libclang-18-dev", ""),
-        "libclang-18-dev": ("1:18.1.3-1ubuntu1", "libclang1-18 (= 1:18.1.3-1ubuntu1)", ""),
-        "libclang1-18": ("1:18.1.3-1ubuntu1", "libc6, libstdc++6", ""),
-        "libhwloc-dev": ("2.10.0-1build1", "libhwloc15 (= 2.10.0-1build1)", ""),
-        "libhwloc15": ("2.10.0-1build1", "libc6, libudev1 (>= 183)", ""),
-        "libudev-dev": ("255.4-1ubuntu8.18", "libudev1 (= 255.4-1ubuntu8.18)", ""),
-        "libudev1": ("255.4-1ubuntu8.18", "libc6", ""),
-        "pkg-config": ("1.8.1-2build1", "pkgconf", ""),
-        "pkgconf": ("1.8.1-2build1", "libc6", "pkg-config"),
-        "protobuf-compiler": ("3.21.12-8.2ubuntu0.4", "libprotoc32t64 (= 3.21.12-8.2ubuntu0.4)", ""),
-        "libprotoc32t64": ("3.21.12-8.2ubuntu0.4", "libc6, libstdc++6", ""),
-        # Installed in the job but unreachable from the build prerequisites.
-        "gh": ("2.45.0-1ubuntu0.3", "libc6 (>= 2.34)", ""),
-        "systemd": ("255.4-1ubuntu8.18", "libudev1, libc6", ""),
-        "tzdata": ("2025b-0ubuntu0.24.04.1", "debconf", ""),
-    }
-
-
-def _fake_rc_runner(tmp_path, monkeypatch, packages):
-    for key in ("AISIM_RC_REVISION", "DYNAMO_RC_REVISION"):
-        monkeypatch.setenv(key, "a" * 40)
-    monkeypatch.setenv("RC_JOB_IMAGE", "runner:2.336.0")
-    monkeypatch.setenv("RC_STORAGE_REPO", "sw-dynamo-aisimulate-pr-pypi-local")
-    monkeypatch.setenv("RC_STORAGE_URL", "https://artifactory.invalid/artifactory")
-    os_release = tmp_path / "os-release"
-    os_release.write_text(RC_OS_RELEASE)
-    monkeypatch.setattr(rc_wheels, "OS_RELEASE", os_release)
-    monkeypatch.setattr(rc_wheels.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(rc_wheels.platform, "machine", lambda: "x86_64")
-
-    def check_output(command, text=False):
-        if command[0] != "dpkg-query":
-            return "pinned tool version"
-        if command[2] == f"--showformat={rc_wheels.INVENTORY_FORMAT}":
-            return "".join(f"{name}={entry[0]}\n" for name, entry in sorted(packages.items())).encode()
-        assert command[2] == f"--showformat={rc_wheels.DEPENDENCY_FORMAT}" and text
-        return "".join(
-            f"{(entry + ('ii ',))[3]}\t{name}\t{entry[0]}\t{entry[2]}\t, {entry[1]}\n"
-            for name, entry in sorted(packages.items())
-        )
-
-    monkeypatch.setattr(rc_wheels.subprocess, "check_output", check_output)
-    for relative in rc_wheels.INPUTS:
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("original")
-    return os_release
-
-
-def _rc_key(tmp_path):
-    return rc_wheels.handoff_name(rc_wheels.identity(tmp_path))
-
-
-@pytest.mark.parametrize("changed_input", rc_wheels.INPUTS)
-def test_rc_wheels_build_recipe_changes_invalidate_reuse(tmp_path, monkeypatch, changed_input):
-    os_release = _fake_rc_runner(tmp_path, monkeypatch, _rc_dpkg_database())
-    original = _rc_key(tmp_path)
-    (tmp_path / changed_input).write_text("changed")
-    assert _rc_key(tmp_path) != original
-    (tmp_path / changed_input).write_text("original")
-    monkeypatch.setenv("RC_JOB_IMAGE", "runner:new-version")
-    assert _rc_key(tmp_path) != original
-    monkeypatch.setenv("RC_JOB_IMAGE", "runner:2.336.0")
-    os_release.write_text(RC_OS_RELEASE.replace('VERSION_ID="24.04"', 'VERSION_ID="26.04"'))
-    assert _rc_key(tmp_path) != original
-    os_release.write_text(RC_OS_RELEASE)
-    monkeypatch.setenv("RC_STORAGE_REPO", "sw-dynamo-aisimulate-pypi-local")
-    assert _rc_key(tmp_path) != original
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        # Packages the build cannot reach, and a removed package's leftover record.
-        {"gh": "2.83.0-1"},
-        {"systemd": "255.4-1ubuntu8.19"},
-        {"tzdata": "2026a-0ubuntu0.24.04.1"},
-        {"libc-dev-bin": "2.40-1ubuntu1"},
-    ],
-    ids=["gh", "systemd", "tzdata", "removed"],
-)
-def test_rc_wheels_key_ignores_unrelated_packages(tmp_path, monkeypatch, changes):
-    packages = _rc_dpkg_database()
-    os_release = _fake_rc_runner(tmp_path, monkeypatch, packages)
-    original, evidence = _rc_key(tmp_path), rc_wheels.environment()
-    for name, version in changes.items():
-        packages[name] = (version, *packages[name][1:])
-    assert _rc_key(tmp_path) == original
-    # The full inventory still records the drift, outside the key.
-    changed = rc_wheels.environment()
-    assert changed["packages_sha256"] != evidence["packages_sha256"]
-    assert {f"{name}={version}" for name, version in changes.items()} <= set(changed["packages"])
-    os_release.write_text(RC_OS_RELEASE.replace("24.04.3", "24.04.4"))
-    assert _rc_key(tmp_path) == original
-    assert rc_wheels.environment()["os_release_sha256"] != evidence["os_release_sha256"]
-
-
-def test_rc_wheels_kernel_header_revision_pair_invalidates_cached_build(tmp_path, monkeypatch):
-    packages = _rc_dpkg_database()
-    _fake_rc_runner(tmp_path, monkeypatch, packages)
-    original = rc_wheels.identity(tmp_path)
-    assert packages["linux-libc-dev"][0] == "6.8.0-149.149"
-    (tmp_path / "rc-build-inputs.json").write_text(json.dumps(original))
-
-    # This Ubuntu revision pair changes public headers despite the same upstream version.
-    packages["linux-libc-dev"] = ("6.8.0-151.151", *packages["linux-libc-dev"][1:])
-    changed = rc_wheels.identity(tmp_path)
-    assert rc_wheels.handoff_name(changed) != rc_wheels.handoff_name(original)
-    assert original["image"]["build_packages"]["linux-libc-dev"] == "6.8.0-149.149"
-    assert changed["image"]["build_packages"]["linux-libc-dev"] == "6.8.0-151.151"
-    with pytest.raises(ValueError, match="build inputs"):
-        rc_wheels.verify(tmp_path, changed)
-
-
-@pytest.mark.parametrize(
-    ("package", "version"),
-    [
-        ("libudev-dev", "255.4-1ubuntu8.19"),
-        ("libudev1", "255.4-1ubuntu8.19"),
-        ("libc6", "2.39-0ubuntu8.13"),
-        ("libc6-dev", "2.39-0ubuntu8.13"),
-        ("gcc-13", "13.3.0-6ubuntu2~24.04.2"),
-        ("libstdc++-13-dev", "13.3.0-6ubuntu2~24.04.2"),
-        ("binutils", "2.42-4ubuntu2.11"),
-        ("dpkg-dev", "1.22.6ubuntu6.7"),
-        ("build-essential", "12.10ubuntu1.1"),
-        ("libclang-18-dev", "1:18.1.3-1ubuntu2"),
-        ("libprotoc32t64", "3.21.12-8.2ubuntu0.5"),
-        ("cmake", "3.28.3-1build8"),
-        ("pkgconf", "1.8.1-2build2"),
-        ("libhwloc15", "2.10.0-1build2"),
-    ],
-)
-def test_rc_wheels_native_package_revision_changes_invalidate_reuse(tmp_path, monkeypatch, package, version):
-    packages = _rc_dpkg_database()
-    _fake_rc_runner(tmp_path, monkeypatch, packages)
-    original = _rc_key(tmp_path)
-    packages[package] = (version, *packages[package][1:])
-    assert _rc_key(tmp_path) != original
-
-
-@pytest.mark.parametrize(
-    ("package", "version"),
-    [
-        ("gcc-13", "13.4.0-1ubuntu1~24.04"),  # C compiler, behind the gcc meta package
-        ("libstdc++-13-dev", "14.2.0-4ubuntu2~24.04"),  # C++ headers
-        ("binutils", "2.43-1ubuntu1"),  # linker
-        ("libc6", "2.40-1ubuntu1"),  # glibc
-        ("linux-libc-dev", "6.11.0-8.8"),  # kernel headers
-        ("libclang-18-dev", "1:18.1.8-1ubuntu1"),  # bindgen, behind the libclang-dev meta package
-        ("libprotoc32t64", "3.25.3-1ubuntu1"),  # protoc
-        ("cmake", "3.30.3-1"),
-        ("pkgconf", "2.1.0-1"),  # provider behind pkg-config
-        ("libhwloc15", "2.11.0-1"),
-        ("libudev-dev", "256.1-1ubuntu1"),
-    ],
-)
-def test_rc_wheels_toolchain_and_library_changes_invalidate_reuse(tmp_path, monkeypatch, package, version):
-    packages = _rc_dpkg_database()
-    _fake_rc_runner(tmp_path, monkeypatch, packages)
-    original = _rc_key(tmp_path)
-    packages[package] = (version, *packages[package][1:])
-    assert _rc_key(tmp_path) != original
-
-
-def test_rc_wheels_key_follows_new_build_dependencies(tmp_path, monkeypatch):
-    packages = _rc_dpkg_database()
-    _fake_rc_runner(tmp_path, monkeypatch, packages)
-    original = _rc_key(tmp_path)
-    assert "tzdata" not in rc_wheels.build_packages()
-    packages["libhwloc15"] = (packages["libhwloc15"][0], "libc6, libudev1 (>= 183), tzdata", "")
-    assert "tzdata" in rc_wheels.build_packages()
-    assert _rc_key(tmp_path) != original
-
-
-@pytest.mark.parametrize("removed", [True, False], ids=["removed", "never-installed"])
-def test_rc_wheels_require_every_build_prerequisite(tmp_path, monkeypatch, removed):
-    packages = _rc_dpkg_database()
-    _fake_rc_runner(tmp_path, monkeypatch, packages)
-    if removed:
-        packages["libudev-dev"] = (*packages["libudev-dev"][:3], "rc ")
-    else:
-        del packages["libudev-dev"]
-    with pytest.raises(ValueError, match="libudev-dev"):
-        rc_wheels.identity(tmp_path)
-
-
-def test_rc_wheels_key_covers_every_native_prerequisite_except_gh():
-    job = _workflow("readme-checks.yml")["jobs"]["dynamo"]
-    install = re.search(r"apt-get install -y ([^\n]+)", _run_commands(job))
-    assert install is not None
-    installed = set(install[1].split())
-    assert set(rc_wheels.BUILD_PACKAGES) <= installed
-    assert installed - set(rc_wheels.BUILD_PACKAGES) == {"gh"}
-
-
-def test_main_rc_producers_share_test_storage_with_pr_consumers():
+def test_readme_profiles_run_without_storage_credentials() -> None:
     workflow = _workflow("readme-checks.yml")
-    job = workflow["jobs"]["dynamo"]
-    assert job["environment"] == "pr-wheel-staging"
-    prepare = next(step for step in job["steps"] if step.get("id") == "rc-wheels")
-    assert prepare["env"]["RC_STORAGE_REPO"] == "${{ vars.WHEEL_STORAGE_REPO }}"
-    upload = next(
-        step
-        for step in job["steps"]
-        if step.get("uses", "").endswith("/wheel-storage") and step["with"]["mode"] == "upload"
+    job = workflow["jobs"]["commands"]
+    matrix = re.fullmatch(
+        r"\$\{\{ fromJSON\(inputs.daily && '([^']+)' \|\| '([^']+)'\) \}\}", job["strategy"]["matrix"]["profile"]
     )
-    assert upload["with"]["scope"] == "${{ inputs.pr_number != '' && 'pr' || 'preview' }}"
-    assert job["runs-on"] == "prod-aisim-default-amd64-v1"
-    assert job["container"] == "${{ vars.CI_JOB_CONTAINER_IMAGE }}"
-    commands = _run_commands(job)
-    assert commands.index("socket.getaddrinfo") < commands.index("readme_rc_wheels.py prepare")
-    assert commands.index("apt-get install") < commands.index("readme_rc_wheels.py prepare")
+    assert matrix is not None
+    assert sorted(json.loads(matrix[1])) == ["development", "dynamo", "macos", "release"]
+    assert sorted(json.loads(matrix[2])) == ["dynamo", "source"]
+    assert job["runs-on"] == "${{ matrix.profile == 'macos' && 'macos-15' || 'ubuntu-24.04' }}"
+    assert "environment" not in job and "secrets" not in workflow["on"]["workflow_call"]
+    assert "secrets." not in json.dumps(job)
+    caller = _workflow("ci.yml")["jobs"]["readme-commands"]
+    assert "secrets" not in caller
+    assert caller["permissions"] == workflow["permissions"] == {"contents": "read"}
+    execute = next(step for step in job["steps"] if "--profile" in step.get("run", ""))
+    assert "if" not in execute and execute["env"]["PROFILE"] == "${{ matrix.profile }}"
+    evidence = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert evidence["if"] == "always()" and evidence["with"]["name"] == "readme-${{ matrix.profile }}"
 
 
-@pytest.mark.parametrize(
-    "producer",
-    [
-        {"run-id": "", "scope": "", "pr-number": ""},
-        {"run-id": "10", "scope": "preview", "pr-number": ""},
-        {"run-id": "11", "scope": "pr", "pr-number": "42"},
-    ],
-    ids=["cold", "trusted-main", "exact-pr"],
-)
-def test_rc_prepare_cli_outputs_reach_workflow_restore_inputs(tmp_path, monkeypatch, producer):
-    expected = {"verified": "build identity"}
-    inventory = {"packages_sha256": "full runner inventory"}
-    monkeypatch.setattr(rc_wheels, "identity", lambda: expected)
-    monkeypatch.setattr(rc_wheels, "environment", lambda: inventory)
-    monkeypatch.setattr(rc_wheels, "find_producer", lambda name, env: producer)
-    output = tmp_path / "github-output"
-    directory = tmp_path / "wheels"
-    evidence = tmp_path / "rc-build-environment.json"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setattr(sys, "argv", ["readme_rc_wheels.py", "prepare", "--directory", str(directory)])
-    with pytest.raises(SystemExit):
-        rc_wheels.main()
-    assert not output.exists()
-    monkeypatch.setattr(sys, "argv", [*sys.argv, "--evidence", str(evidence)])
-    rc_wheels.main()
-    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert values == {"name": rc_wheels.handoff_name(expected), **producer}
-    assert json.loads((directory / "rc-build-inputs.json").read_text()) == expected
-    # The inventory stays out of the wheelhouse, which is the Artifactory handoff.
-    assert json.loads(evidence.read_text()) == inventory
-    assert [path.name for path in directory.iterdir()] == ["rc-build-inputs.json"]
-
-    job = _workflow("readme-checks.yml")["jobs"]["dynamo"]
-    prepare = next(step for step in job["steps"] if step.get("id") == "rc-wheels")
-    assert 'prepare --directory "$wheelhouse" --evidence "$evidence"' in prepare["run"]
-    assert 'evidence="${RUNNER_TEMP}/rc-build-environment.json"' in prepare["run"]
-    assert 'echo "AISIM_RC_EVIDENCE=${evidence}" >> "${GITHUB_ENV}"' in prepare["run"]
-    preserve = next(step for step in job["steps"] if step.get("name") == "Preserve RC build-input and runner evidence")
-    assert "${{ env.AISIM_RC_EVIDENCE }}" in preserve["with"]["path"].splitlines()
-    assert job["env"]["RC_PR_NUMBER"] == "${{ inputs.pr_number }}"
-    restore = next(step for step in job["steps"] if step.get("name") == "Restore verified pinned Dynamo RC wheels")
-    inputs = {}
-    for name in ("name", "run-id", "scope", "pr-number"):
-        binding = re.fullmatch(r"\$\{\{ steps\.rc-wheels\.outputs\.([^ ]+) \}\}", restore["with"][name])
-        assert binding is not None, f"restore input {name} must consume the RC prepare outputs"
-        inputs[name] = values[binding[1]]
-    assert inputs == {"name": rc_wheels.handoff_name(expected), **producer}
-
-
-def test_rc_wheels_require_all_three_packages_and_matching_build_inputs(tmp_path):
-    expected = {"pinned": "build inputs"}
-    (tmp_path / "rc-build-inputs.json").write_text(json.dumps(expected))
-    for name in ("aisim", "ai_dynamo", "ai_dynamo_runtime"):
-        with zipfile.ZipFile(tmp_path / f"{name}.whl", "w") as archive:
-            archive.writestr(f"{name}.dist-info/METADATA", f"Name: {name}\nVersion: 1.0\n")
-    rc_wheels.verify(tmp_path, expected)
-    with pytest.raises(ValueError, match="build inputs"):
-        rc_wheels.verify(tmp_path, {"pinned": "different"})
-    (tmp_path / "ai_dynamo.whl").unlink()
-    with pytest.raises(ValueError, match="exactly the matching"):
-        rc_wheels.verify(tmp_path, expected)
-
-
-def test_pinned_rc_build_executes_all_three_locked_feature_builds(tmp_path):
-    job = _workflow("readme-checks.yml")["jobs"]["dynamo"]
-    log = tmp_path / "commands.jsonl"
-    executables = tmp_path / "bin"
-    executables.mkdir()
-    for name in ("git", "uv"):
-        executable = executables / name
-        executable.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            "with open(os.environ['COMMAND_LOG'], 'a') as output:\n"
-            "    output.write(json.dumps([os.path.basename(sys.argv[0]), *sys.argv[1:]]) + '\\n')\n"
-        )
-        executable.chmod(0o755)
-    wheelhouse = tmp_path / "wheelhouse"
+def test_dynamo_summary_reads_each_installed_version_from_the_profile(tmp_path: Path) -> None:
+    job = _workflow("readme-checks.yml")["jobs"]["commands"]
+    step = next(step for step in job["steps"] if "GITHUB_STEP_SUMMARY" in step.get("run", ""))
+    assert "matrix.profile == 'dynamo'" in step["if"] and "!cancelled()" in step["if"]
+    environment = tmp_path / "readme-dynamo" / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(environment)], check=True)
+    site_packages = next((environment / "lib").glob("python*/site-packages"))
+    versions = {"aisim": "0.30.1", "ai-dynamo": "2.0.3", "ai-dynamo-runtime": "2.0.4"}
+    for name, installed in versions.items():
+        metadata = site_packages / f"{name.replace('-', '_')}-{installed}.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text(f"Name: {name}\nVersion: {installed}\n")
+    summary = tmp_path / "summary"
     subprocess.run(
-        ["bash", str(REPOSITORY_ROOT / "scripts/ci/build_readme_rc_wheels.sh")],
+        ["bash", "-eu", "-c", step["run"]],
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary), "PYTHONPATH": ""},
         check=True,
-        env={
-            **os.environ,
-            "PATH": str(executables) + os.pathsep + os.environ["PATH"],
-            "RUNNER_TEMP": str(tmp_path),
-            "COMMAND_LOG": str(log),
-            "AISIM_RC_WHEELHOUSE": str(wheelhouse),
-            "AISIM_RC_REVISION": job["env"]["AISIM_RC_REVISION"],
-            "DYNAMO_RC_REVISION": job["env"]["DYNAMO_RC_REVISION"],
-        },
     )
-    commands = [json.loads(line) for line in log.read_text().splitlines()]
-    expected = []
-    for name, revision in (
-        ("aisim", "77d82652b2f83fd67afefc3141d69a5f06e630be"),
-        ("dynamo", "9653d05441b37b6a004837651fd991e44158d755"),
-    ):
-        checkout = str(tmp_path / f"{name}-rc")
-        expected.extend(
-            [
-                ["git", "init", checkout],
-                ["git", "-C", checkout, "fetch", "--depth", "1", f"https://github.com/ai-dynamo/{name}.git", revision],
-                ["git", "-C", checkout, "checkout", "--detach", "FETCH_HEAD"],
-            ]
-        )
-    build = ["uv", "build", "--wheel", "--out-dir", str(wheelhouse)]
-    expected.extend(
-        [
-            [*build, "--config-setting=build-args=--locked", str(tmp_path / "aisim-rc/python/aisim")],
-            [*build, str(tmp_path / "dynamo-rc")],
-            [
-                *build,
-                "--config-setting=build-args=--locked --features ais-forward-pass",
-                str(tmp_path / "dynamo-rc/lib/bindings/python"),
-            ],
-        ]
-    )
-    assert commands == expected
+    report = summary.read_text()
+    for name, installed in versions.items():
+        assert f"{name}: {installed}" in report
 
 
 @pytest.mark.parametrize("filename,exists", [("missing.whl", False), ("not-a-wheel.txt", True)])
@@ -1794,10 +1441,10 @@ def test_full_ci_aggregate_checks_every_declared_dependency() -> None:
 def test_fast_ci_owns_static_and_workflow_contract_checks() -> None:
     jobs = _workflow("fast-ci.yml")["jobs"]
 
-    policy_commands = _run_commands(jobs["policy"])
+    contract_step = next(s for s in jobs["policy"]["steps"] if s.get("name") == "Check active workflow contracts")
     static_commands = _run_commands(jobs["python-static"])
-    assert "tests/test_ci_workflow_contracts.py" in policy_commands
-    assert "test_cli_recommend.py" in static_commands
+    assert "tests/test_ci_workflow_contracts.py" in contract_step["env"]["WORKFLOW_CONTRACT_TESTS"].split()
+    assert "python/aisim/src" in static_commands
     assert "ruff format --check" in static_commands
     assert "python -m compileall" in static_commands
     assert set(jobs["readiness"]["needs"]) == {
@@ -1856,9 +1503,7 @@ def test_migrated_workflows_keep_reviewed_safety_fixes() -> None:
     assert "cancel-in-progress" not in collector["concurrency"]
 
     collect_commands = _run_commands(prediction["jobs"]["collect"])
-    report_commands = _run_commands(prediction["jobs"]["report"])
     assert "NO_HARNESS" in collect_commands
-    assert "pyyaml==6.0.3" in report_commands
     for workflow in (prediction, platform_wheels):
         concurrency_group = workflow["concurrency"]["group"]
         assert "github.event_name == 'push'" in concurrency_group
@@ -1902,6 +1547,16 @@ def test_exact_target_checks_bind_expressions_through_step_environments() -> Non
         for job in workflow["jobs"].values():
             for step in job.get("steps", []):
                 assert expression not in step.get("run", "")
+
+
+def test_platform_dockerfile_local_copy_sources_exist() -> None:
+    """Check every stage, including the final test stage skipped by wheel-out."""
+    dockerfile = (REPOSITORY_ROOT / "python/aisim/docker/Dockerfile").read_text()
+    for line in dockerfile.splitlines():
+        if not line.startswith("COPY ") or "--from=" in line:
+            continue
+        for source in shlex.split(line)[1:-1]:
+            assert (REPOSITORY_ROOT / source).exists(), f"Docker build context is missing COPY source: {source}"
 
 
 def test_platform_wheel_build_and_verifiers_cover_collector_payload() -> None:
@@ -2046,14 +1701,64 @@ def test_manylinux_build_propagates_repair_failure(tmp_path, monkeypatch):
     assert not any(command[:2] == ("auditwheel", "show") for command, _ in calls)
 
 
-def test_prediction_gate_owns_report_dependencies_and_pre_harness_fallback() -> None:
+def test_prediction_gate_collects_static_grid_only_and_keeps_pre_harness_fallback() -> None:
     jobs = _workflow("prediction-regression-gate.yml")["jobs"]
     report_commands = _run_commands(jobs["report"])
     collect_commands = _run_commands(jobs["collect"])
 
-    assert "python -m pip install pyyaml==6.0.3" in report_commands
+    # The scheduling and silicon collectors are retired, so each side runs the static grid alone.
+    gate_tools = "python tools/prediction_regression_gate"
+    assert re.findall(r"python tools/\S+", collect_commands) == [f"{gate_tools}/collect_static.py"]
+    # The report reads the snapshots with the standard library only.
+    assert re.findall(r"python tools/\S+", report_commands) == [f"{gate_tools}/report.py"]
+    assert "pip install" not in report_commands
     assert "NO_HARNESS.txt" in collect_commands
     assert "predates the prediction-regression harness" in collect_commands
+
+
+@pytest.mark.parametrize(
+    ("new_status", "exit_code", "summary"),
+    [
+        ("OK", 0, "**No differences.**"),
+        ("DATA_MISS", 1, "| REGRESSION | 1 | **blocking** |"),
+    ],
+)
+def test_prediction_gate_report_runs_without_site_packages(tmp_path: Path, new_status, exit_code, summary) -> None:
+    for side, status in (("old", "OK"), ("new", new_status)):
+        combo = tmp_path / side / "h200_sxm/trtllm/1.3.0rc10.csv"
+        combo.parent.mkdir(parents=True)
+        value = "10.0" if status == "OK" else ""
+        combo.write_text(
+            "model,tp,pp,adp,moe_tp,moe_ep,quant,phase,bs,isl,status,value_ms,err\n"
+            f"org/model,1,1,1,,,default,ctx,1,128,{status},{value},\n"
+        )
+    # A snapshot from before retirement can still contain these files.
+    for filename in ("tier2.csv", "silicon_accuracy.csv"):
+        (tmp_path / "old" / filename).write_text("retired input must be ignored\n")
+    report_dir = tmp_path / "report"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(REPOSITORY_ROOT / "python/aisim/tools/prediction_regression_gate/report.py"),
+            "--old",
+            str(tmp_path / "old"),
+            "--new",
+            str(tmp_path / "new"),
+            "--report-dir",
+            str(report_dir),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == exit_code, result.stderr
+    assert "Compared 1 rows across 1 combos." in result.stdout
+    assert summary in result.stdout
+    assert (report_dir / "summary.md").read_text() == result.stdout
+    assert (report_dir / "drift_report.csv").is_file()
 
 
 def test_prediction_gate_resolves_base_for_push_and_manual_callers(tmp_path: Path) -> None:
@@ -3884,10 +3589,7 @@ def test_parallel_test_matrix_has_no_missing_or_duplicate_partitions():
     }.issubset(jobs["readiness"]["needs"])
     assert set(jobs["stage-application-wheel"]["needs"]) == {"readiness", "application-wheel"}
     split_steps = [step for step in jobs["application-tests"]["steps"] if "--splits" in step.get("run", "")]
-    assert [re.findall(r"matrix\.shard\.suite == '([\w-]+)'", step["if"]) for step in split_steps] == [
-        ["unit"],
-        ["cli-build"],
-    ]
+    assert [re.findall(r"matrix\.shard\.suite == '([\w-]+)'", step["if"]) for step in split_steps] == [["unit"]]
     for step in split_steps:
         command = step["run"]
         assert command.count("--splits ") == 1
@@ -3948,7 +3650,6 @@ def test_application_test_legs_still_report_every_suite_after_an_earlier_failure
     suite_steps = {
         "contracts": ["Run repository and package contracts"],
         "unit": ["Run unit tests"],
-        "cli-build": ["Run recommendation E2E without parallel resource contention", "Run remaining CLI build tests"],
         "integration-build": [
             "Run migrated integration tests against the installed wheel",
             "Run support-matrix build tests",
@@ -3975,7 +3676,7 @@ def test_application_test_legs_still_report_every_suite_after_an_earlier_failure
             checkout["with"]["fetch-depth"], shard, outcomes={}, failed=False, cancelled=False
         )
     # Repository-root contracts read Git history; the application suites do not.
-    assert depths == {"contracts": 0, "unit": 1, "cli-build": 1, "integration-build": 1}
+    assert depths == {"contracts": 0, "unit": 1, "integration-build": 1}
 
 
 @pytest.mark.parametrize("failed", ["package", "rust", "neither"])
@@ -4091,6 +3792,25 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert "if" not in upload  # Never publish a partially failed qualification.
 
 
+def test_release_probes_restore_the_prepared_wheels_dataset_offline():
+    jobs = _workflow("fpe-release-qualify.yml")["jobs"]
+    prepare = jobs["prepare"]
+    discover = next(s for s in prepare["steps"] if s.get("id") == "discover")
+    upload = next(s for s in prepare["steps"] if s.get("id") == "upload-data")
+    assert discover["run"].index("run_release_fpe.py discover") < discover["run"].index("pack --no-download")
+    assert upload["if"] == "steps.discover.outputs.has_dataset == 'true'"
+    assert prepare["outputs"]["op-latency-artifact"] == "${{ steps.upload-data.outputs.artifact-id }}"
+
+    steps = jobs["generate"]["steps"]
+    restore = next(s for s in steps if "artifact-ids" in s.get("with", {}))
+    probe = next(s for s in steps if "run_release_fpe.py probe" in s.get("run", ""))
+    assert restore["with"]["artifact-ids"] == "${{ needs.prepare.outputs.op-latency-artifact }}"
+    assert steps.index(restore) < steps.index(probe)
+    assert probe["run"].index("op_latency_handoff.py unpack") < probe["run"].index("run_release_fpe.py probe")
+    assert probe["env"]["AISIM_DATA_CACHE"] == discover["env"]["AISIM_DATA_CACHE"]
+    assert probe["env"]["AISIM_DATA_OFFLINE"] == "1"
+
+
 def test_release_artifact_handoffs_cannot_mix_versions():
     import fnmatch
 
@@ -4203,6 +3923,63 @@ def test_release_smoke_checks_manifest_version(tmp_path, monkeypatch, manifest_v
     else:
         with pytest.raises(AssertionError):
             exec(command[2], {})
+
+
+@pytest.mark.parametrize("package", ["aisim", "aisimulate"])
+@pytest.mark.parametrize("declares_legacy", [False, True], ids=["current", "historical"])
+@pytest.mark.parametrize("wrapper", ["missing", "working", "failing"])
+def test_nightly_smoke_requires_declared_legacy_console_script(tmp_path, package, declares_legacy, wrapper):
+    step = next(
+        step
+        for step in _workflow("nightly-ci.yml")["jobs"]["build-artifacts"]["steps"]
+        if step.get("name") == "Smoke-test the staged wheel on every supported Python"
+    )
+    smoke = step["run"].split("cat > \"${TOOLS_DIR}/smoke_asserts.py\" <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+    script = tmp_path / "smoke_asserts.py"
+    script.write_text(smoke)
+    # Real distribution metadata and an isolated interpreter path let the
+    # checked-in smoke script launch (or fail to find) an actual wrapper.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.symlink_to(sys.executable)
+    for module in ("aisim", "aisim_core"):
+        (tmp_path / f"{module}.py").write_text('__version__ = "0.15.0"\n')
+    dist_info = tmp_path / f"{package}-0.15.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Metadata-Version: 2.4\nName: {package}\nVersion: 0.15.0\n")
+    entry_points = "[console_scripts]\naisim = unused:main\n"
+    if declares_legacy:
+        entry_points += "aiconfigurator = unused:main\n"
+    (dist_info / "entry_points.txt").write_text(entry_points)
+    log = tmp_path / "legacy-command.log"
+    if wrapper != "missing":
+        command = bin_dir / "aiconfigurator"
+        command.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" > "$SMOKE_LOG"\n' + f"exit {23 if wrapper == 'failing' else 0}\n"
+        )
+        command.chmod(0o755)
+    result = subprocess.run(
+        [str(python), str(script)],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "WHEEL_PACKAGE": package,
+            "EXPECTED_VERSION": "0.15.0",
+            "SMOKE_LOG": str(log),
+        },
+        capture_output=True,
+        text=True,
+    )
+    if declares_legacy and wrapper != "working":
+        assert result.returncode != 0
+        assert ("FileNotFoundError" if wrapper == "missing" else "CalledProcessError") in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+    if declares_legacy and wrapper != "missing":
+        assert log.read_text().strip() == "version"
+    else:
+        assert not log.exists()
 
 
 def _nightly_condition(job: str, *, cancelled: bool = False, **overrides) -> bool:
@@ -5486,6 +5263,16 @@ def test_current_release_tools_stamp_and_validate_historical_manifests(
         text = re.sub(r"(?m)^crate-type = .*\n", "", core_manifest.read_text())
         core_manifest.write_text(text.replace("[lib]\n", '[lib]\ncrate-type = ["rlib", "cdylib"]\n', 1))
         assert tomllib.loads(core_manifest.read_text())["lib"]["crate-type"] == ["rlib", "cdylib"]
+        # Releases through 0.15.0 also declare the `aiconfigurator` command that main removed.
+        project = tmp_path / "python/aisim/pyproject.toml"
+        project.write_text(
+            project.read_text().replace(
+                "[project.scripts]\n",
+                '[project.scripts]\naiconfigurator = "aisim.legacy_cli.entrypoint:main"\n',
+                1,
+            )
+        )
+        assert "aiconfigurator" in tomllib.loads(project.read_text())["project"]["scripts"]
     if not inherit_version:
         core_manifest.write_text(
             core_manifest.read_text().replace("version.workspace = true", f'version = "{base_version}"')
@@ -5592,9 +5379,9 @@ def test_simulation_performance_rollout_and_revision_contract():
     comparison = workflow["jobs"]["compare"]
     assert comparison["if"] == "needs.select.outputs.run_comparison == 'true'"
     commands = _run_commands(selector)
-    assert comparison["needs"] == ["select", "build"]
+    assert comparison["needs"] == ["select", "build", "op-latency-data"]
     build = workflow["jobs"]["build"]
-    assert build["needs"] == "select"
+    assert build["needs"] == ["select", "op-latency-data"]
     assert build["if"] == comparison["if"]
     assert build["strategy"]["fail-fast"] == "false"
     assert build["strategy"]["matrix"]["include"] == [
@@ -6065,7 +5852,10 @@ def test_wheel_identity_rejects_missing_and_mixed_product_builds(tmp_path, packa
         single_wheel(tmp_path)
 
 
-@pytest.mark.parametrize("package,alias", [("aisim", True), ("aisimulate", False), ("aisimulate", True)])
+@pytest.mark.parametrize(
+    "package,alias,legacy_command",
+    [("aisim", True, False), ("aisim", True, True), ("aisimulate", False, True), ("aisimulate", True, True)],
+)
 @pytest.mark.parametrize(
     "failure",
     [
@@ -6080,16 +5870,20 @@ def test_wheel_identity_rejects_missing_and_mixed_product_builds(tmp_path, packa
         "wrong-entry-root",
         "missing-command",
         "alias",
+        "legacy-command",
         "wrong-target",
         "extra-script",
     ],
 )
-def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypatch, package, alias, failure):
+def test_release_output_checks_embedded_identity_and_scripts(
+    tmp_path, monkeypatch, package, alias, legacy_command, failure
+):
     version = "0.14.0" if package == "aisim" else "0.13.0"
     monkeypatch.setattr(release_artifacts, "ROOT", tmp_path)
     monkeypatch.setattr(release_artifacts, "PYTHON_PACKAGE", package)
     monkeypatch.setattr(release_artifacts, "CRATE_PACKAGE", f"{package}-core")
     monkeypatch.setattr(release_artifacts, "REQUIRE_CLI_ALIAS", alias)
+    monkeypatch.setattr(release_artifacts, "REQUIRE_LEGACY_COMMAND", legacy_command)
     output = tmp_path / "dist"
     output.mkdir()
     (output / f"{package}-core-{version}.crate").write_bytes(b"crate fixture")
@@ -6097,10 +5891,9 @@ def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypat
         (tmp_path / name).write_text(f"fixture legal text for {name}\n")
     namespace = "aisim" if package == "aisim" else "aisimulate"
     monkeypatch.setattr(release_artifacts, "PYTHON_NAMESPACE", namespace)
-    scripts = {
-        "aiconfigurator": f"{namespace}.legacy_cli.entrypoint:main",
-        "aisimulate": f"{namespace}.supervision:main",
-    }
+    scripts = {"aisimulate": f"{namespace}.supervision:main"}
+    if legacy_command:
+        scripts["aiconfigurator"] = f"{namespace}.legacy_cli.entrypoint:main"
     if alias:
         scripts["aisim"] = f"{namespace}.supervision:main"
     if failure == "missing-command":
@@ -6110,6 +5903,12 @@ def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypat
             del scripts["aisim"]
         else:
             scripts["aisim"] = f"{namespace}.supervision:main"
+    elif failure == "legacy-command":
+        # A release ships the legacy command exactly when its committed manifest declares it.
+        if legacy_command:
+            del scripts["aiconfigurator"]
+        else:
+            scripts["aiconfigurator"] = f"{namespace}.legacy_cli.entrypoint:main"
     elif failure == "wrong-target":
         scripts["aisimulate"] = "wrong.module:main"
     elif failure == "extra-script":
@@ -6142,7 +5941,7 @@ def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypat
 
 
 def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking():
-    """The gates run offline or under a worker timeout, so every installed revision fetches its own pin first."""
+    """Each revision composes its own systems root before timed code runs."""
     prefetch = '/bin/python" scripts/performance/prefetch_op_latency.py'
     simulation = _workflow("simulation-performance.yml")["jobs"]
     for job, consumers, count in (
@@ -6153,6 +5952,60 @@ def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking()
         commands = _run_commands(job)
         assert commands.count(prefetch) == count
         assert commands.rindex(prefetch) < commands.index(consumers)
+
+
+@pytest.mark.parametrize("scenario", ["packaged", "mixed", "same_pin", "different_pins", "missing", "foreign_repo"])
+def test_simulation_perf_prefetch_selects_unique_trusted_pins(tmp_path, scenario):
+    if shutil.which("jq") is None:
+        pytest.skip("simulation pin selection requires jq")
+    job = _workflow("simulation-performance.yml")["jobs"]["op-latency-data"]
+    checkout = next(step for step in job["steps"] if step.get("with", {}).get("path") == "trusted")
+    assert checkout["with"]["ref"] == "main"
+    fetch = next(step for step in job["steps"] if step.get("env", {}).get("HF_TOKEN"))
+    assert fetch["working-directory"] == "trusted"
+    selection = next(step["run"] for step in job["steps"] if step.get("id") == "pins")
+    repo = tmp_path / "evaluated"
+    repo.mkdir()
+    _git(repo, "init", "--quiet")
+    base = _commit_file(repo, "README.md", "packaged\n")
+    data = "python/aisim/src/aisim_core/data"
+    expected = []
+    head = base
+    if scenario != "packaged":
+        (repo / data).mkdir(parents=True)
+        head = _commit_file(repo, f"{data}/default_systems.py", "# downloads a dataset\n")
+        if scenario != "missing":
+            repo_id = "foreign/data" if scenario == "foreign_repo" else "ai-dynamo/aisim-data"
+            first = "a" * 40
+            pin = f"{data}/op_latency_pin.json"
+            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": first}))
+            expected.append(first)
+        if scenario in {"same_pin", "different_pins"}:
+            base = head
+        if scenario == "different_pins":
+            second = "b" * 40
+            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": second}))
+            expected.append(second)
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-euc", selection],
+        cwd=tmp_path,
+        capture_output=True,
+        env={
+            **os.environ,
+            "BASE_SHA": base,
+            "HEAD_SHA": head,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+        },
+    )
+    if scenario in {"missing", "foreign_repo"}:
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "simulation-op-latency-pins").read_text().splitlines() == expected
+        assert output.read_text() == f"has-data={str(bool(expected)).lower()}\n"
 
 
 def test_standalone_composition_steps_install_the_download_transport():

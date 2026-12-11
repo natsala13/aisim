@@ -29,8 +29,7 @@ def validate_phase(
     """
     for _, scheduler in sorted(schedulers.items()):
         _check_size_tokens(scheduler)
-    for dp in sorted(schedulers):
-        _check_worker_block_count(phase, dp, [worker for (rank, _), worker in sorted(workers.items()) if rank == dp])
+    validate_rank_block_counts(phase, workers, schedulers)
     for _, record in (*sorted(schedulers.items()), *sorted(workers.items())):
         _check_layer_specs(record)
     for _, worker in sorted(workers.items()):
@@ -143,6 +142,14 @@ def _check_size_tokens(record: dict[str, Any]) -> None:
             f"{label} records kv_cache_size_tokens {value!r}, "
             f"but its kv_cache_max_concurrency and max_model_len give {expected}"
         )
+
+
+def validate_rank_block_counts(
+    phase: str, workers: dict[tuple[int, int], dict[str, Any]], schedulers: dict[int, dict[str, Any]]
+) -> None:
+    """Each DP engine plans together the ranks served by its scheduler."""
+    for dp in sorted(schedulers):
+        _check_worker_block_count(phase, dp, [worker for (rank, _), worker in sorted(workers.items()) if rank == dp])
 
 
 # Each worker fits available_memory // bytes_per_block blocks in the budget that its determine_available_memory

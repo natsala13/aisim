@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from jinja2 import Environment
+from aisim.generator.jinja_env import text_environment
 
-_ENV = Environment()
+_ENV = text_environment()
 logger = logging.getLogger(__name__)
 _BASE_DIR = Path(__file__).resolve().parent
 _RULES_DIR = (_BASE_DIR.parent / "rule_plugin").resolve()

@@ -67,17 +67,15 @@ def test_g3_prediction_preserves_replica_count_and_flat_capacity(tmp_path) -> No
     assert deployment.agg_engine_args["g3_offload"] == _g3_offload()
 
 
-@pytest.mark.parametrize("mutation", ["missing_g2", "nested_capacity", "attention_dp"])
+@pytest.mark.parametrize("mutation", ["missing_g2", "nested_capacity"])
 def test_g3_rejects_unsupported_configuration(tmp_path, mutation) -> None:
     engine = _prediction_engine()
     worker = engine["workers"]["aggregated"]
     worker["kv_cache"].update(host_offload=_host_offload(), g3_offload=_g3_offload())
     if mutation == "missing_g2":
         worker["kv_cache"].pop("host_offload")
-    elif mutation == "nested_capacity":
-        worker["kv_cache"]["g3_offload"]["capacity"] = {"num_g3_blocks": 4096}
     else:
-        worker["parallelism"]["attention_data"] = 2
+        worker["kv_cache"]["g3_offload"]["capacity"] = {"num_g3_blocks": 4096}
     path = tmp_path / "g3-invalid.yaml"
     path.write_text(yaml.safe_dump({"engine": engine}), encoding="utf-8")
     with pytest.raises(ValidationError):
@@ -198,21 +196,18 @@ def test_g3_rejects_invalid_scalar_values(field, value) -> None:
         ("sglang", "host_offload is supported only for backend=vllm"),
         ("trtllm", "host_offload is supported only for backend=vllm"),
         ("no_prefix", "host_offload requires prefix_caching=true"),
-        ("disaggregated", "g3_offload is supported only for the aggregated worker with attention_data=1"),
-        ("attention_dp", "g3_offload is supported only for the aggregated worker with attention_data=1"),
+        ("decode", "g3_offload supports aggregated and prefill workers only"),
     ],
 )
 def test_g3_rejects_unsupported_engine_scope(mutation, message) -> None:
-    engine = _prediction_engine(mode="disaggregated" if mutation == "disaggregated" else "aggregated")
-    role = "prefill" if mutation == "disaggregated" else "aggregated"
+    engine = _prediction_engine(mode="disaggregated" if mutation == "decode" else "aggregated")
+    role = "decode" if mutation == "decode" else "aggregated"
     cache = engine["workers"][role]["kv_cache"]
     cache.update(host_offload=_host_offload(), g3_offload=_g3_offload())
     if mutation in {"sglang", "trtllm"}:
         engine["backend"] = mutation
     elif mutation == "no_prefix":
         cache["prefix_caching"] = False
-    elif mutation == "attention_dp":
-        engine["workers"][role]["parallelism"]["attention_data"] = 2
     with pytest.raises(ValidationError, match=message):
         CorePredictionConfig.model_validate({"engine": engine})
 

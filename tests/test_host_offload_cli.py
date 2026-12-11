@@ -167,10 +167,6 @@ def test_canonical_mtp_host_config_roundtrips_and_preserves_cost_identity(
     "change,error",
     [
         ({"scheduler": {"async_scheduling": True}}, "async_scheduling=false"),
-        (
-            {"kv_cache": {"g3_offload": {"scope": "worker_local", "num_g3_blocks": 16}}},
-            "no g3_offload",
-        ),
         ({"kv_cache": {"prefix_caching": False}}, "prefix_caching=true"),
         ({"kv_cache": {"capacity": {"type": "default"}}}, "fixed KV capacity"),
         (
@@ -225,6 +221,8 @@ def test_canonical_mtp_host_config_takes_attention_dp_and_either_scope(scope) ->
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_canonical_mtp_host_config_takes_prefill_and_decode_workers_without_kvcr() -> None:
     engine = _mtp_host_engine(mode="disaggregated")
+    # This checks wire fields and validation through a recording runtime, not op timings.
+    engine["database_mode"] = "SOL"
     # These workers take either pool scope too.
     engine["workers"]["prefill"]["kv_cache"]["host_offload"]["scope"] = "cluster_shared"
     runtime = _RecordingRuntime()
@@ -1654,7 +1652,7 @@ def test_remote_text_kv_loads_no_llama4_processor(monkeypatch):
         assert filename == "hf_quant_config.json"
         return None
 
-    monkeypatch.setattr(utils, "_download_hf_config", lambda _: raw)
+    monkeypatch.setattr(utils, "_download_hf_config", lambda _, **_kwargs: raw)
     monkeypatch.setattr(utils, "_download_hf_json", fetch)
     assert estimate_kv_bytes_per_token(model, tp_size=1, pp_size=1, kvcache_quant_mode="bfloat16") == 4096
     with pytest.raises(TimeoutError, match="processor service unavailable"):

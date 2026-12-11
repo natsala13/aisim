@@ -54,8 +54,9 @@ an internal nightly automatically.
 
 When replacing standalone AIConfigurator, first follow the
 [package migration instructions](../../README.md#upgrade-from-standalone-aiconfigurator)
-in the environment you intend to use. The `aisim` wheel owns both console
-commands. Python imports use `aisim` and `aisim_core`; see
+in the environment you intend to use. The `aisim` wheel installs the `aisim`
+and `aisimulate` commands and no `aiconfigurator` command. Python imports use
+`aisim` and `aisim_core`; see
 [Python source migration](../aic-backward-compatibility/migration.md#python-imports-and-resources) for the breaking import change.
 
 ## Platform matrix
@@ -162,7 +163,7 @@ to the intended environment.
 ## Use an internal nightly
 
 The [nightly workflow](../../.github/workflows/nightly-ci.yml) produces a wheel
-version such as `0.15.0.devYYYYMMDD`, then stages artifacts to access-controlled
+version such as `0.16.0.devYYYYMMDD`, then stages artifacts to access-controlled
 Artifactory through the protected release environment. The run subsequently
 checks the downloaded wheel and qualifies its FPE support matrix. Use a
 successful completed nightly: a successful build, staging step, or dev suffix
@@ -189,10 +190,9 @@ The [artifact contract](../ci/release.md) describes wheel/crate versioning.
 
 ## Optional Dynamo integration
 
-For `--stack dynamo`, install the AISim 0.14 RC4 and matching Dynamo 1.7 RC
-wheels in a fresh Linux Python 3.12 environment, following the
-[root README](../../README.md#with-dynamo). Keep AISim aligned with Dynamo's
-declared dependency and run `pip check` after installation.
+For `--stack dynamo`, install AISim and Dynamo together in a fresh Linux
+Python 3.12 environment. Pip resolves a compatible AISim release and Dynamo
+runtime. Follow the [installation commands in the root README](../../README.md#with-dynamo).
 
 Planner requires additional dependencies from the same Dynamo revision as the
 installed wheels; see the

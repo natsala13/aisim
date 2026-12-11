@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -385,6 +386,71 @@ def test_child_exit_code_is_preserved(tmp_path):
     result = _run_script(tmp_path, "raise SystemExit(3)")
     assert result["status"] == "resource_limited"
     assert result["exit_code"] == 3
+
+
+@pytest.mark.parametrize("same_identity", [False, True])
+def test_parent_lifetime_binding_checks_identity_and_is_not_inherited(tmp_path, monkeypatch, same_identity):
+    from aisim.supervision import PARENT_PROCESS_ENVIRONMENT
+
+    parent = psutil.Process()
+    created = parent.create_time() if same_identity else parent.create_time() - 1
+    monkeypatch.setenv(PARENT_PROCESS_ENVIRONMENT, json.dumps((parent.pid, created)))
+    result = _run_script(tmp_path, f"import os; assert {PARENT_PROCESS_ENVIRONMENT!r} not in os.environ")
+    assert result["status"] == ("completed" if same_identity else "cancelled")
+    assert result["termination_complete"] is True
+    if not same_identity:
+        assert result["reason"] == "execution parent exited"
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_cancellation_marker_checks_startup_and_is_not_inherited(tmp_path, monkeypatch, cancelled):
+    from aisim.supervision import CANCELLATION_FILE_ENVIRONMENT
+
+    marker = tmp_path / "cancel"
+    if cancelled:
+        marker.touch()
+    monkeypatch.setenv(CANCELLATION_FILE_ENVIRONMENT, str(marker))
+    result = _run_script(
+        tmp_path,
+        f"import os, time; assert {CANCELLATION_FILE_ENVIRONMENT!r} not in os.environ; "
+        f"time.sleep({30 if cancelled else 0})",
+    )
+    assert result["status"] == ("cancelled" if cancelled else "completed")
+    assert result["termination_complete"] is True
+    if cancelled:
+        assert result["reason"] == "execution cancelled"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="launch ownership uses inherited POSIX file descriptors")
+def test_worker_launch_registration_preserves_identity_and_closes_writer(tmp_path, monkeypatch):
+    import select
+
+    from aisim.supervision import WORKER_REGISTRATION_FD_ENVIRONMENT
+
+    reader, writer = os.pipe()
+    monkeypatch.setenv(WORKER_REGISTRATION_FD_ENVIRONMENT, str(writer))
+    identity = tmp_path / "identity.json"
+    try:
+        result = _run_script(
+            tmp_path,
+            "import json, os, psutil; from pathlib import Path; "
+            f"assert {WORKER_REGISTRATION_FD_ENVIRONMENT!r} not in os.environ; "
+            f"Path({str(identity)!r}).write_text(json.dumps((os.getpid(), psutil.Process().create_time())))",
+        )
+        assert result["status"] == "completed"
+        poller = select.poll()
+        poller.register(reader, select.POLLIN | select.POLLHUP)
+        assert poller.poll(1000), "worker did not register"
+        assert json.loads(os.read(reader, 4096)) == json.loads(identity.read_text())
+        assert poller.poll(1000), "a supervisor or workload retained the registration writer"
+        assert os.read(reader, 4096) == b""
+    finally:
+        os.close(reader)
+        # run_process consumes the inherited writer, including on launch errors.
+        try:
+            os.close(writer)
+        except OSError:
+            pass
 
 
 @pytest.mark.parametrize("failure", ["missing", "malformed", "override", "resources"])

@@ -523,6 +523,7 @@ pub(crate) mod tests {
         crate::operators::MsaModuleOp {
             name: "context_attention".into(),
             scale_factor: 62.0,
+            architecture: "MiniMaxM3ForCausalLM".into(),
             num_heads: 8,
             num_kv_heads: 1,
             hidden_size: 7168,
@@ -532,6 +533,8 @@ pub(crate) mod tests {
             index_head_dim: 128,
             index_topk: 2048,
             block_size: 64,
+            output_gate_dim: 0,
+            indexer_k_dim: 0,
             kv_cache_dtype: KvCacheQuantMode::Bfloat16,
             fmha_quant_mode: FmhaQuantMode::Bfloat16,
             gemm_quant_mode: GemmQuantMode::Fp8Block,
@@ -648,6 +651,7 @@ pub(crate) mod tests {
             num_v_heads: 16,
             head_v_dim: 128,
             draft_tokens: 4,
+            recurrent_state_dtype: Some("bfloat16".into()),
         }
     }
 
@@ -980,6 +984,42 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
+            OpSpec::KimiK31FusedAllReduce(
+                crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp {
+                    name: "generation_kimi_fused_allreduce".into(),
+                    scale_factor: 1.0,
+                    cells: vec![crate::operators::kimi_fused_allreduce::ExposedCell {
+                        batch: 1,
+                        past: 512,
+                        exposed_ms: 0.25,
+                    }],
+                },
+            ),
+            OpSpec::KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp {
+                name: "generation_kimi_fused_moe".into(),
+                scale_factor: 1.0,
+                expert: crate::operators::moe::MoeOp::new(
+                    "expert",
+                    3584,
+                    3072,
+                    16,
+                    896,
+                    8,
+                    1,
+                    crate::common::enums::MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm,
+                    "power_law_1.01",
+                ),
+                cells: vec![crate::operators::kimi_fused_moe::MoeCell {
+                    reference: crate::operators::kimi_fused_moe::MoeReference::StandaloneLaneMs(
+                        92.0,
+                    ),
+                    batch: 1,
+                    past: 512,
+                    exposed_front_ms: 1.0,
+                    routed_scale: 0.9,
+                    shared_exposed_ms: 0.0,
+                }],
+            }),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1030,6 +1070,8 @@ pub(crate) mod tests {
                 | OpSpec::Glm53Router(_)
                 | OpSpec::Glm53Ffn(_)
                 | OpSpec::Glm53Primitive(_)
+                | OpSpec::KimiK31FusedMoe(_)
+                | OpSpec::KimiK31FusedAllReduce(_)
                 | OpSpec::MeasuredComposite(_)
                 | OpSpec::Dsv41Linear(_)
                 | OpSpec::AfdTransfer(_)
@@ -1165,16 +1207,69 @@ pub(crate) mod tests {
             all_op_variants()
                 .iter()
                 .skip(47)
+                .take(4)
                 .map(index_of)
                 .collect::<Vec<_>>(),
             vec![47, 48, 49, 50],
             "AFD appended indices moved"
         );
         assert_eq!(
+            index_of(&all_op_variants()[51]),
             51,
+            "Kimi fused all-reduce index moved"
+        );
+        assert_eq!(
+            index_of(&all_op_variants()[52]),
+            52,
+            "Kimi fused MoE index moved"
+        );
+        assert_eq!(
+            53,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );
+    }
+
+    #[test]
+    fn v33_engine_spec_matches_frozen_bytes() {
+        use sha2::{Digest, Sha256};
+
+        let spec = |schema_version: u32| -> EngineSpec {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": schema_version,
+                "engine": {
+                    "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
+                    "system_name": "gb300", "backend": "sglang", "tp_size": 8, "pp_size": 1
+                },
+                "context_ops": [],
+                "generation_ops": [{"Elementwise": {"name": "norm", "scale_factor": 1, "bytes_per_token": 8192}}]
+            }))
+            .unwrap()
+        };
+        // SHA-256 of this complete EngineSpec written by the v33 reader/writer.
+        // Until v33 this test pinned the v32 encoding (written at 9d743d1af);
+        // v33 refuses that version before decoding its ops.
+        let bytes = spec(33).to_bincode().unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "e0ead84e9aeb43a9fb4c01be2e875437e9724f620e286084444ea6554ec5f0e8"
+        );
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(33));
+        // This spec holds no MSA op, so its v32 stamp still encodes to the
+        // bytes main froze; only the version gate turns it away.
+        let legacy = spec(32).to_bincode().unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&legacy)),
+            "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
+        );
+        assert!(matches!(
+            EngineSpec::from_bincode(&legacy),
+            Err(AicError::UnsupportedSchemaVersion {
+                got: 32,
+                expected: 33,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1271,6 +1366,30 @@ pub(crate) mod tests {
             ],
         );
 
+        assert_eq!(spec.schema_version, ENGINE_SPEC_SCHEMA_VERSION);
+
+        let bytes = spec.to_bincode().expect("to_bincode");
+        let decoded = EngineSpec::from_bincode(&bytes).expect("from_bincode");
+        assert_eq!(spec, decoded);
+    }
+
+    #[test]
+    fn qwen_msa_fields_round_trip_through_bincode() {
+        // The Qwen QSA row is why `architecture`, `output_gate_dim` and
+        // `indexer_k_dim` exist on MsaModuleOp. Exercise non-default values so
+        // a dropped or reordered positional field cannot pass on the
+        // MiniMax-M3 fixture, which keeps all three at their defaults.
+        let mut context = msa_module();
+        context.architecture = "Qwen4ExpForConditionalGeneration".into();
+        context.output_gate_dim = 96;
+        context.indexer_k_dim = 128;
+        let mut generation = context.clone();
+        generation.name = "generation_attention".into();
+        let spec = EngineSpec::new(
+            sample_engine_config(),
+            vec![OpSpec::MsaContext(context)],
+            vec![OpSpec::MsaGeneration(generation)],
+        );
         assert_eq!(spec.schema_version, ENGINE_SPEC_SCHEMA_VERSION);
 
         let bytes = spec.to_bincode().expect("to_bincode");
@@ -1569,6 +1688,47 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn kda_recurrent_dtype_survives_json_and_bincode_roundtrips() {
+        for dtype in [None, Some("bfloat16"), Some("float32")] {
+            let mut op = kda();
+            op.recurrent_state_dtype = dtype.map(str::to_owned);
+            let spec = EngineSpec::new(sample_engine_config(), vec![], vec![OpSpec::Kda(op)]);
+            let json = serde_json::to_string(&spec).unwrap();
+            let restored: EngineSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored, spec);
+            assert_eq!(
+                EngineSpec::from_bincode(&restored.to_bincode().unwrap()).unwrap(),
+                spec
+            );
+        }
+        let mut legacy = serde_json::to_value(kda()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("recurrent_state_dtype");
+        let restored: KdaOp = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.recurrent_state_dtype, None);
+    }
+
+    #[test]
+    fn from_bincode_rejects_v31_kda_producer_at_the_version_gate() {
+        // Schema 31 predates the recurrent dtype. The gate must reject it
+        // before attempting positional op decoding, even for a truncated op.
+        let spec = EngineSpec::new(sample_engine_config(), vec![], vec![OpSpec::Kda(kda())]);
+        let mut bytes = spec.to_bincode().unwrap();
+        bytes[..4].copy_from_slice(&31u32.to_le_bytes());
+        bytes.truncate(bytes.len() - 8);
+        assert!(matches!(
+            EngineSpec::from_bincode(&bytes),
+            Err(AicError::UnsupportedSchemaVersion {
+                kind: "EngineSpec",
+                got: 31,
+                expected: ENGINE_SPEC_SCHEMA_VERSION,
+            })
+        ));
+    }
+
     /// A correct version but an undecodable op payload is NOT a version skew: it
     /// must surface as an op-payload-stage `EngineSpec` error (op-layout drift
     /// within a version, or corruption), naming the stage and the version.
@@ -1832,7 +1992,7 @@ pub(crate) mod tests {
         let start = bytes.windows(op.len()).position(|x| x == op).unwrap();
         // The baseline v27 P2P op has neither span Option tag nor force-scale-out bool.
         bytes.drain(start + op.len() - 2..start + op.len());
-        for version in [27_u32, 28, 29, 30, ENGINE_SPEC_SCHEMA_VERSION + 1] {
+        for version in [27_u32, 28, 29, 30, 31, 32, ENGINE_SPEC_SCHEMA_VERSION + 1] {
             bytes[..4].copy_from_slice(&version.to_le_bytes());
             assert!(matches!(
                 EngineSpec::from_bincode(&bytes),

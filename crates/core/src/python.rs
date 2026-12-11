@@ -3,6 +3,7 @@
 
 //! JSON-only PyO3 boundary for one materialized AISim replay execution.
 
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ use crate::memo::{Memo, OnThread};
 use crate::perfmodel::afd::model::{AfdForwardPassPerfModel, AfdTimingConfig};
 use crate::perfmodel::engine::runtime::{
     FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RANK_MEMO_CAPACITY, RankDetail,
-    RankPricing,
+    RankDiagnostics, RankOperation, RankPricing,
 };
 use crate::perfmodel::engine::{Engine as PerfEngine, RuntimeConfig};
 use crate::replay::{
@@ -35,7 +36,9 @@ use crate::{
     ForwardPassPerfModel, ForwardPassPerfModelConfig, ForwardPassWorkerType, UNKNOWN_SIZE,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError};
+use pyo3::exceptions::{
+    PyMemoryError, PyModuleNotFoundError, PyNotImplementedError, PyRuntimeError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyModule};
 use serde::Deserialize;
@@ -214,7 +217,8 @@ fn default_tokenization_workers() -> usize {
     1
 }
 
-/// Unqueued CPU overhead before the engine: fixed plus per input token.
+/// Unqueued CPU overhead before the engine: fixed plus per input token, plus
+/// a uniform per-request spread.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtraCpuOverheadPayload {
@@ -222,6 +226,8 @@ struct ExtraCpuOverheadPayload {
     base_ms: f64,
     #[serde(default)]
     per_input_token_ms: f64,
+    #[serde(default)]
+    jitter_ms: f64,
 }
 
 /// Detokenization on every token-emitting worker before the client.
@@ -273,17 +279,14 @@ fn validate_public_agentic_engine(
     };
     for (_, role) in &roles {
         ensure!(
-            role.rank.g3_offload.is_none(),
-            "agentic replay does not support G3 offload"
-        );
-        ensure!(
             matches!(role.rank.backend, Backend::Vllm | Backend::Sglang),
             "agentic replay supports only vLLM and SGLang backends"
         );
     }
     // Once any role enables G2 these checks apply to every role, also one
     // without G2. The preparation barrier, deadlines and telemetry cover every
-    // worker, rank and pool client, so any static fleet qualifies.
+    // worker, rank and pool client, so any static fleet qualifies. G3 needs
+    // G2, so it takes these checks and the engine's own G3 scope.
     if roles
         .iter()
         .any(|(_, role)| role.rank.native_host_offload.is_some())
@@ -386,6 +389,8 @@ struct AicTimingConfig {
     forward_model: Option<String>,
     #[serde(default)]
     fpm_profile: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fpm_checkpoint_source: Option<String>,
     #[serde(default, skip_serializing)]
     fpm_interpolation: Option<crate::FpmInterpolationMethod>,
     #[serde(default)]
@@ -509,6 +514,7 @@ impl AicTimingConfig {
             fallback_policy: self.fallback_policy,
             estimator_config,
             fpm_profile: self.fpm_profile.clone(),
+            fpm_checkpoint_source: self.fpm_checkpoint_source.clone(),
             database_mode: self.database_mode,
             transfer_policy: self.transfer_policy.clone(),
             systems_paths: roots,
@@ -676,6 +682,19 @@ struct IterationPricing {
 /// A memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
 type RankEvidence = Vec<(Arc<ValidatedTimingPhase>, bool)>;
 
+/// A detailed estimate's operation, as rank evidence reads a rank's.
+fn rank_operation(
+    operation: &crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics,
+) -> RankOperation<'_> {
+    (
+        &operation.name,
+        operation.latency_ms,
+        operation.energy_wms,
+        &operation.source,
+        &operation.details,
+    )
+}
+
 /// The prefill and decode parts of a mixed operation-graph rank with the
 /// operation names `names` (see [`AicTimingModel::rank_operation_evidence`]),
 /// each over its own shared name list so that every mixed rank's part
@@ -747,6 +766,9 @@ impl MixedSplit {
 }
 
 impl IterationPricing {
+    /// Workloads a multi-rank iteration memo keeps.
+    const MULTI_RANK_CAPACITY: usize = 256;
+
     /// Iteration pricing of a replay timing model over `native`, the engine
     /// of `model`, or `None` where replay keeps per-rank phase pricing: an
     /// engine without a common forward-pass query; bounded decoder replay,
@@ -769,12 +791,13 @@ impl IterationPricing {
         if !enabled {
             return Ok(None);
         }
-        // A single-rank operation graph (attention DP 1) is priced without the
+        // A single-rank iteration (attention DP 1) is priced without the
         // engine's rank memo, so this memo keeps as many workloads as that one.
         let (_, attention_dp, ..) = native.parallelism();
-        let capacity = match dispatch {
-            IterationDispatch::Operations { .. } if attention_dp == 1 => RANK_MEMO_CAPACITY,
-            _ => 256,
+        let capacity = if attention_dp == 1 {
+            RANK_MEMO_CAPACITY
+        } else {
+            Self::MULTI_RANK_CAPACITY
         };
         Ok(Some(Self {
             model: Arc::clone(model),
@@ -786,6 +809,15 @@ impl IterationPricing {
                 .then(|| Memo::clock(capacity)),
             mixed_splits: Mutex::default(),
         }))
+    }
+
+    /// Keeps a whole-model memo at a multi-rank one's capacity while
+    /// diagnostics are captured: each entry then holds a detailed estimate,
+    /// which was never priced through the engine's rank memo.
+    fn bound_detailed_estimates(&mut self) {
+        if matches!(self.dispatch, IterationDispatch::WholeModel { .. }) && self.memo.is_some() {
+            self.memo = Some(Memo::clock(Self::MULTI_RANK_CAPACITY));
+        }
     }
 
     /// The split of a mixed rank whose operations are named `names`.
@@ -915,6 +947,7 @@ impl AicTimingModel {
         config.estimator_config =
             serde_json::from_value(serde_json::to_value(&provenance.config.estimator_config)?)?;
         config.fpm_profile = provenance.config.fpm_profile.clone();
+        config.fpm_checkpoint_source = provenance.config.fpm_checkpoint_source.clone();
         config.fpm_interpolation = None;
         config.gemm_dtype = provenance.config.gemm_quant_mode.clone();
         config.moe_dtype = provenance.config.moe_quant_mode.clone();
@@ -1506,7 +1539,7 @@ impl AicTimingModel {
         Ok(Some(query))
     }
 
-    /// Price one iteration with the canonical model: the plain estimate of
+    /// Price one iteration with the canonical model: the latency of
     /// whole-model FPM, with each rank's phase terms when its table carries
     /// power, its detailed estimate while diagnostics are captured, and for
     /// operation graphs the estimate with each rank's operations, which are
@@ -1524,10 +1557,13 @@ impl AicTimingModel {
         let metrics: Vec<_> = queries.iter().map(rank_metrics).collect();
         let whole_model = matches!(dispatch, IterationDispatch::WholeModel { .. });
         if whole_model && !capture && !self.fpm_power {
+            // The native iteration prices a lone rank without the engine's
+            // rank memo, which the plain estimate keeps for its other callers.
             let total_ms = model
-                .estimate_forward_pass_time_ms(&metrics)
+                .estimate_native_iteration(&metrics, RankDetail::Values)
                 .context("AIC iteration prediction failed")?
-                .context("canonical model returned no iteration estimate")?;
+                .context("canonical model returned no iteration estimate")?
+                .latency_ms;
             return Ok(PricedIteration {
                 total_ms,
                 wait_ms: 0.0,
@@ -1644,17 +1680,18 @@ impl AicTimingModel {
                 !rank.operations.is_empty(),
                 "canonical model reported no operations for rank {index}'s work"
             );
+            let operations = rank.operations.iter().map(rank_operation);
             let prefill_fractions = Self::prefill_fractions(
                 kind,
                 query,
-                &rank.operations,
+                operations.clone(),
                 pricing.mix_step_passes.as_ref(),
             );
             for prefill in [true, false] {
                 let fractions = prefill_fractions
                     .iter()
                     .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-                if let Some(phase) = self.operation_part_evidence(&rank.operations, fractions)? {
+                if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                     evidence.push((Self::corrected_phase(Arc::new(phase), correction)?, prefill));
                 }
             }
@@ -1715,19 +1752,22 @@ impl AicTimingModel {
         query: &RankQuery,
         rank: &RankPricing,
     ) -> Result<Vec<(Arc<ValidatedTimingPhase>, bool)>> {
-        let operations = rank.diagnostics.as_deref().unwrap_or_default();
-        ensure!(
-            !operations.is_empty(),
-            "canonical model reported no operations for rank {index}'s work"
+        let operations = rank.diagnostics.as_ref().map(RankDiagnostics::iter);
+        let Some(operations) = operations.filter(|operations| operations.len() > 0) else {
+            bail!("canonical model reported no operations for rank {index}'s work");
+        };
+        let prefill_fractions = Self::prefill_fractions(
+            kind,
+            query,
+            operations.clone(),
+            pricing.mix_step_passes.as_ref(),
         );
-        let prefill_fractions =
-            Self::prefill_fractions(kind, query, operations, pricing.mix_step_passes.as_ref());
         let mut parts = Vec::with_capacity(2);
         for prefill in [true, false] {
             let fractions = prefill_fractions
                 .iter()
                 .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-            if let Some(phase) = self.operation_part_evidence(operations, fractions)? {
+            if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                 parts.push((Arc::new(phase), prefill));
             }
         }
@@ -1823,10 +1863,10 @@ impl AicTimingModel {
 
     /// The prefill fraction of each of a working rank's `operations`; see
     /// [`Self::rank_operation_evidence`].
-    fn prefill_fractions(
+    fn prefill_fractions<'a>(
         kind: IterationKind,
         query: &RankQuery,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl ExactSizeIterator<Item = RankOperation<'a>>,
         passes: Option<&std::collections::HashMap<String, MixedPass>>,
     ) -> Vec<f64> {
         let token_share = match kind {
@@ -1839,14 +1879,14 @@ impl AicTimingModel {
                 ctx_tokens / (ctx_tokens + f64::from(query[3]))
             }
         };
+        let count = operations.len();
         let by_pass = (kind == IterationKind::Mixed)
             .then_some(passes)
             .flatten()
             .and_then(|passes| {
                 operations
-                    .iter()
-                    .map(|operation| {
-                        passes.get(&operation.name).map(|pass| match pass {
+                    .map(|(name, ..)| {
+                        passes.get(name).map(|pass| match pass {
                             MixedPass::ContextAttention => 1.0,
                             MixedPass::DecodeAttention => 0.0,
                             MixedPass::SharedNonAttention => token_share,
@@ -1854,33 +1894,32 @@ impl AicTimingModel {
                     })
                     .collect::<Option<Vec<_>>>()
             });
-        by_pass.unwrap_or_else(|| vec![token_share; operations.len()])
+        by_pass.unwrap_or_else(|| vec![token_share; count])
     }
 
     /// Phase evidence of a part of name-folded `operations`: each operation's
     /// latency, energy and SOL times its fraction, and an operation with none
     /// left out. `None` when no operation has a part. Details are kept only
     /// while diagnostics are captured, as for phase evidence.
-    fn operation_part_evidence(
+    fn operation_part_evidence<'a>(
         &self,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl Iterator<Item = RankOperation<'a>> + Clone,
         fractions: impl Iterator<Item = f64> + Clone,
     ) -> Result<Option<ValidatedTimingPhase>> {
         let entries = operations
-            .iter()
             .zip(fractions)
             .filter(|(_, fraction)| *fraction > 0.0);
         // A memo entry keeps this list: size it once, to what it holds.
         let mut operations = Vec::with_capacity(entries.clone().count());
-        for (entry, fraction) in entries {
+        for ((name, latency_ms, energy_wms, source, details), fraction) in entries {
             let mut operation = TimingOperationEvidence::new(
-                entry.name.clone(),
-                entry.latency_ms * fraction,
-                Some(entry.energy_wms * fraction),
-                TimingEvidenceSource::from_native(&entry.source),
+                name.to_owned(),
+                latency_ms * fraction,
+                Some(energy_wms * fraction),
+                TimingEvidenceSource::from_native(source),
             )?;
             if self.diagnostic_model.is_some() {
-                let mut details = entry.details.clone();
+                let mut details = details.clone();
                 if let Some(sol) = &mut details.sol {
                     sol.latency_ms *= fraction;
                     sol.math_ms *= fraction;
@@ -2135,6 +2174,15 @@ fn phase_evidence_from_entries(
 }
 
 impl TimingModel for AicTimingModel {
+    fn validate_decode_prefill_timing(&self) -> Result<()> {
+        match &self.phase_provider {
+            AicPhaseProvider::Native(engine) => Ok(engine.validate_decode_prefill_timing()?),
+            AicPhaseProvider::Fitted(fitted) => fitted.validate_decode_prefill_timing(),
+            #[cfg(test)]
+            AicPhaseProvider::Python | AicPhaseProvider::NativeEntries(_) => Ok(()),
+        }
+    }
+
     /// Price an attention-DP group pass with one canonical
     /// `ForwardPassMetrics` query, one entry per rank. `None` where the query
     /// cannot represent the pass: a measured SD-round profile with more than
@@ -2807,9 +2855,27 @@ fn materialize_aic_capacity(
         role.rank.validate()?;
         return Ok(());
     }
-    if resources.as_ref().is_some_and(|resources| {
+    if let Some(grouped) = resources.as_ref().filter(|resources| {
         resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::Grouped
     }) {
+        if matches!(
+            config.worker_type,
+            Some(ForwardPassWorkerType::Prefill | ForwardPassWorkerType::Decode)
+        ) && let Some(observed) = grouped
+            .runtime_memory
+            .as_ref()
+            .and_then(|memory| memory.runtime_framework_version.as_deref())
+            && let Some(version) = &config.backend_version
+        {
+            ensure!(
+                crate::perfmodel::fpm::FpmRuntimeMemoryConfig::matches_grouped_version(
+                    observed,
+                    version,
+                    role.rank.enable_prefix_caching
+                ),
+                "grouped FPM cache P/D requires runtime_memory.runtime_framework_version ({observed}) to equal the deployment's backend_version ({version})"
+            );
+        }
         ensure!(
             !capacity_is_explicit,
             "grouped FPM cache cannot use fixed num_gpu_blocks; use the profile byte budget"
@@ -3195,10 +3261,11 @@ fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> 
             .get_item(architecture)?
             .map(|value| value.extract())
             .transpose()?;
-        Ok(
-            family.is_none()
-                || matches!(family.as_deref(), Some("NEMOTRONH" | "QWEN35" | "KIMIK3")),
-        )
+        Ok(family.is_none()
+            || matches!(
+                family.as_deref(),
+                Some("NEMOTRONH" | "NEMOTRONSHORTCUT" | "QWEN35" | "QWEN4EXP" | "KIMIK3")
+            ))
     })
     .context("cannot resolve the checkpoint architecture in the SDK model registry")
 }
@@ -3465,7 +3532,14 @@ fn resolve_role_timing(
         );
     }
     let memory_resources = |config: &AicTimingConfig| -> Result<_> {
-        if config.backend != "vllm" || config.pp != 1 || config.fpm_profile.is_none() {
+        if config.fpm_profile.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            config.backend != "sglang",
+            "SGLang FPM profiles support standalone forward-pass timing only"
+        );
+        if config.backend != "vllm" || config.pp != 1 {
             return Ok(None);
         }
         let resources = config.estimator_request(worker_type)?.fpm_resources()?;
@@ -3535,6 +3609,8 @@ fn resolve_role_timing(
     }
     if !capture_performance_diagnostics {
         timing.diagnostic_model = None;
+    } else if let Some(pricing) = &mut timing.iteration {
+        pricing.bound_detailed_estimates();
     }
     materialize_aic_capacity(
         &config,
@@ -3600,7 +3676,23 @@ fn check_afd_memory_fit_and_kv_budget_py(
         ForwardPassWorkerType::Aggregated => "both",
     };
     Python::attach(|py| {
-        let module = py.import("aisim.sdk.afd_memory")?;
+        let module = match py.import("aisim.afd_memory") {
+            // Standalone crate consumers can still have a wheel from before
+            // the relocation. Do not mask a missing dependency inside the
+            // canonical module (or any other import-time failure).
+            Err(error)
+                if error.is_instance_of::<PyModuleNotFoundError>(py)
+                    && error
+                        .value(py)
+                        .getattr("name")?
+                        .extract::<Option<String>>()?
+                        .as_deref()
+                        == Some("aisim.afd_memory") =>
+            {
+                py.import("aisim.sdk.afd_memory")?
+            }
+            result => result?,
+        };
         let common = PyDict::new(py);
         common.set_item("model_path", &config.model)?;
         common.set_item("backend_name", config.backend.as_str())?;
@@ -3830,7 +3922,11 @@ fn run_with_input(
         )?;
     }
     if let Some(extra) = serving_path.extra_cpu_overhead {
-        replayer = replayer.with_extra_cpu_overhead(extra.base_ms, extra.per_input_token_ms)?;
+        replayer = replayer.with_extra_cpu_overhead_jitter(
+            extra.base_ms,
+            extra.per_input_token_ms,
+            extra.jitter_ms,
+        )?;
     }
     if let Some(detokenization) = serving_path.detokenization {
         replayer = replayer.with_detokenization(
@@ -5011,6 +5107,261 @@ fn run_replay_with_artifacts_json(py: Python<'_>, payload: &str) -> PyResult<Str
         .map_err(replay_python_error)
 }
 
+/// Whether a cold prompt needs a recurrent state checkpoint at admission.
+#[pyfunction]
+fn _needs_state_cache_prefill_checkpoint(
+    block_size: NonZeroUsize,
+    prompt_tokens: usize,
+    drop_eagle_block: bool,
+) -> bool {
+    crate::engine::StateAlignRules::state_cache_admission_checkpoint(
+        block_size.get(),
+        0,
+        prompt_tokens,
+        drop_eagle_block,
+    )
+    .is_some()
+}
+
+/// Check the cache group's rules before planning a prefix-cached pilot.
+#[pyfunction]
+fn validate_grouped_prefix_geometry(
+    groups_json: &str,
+    hash_block: usize,
+    version: &str,
+) -> PyResult<()> {
+    let validate = || -> anyhow::Result<()> {
+        let groups: Vec<crate::perfmodel::FpmCacheGroup> = serde_json::from_str(groups_json)?;
+        for group in &groups {
+            group.validate()?;
+        }
+        let version = crate::engine::VllmRuleVersion::parse(version)
+            .ok_or_else(|| anyhow!("unsupported grouped prefix caching version {version}"))?;
+        crate::engine::GroupedPrefixRules::new(&groups, hash_block, version)?;
+        Ok(())
+    };
+    validate().map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
+/// Model dtype recorded by an initialized worker, if this profile has that evidence.
+#[pyfunction]
+#[pyo3(signature = (provenance, model_dtype=None, resources=None))]
+fn observed_model_dtype(
+    provenance: &str,
+    model_dtype: Option<&str>,
+    resources: Option<&str>,
+) -> PyResult<Option<String>> {
+    let invalid = |error: crate::perfmodel::AicError| {
+        pyo3::exceptions::PyValueError::new_err(error.to_string())
+    };
+    let mut identity =
+        crate::perfmodel::fpm::NixlIdentity::observed(model_dtype, provenance, None, None, None)
+            .map_err(invalid)?;
+    if let Some(resources) = resources {
+        let selected: serde_json::Value = crate::perfmodel::fpm::parse_observation_json(resources)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        identity
+            .selected_memory(
+                &selected["runtime_memory"],
+                Some((
+                    selected["max_num_tokens"].as_u64(),
+                    selected["max_batch_size"].as_u64(),
+                )),
+            )
+            .map_err(invalid)?;
+        identity
+            .selected_groups(&selected["cache_groups"])
+            .map_err(invalid)?;
+    }
+    Ok(identity.model_dtype)
+}
+
+/// Compact initialized worker fields for a hash-bound onboarding observation.
+#[pyfunction]
+#[pyo3(signature = (records, architecture=None, kv_cache_bytes=None, cache_groups=None, *, previous_layouts=false))]
+fn nixl_worker_observations(
+    records: &str,
+    architecture: Option<&str>,
+    kv_cache_bytes: Option<u64>,
+    cache_groups: Option<&str>,
+    previous_layouts: bool,
+) -> PyResult<String> {
+    let parse = |s: &str| {
+        crate::perfmodel::fpm::parse_observation_json(s)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    };
+    Ok(crate::perfmodel::fpm::NixlIdentity::compact_observation(
+        &parse(records)?,
+        architecture,
+        kv_cache_bytes,
+        cache_groups.map(parse).transpose()?.as_ref(),
+        previous_layouts,
+    )
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
+    .to_string())
+}
+
+#[pyfunction]
+#[pyo3(signature=(entry, source_sha256, inventory, draft, cell=None))]
+fn nixl_observation_digest(
+    entry: &str,
+    source_sha256: &str,
+    inventory: &str,
+    draft: bool,
+    cell: Option<&str>,
+) -> PyResult<String> {
+    let parse = |value: &str| {
+        crate::perfmodel::fpm::parse_observation_json(value).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("invalid worker observation: {e}"))
+        })
+    };
+    crate::perfmodel::fpm::NixlIdentity::observation_digest(
+        &parse(entry)?,
+        source_sha256,
+        &parse(inventory)?,
+        draft,
+        cell.map(parse).transpose()?.as_ref(),
+    )
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn nixl_bound_cell_digests(digests: Vec<String>) -> PyResult<Vec<String>> {
+    crate::perfmodel::fpm::NixlIdentity::bound_cell_digests(digests)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+type ObservationRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, u64);
+
+/// A selected role's measured NIXL identity. Sweeps compare multiple peers without
+/// decoding the same worker archive again.
+#[pyclass(frozen)]
+struct GroupedPdObservation {
+    identity: crate::perfmodel::fpm::NixlIdentity,
+    recorded_version: Option<String>,
+}
+
+#[pymethods]
+impl GroupedPdObservation {
+    #[new]
+    #[pyo3(signature=(role, evidence, row=None, tp_size=None, groups=None, architecture=None, memory=None, scheduler_limits=None, model=None))]
+    fn new(
+        role: &str,
+        evidence: (&str, Option<&str>, &str),
+        row: Option<ObservationRow<'_>>,
+        tp_size: Option<u64>,
+        groups: Option<&str>,
+        architecture: Option<&str>,
+        memory: Option<&str>,
+        scheduler_limits: Option<(u64, u64)>,
+        model: Option<&str>,
+    ) -> PyResult<Self> {
+        let (provenance, dtype, backend) = evidence;
+        let select = || {
+            let mut identity = crate::perfmodel::fpm::NixlIdentity::observed_for_phase(
+                dtype,
+                provenance,
+                row.map(|r| r.3),
+                tp_size,
+                architecture,
+                Some(role),
+            )?;
+            identity.check_declared_model(model)?;
+            if let Some(memory) = memory {
+                identity.selected_memory(
+                    &crate::perfmodel::fpm::parse_observation_json(memory)
+                        .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?,
+                    scheduler_limits.map(|(tokens, batch)| (Some(tokens), Some(batch))),
+                )?;
+            }
+            if let Some(groups) = groups {
+                identity.selected_groups(
+                    &crate::perfmodel::fpm::parse_observation_json(groups)
+                        .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?,
+                )?;
+            }
+            identity.select(
+                role,
+                Some(backend),
+                row.map(|r| r.0),
+                row.and_then(|r| r.1),
+                row.and_then(|r| r.2),
+                false,
+            )?;
+            Ok::<_, crate::AicError>(Self {
+                identity,
+                recorded_version: row.and_then(|r| r.2).map(str::to_owned),
+            })
+        };
+        select().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
+    fn requirement(&self, decode: &Self) -> Option<String> {
+        if matches!((&self.identity.physical_kv_dtype, &decode.identity.physical_kv_dtype), (Some(a), Some(b)) if a != b)
+        {
+            return Some("matching kv_cache_dtype".to_owned());
+        }
+        if matches!((&self.identity.attention_backend, &decode.identity.attention_backend), (Some(a), Some(b)) if a != b)
+        {
+            return Some("matching attention_backend when both backends are known".to_owned());
+        }
+        self.identity
+            .mismatch(&decode.identity)
+            .map(|(field, _, _)| format!("matching {field} when both runtimes recorded it"))
+    }
+
+    fn require_warm_version(&self) -> PyResult<()> {
+        self.identity
+            .check_version(self.recorded_version.as_deref(), true)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+}
+
+/// Compare runtime evidence for two selected rows without retaining their identities.
+#[pyfunction]
+#[pyo3(signature = (prefill, decode, prefill_row=None, decode_row=None, tp_size=None, prefix_caching=(false,false), architecture=None))]
+fn grouped_observation_requirement(
+    prefill: (&str, Option<&str>, &str),
+    decode: (&str, Option<&str>, &str),
+    prefill_row: Option<ObservationRow<'_>>,
+    decode_row: Option<ObservationRow<'_>>,
+    tp_size: Option<u64>,
+    prefix_caching: (bool, bool),
+    architecture: Option<&str>,
+) -> PyResult<Option<String>> {
+    let prefill = GroupedPdObservation::new(
+        "prefill",
+        prefill,
+        prefill_row,
+        tp_size,
+        None,
+        architecture,
+        None,
+        None,
+        None,
+    )?;
+    let decode = GroupedPdObservation::new(
+        "decode",
+        decode,
+        decode_row,
+        tp_size,
+        None,
+        architecture,
+        None,
+        None,
+        None,
+    )?;
+    if let Some(reason) = prefill.requirement(&decode) {
+        return Ok(Some(reason));
+    }
+    for (rank, warm) in [(&prefill, prefix_caching.0), (&decode, prefix_caching.1)] {
+        if warm {
+            rank.require_warm_version()?;
+        }
+    }
+    Ok(None)
+}
+
 #[pyfunction]
 fn canonical_timing_config_json(payload: &str, worker_type: &str) -> PyResult<String> {
     let convert = || -> anyhow::Result<String> {
@@ -5114,6 +5465,17 @@ fn _runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(canonical_timing_config_json, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        _needs_state_cache_prefill_checkpoint,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(validate_grouped_prefix_geometry, module)?)?;
+    module.add_function(wrap_pyfunction!(observed_model_dtype, module)?)?;
+    module.add_class::<GroupedPdObservation>()?;
+    module.add_function(wrap_pyfunction!(grouped_observation_requirement, module)?)?;
+    module.add_function(wrap_pyfunction!(nixl_bound_cell_digests, module)?)?;
+    module.add_function(wrap_pyfunction!(nixl_worker_observations, module)?)?;
+    module.add_function(wrap_pyfunction!(nixl_observation_digest, module)?)?;
     module.add_function(wrap_pyfunction!(run_replay_json, module)?)?;
     module.add_function(wrap_pyfunction!(run_replay_with_artifacts_json, module)?)?;
     module.add_function(wrap_pyfunction!(scan_weka_requests, module)?)?;
@@ -5678,7 +6040,7 @@ mod tests {
                     (
                         "/spec/engine/decode/rank/g3_offload",
                         serde_json::json!({"scope": "worker_local", "num_g3_blocks": 8}),
-                        "G3",
+                        "g3_offload",
                     ),
                 ] {
                     let mut invalid = pd.clone();
@@ -5697,8 +6059,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn public_live_agentic_warmup_keeps_only_formal_requests_in_the_report() {
+    #[rstest::rstest]
+    #[case::spread(None)]
+    #[case::burst(Some(true))]
+    fn public_live_agentic_warmup_keeps_only_formal_requests_in_the_report(
+        #[case] burst: Option<bool>,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("live-weka.jsonl");
         let rows = (0..3)
@@ -5719,7 +6085,7 @@ mod tests {
         )
         .unwrap();
         for backend in ["vllm", "sglang"] {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "spec": {
                     "version": 1, "topology": {"kind": "aggregated", "workers": {"initial_workers": 1}},
                     "engine": {"rank": {"backend": backend, "block_size": 4, "num_gpu_blocks": 64,
@@ -5731,8 +6097,15 @@ mod tests {
                     "agentic_lanes": 1, "agentic_snapshot": {"seed": 42}, "agentic_warmup": true,
                     "agentic_warmup_policy": "live_trajectory_v1", "agentic_profile": {"duration_seconds": 0.01}}
             });
+            if let Some(burst) = burst {
+                payload["traffic"]["agentic_profile"]["burst_phase_starts"] = burst.into();
+            }
             let report: serde_json::Value =
                 serde_json::from_str(&execute_json(&payload.to_string(), false).unwrap()).unwrap();
+            assert_eq!(
+                report["agentic_profile"]["options"].get("burst_phase_starts"),
+                burst.map(serde_json::Value::Bool).as_ref()
+            );
             let phases = &report["agentic_phases"];
             assert_eq!(phases["phase"], "profile", "{backend}: {report}");
             assert_eq!(phases["warmup_policy"], "live_trajectory_v1");
@@ -7102,7 +7475,7 @@ mod tests {
             ForwardPassWorkerType::Aggregated,
             "local",
         );
-        timing.unwrap();
+        timing.unwrap().validate_decode_prefill_timing().unwrap();
         require_iteration_stores(&model, ForwardPassWorkerType::Aggregated, 1).unwrap();
         let error = require_iteration_stores(&model, ForwardPassWorkerType::Aggregated, 2)
             .unwrap_err()
@@ -7115,7 +7488,15 @@ mod tests {
             ForwardPassWorkerType::Decode,
             "decode",
         );
-        decode.unwrap();
+        let error = decode
+            .unwrap()
+            .validate_decode_prefill_timing()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("fitted decode-role estimators accept only decode work"),
+            "{error}"
+        );
         // A restored regression keeps the nextn it was fitted at, and still
         // rejects speculation schemes and vision.
         let mut model = ForwardPassPerfModel::best_available(unknown_regression_identity(
@@ -7578,10 +7959,13 @@ mod tests {
     #[test]
     fn fitted_mtp_snapshot_load_errors_precede_executor_depth_validation() {
         pyo3::Python::initialize();
+        // Finish scheme registration before snapshot construction imports the
+        // base module, which parallel replay-depth tests also need.
+        Python::attach(|py| py.import("aisim_core.sdk.speculation").map(|_| ())).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut identity = unknown_regression_identity(ForwardPassWorkerType::Decode);
         identity.speculation = Some(
-            serde_json::from_value(serde_json::json!({"kind": "mtp", "params": {"depth": 6}}))
+            serde_json::from_value(serde_json::json!({"kind": "mtp", "params": {"depth": 8}}))
                 .unwrap(),
         );
         let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
@@ -7590,7 +7974,7 @@ mod tests {
             .unwrap();
         let saved = model
             .save_state_snapshot(
-                dir.path().join("depth-six"),
+                dir.path().join("depth-eight"),
                 &crate::StateSnapshotOptions::default(),
             )
             .unwrap();
@@ -7602,7 +7986,7 @@ mod tests {
         };
         for missing_state in [false, true] {
             if missing_state {
-                std::fs::remove_file(dir.path().join("depth-six/state.bin")).unwrap();
+                std::fs::remove_file(dir.path().join("depth-eight/state.bin")).unwrap();
             }
             let error = resolve_role_timing(
                 &mut role.clone(),
@@ -7614,13 +7998,13 @@ mod tests {
                 &mut serde_json::Map::new(),
             )
             .err()
-            .expect("depth six is valid for cost prediction, but not replay");
+            .expect("depth eight is valid for cost prediction, but not replay");
             let error = format!("{error:#}");
             if missing_state {
                 assert!(error.contains("state.bin"), "{error}");
-                assert!(!error.contains("1..5 draft tokens"), "{error}");
+                assert!(!error.contains("1..7 draft tokens"), "{error}");
             } else {
-                assert!(error.contains("1..5 draft tokens"), "{error}");
+                assert!(error.contains("1..7 draft tokens"), "{error}");
             }
         }
     }
@@ -7944,6 +8328,39 @@ mod tests {
     }
 
     #[test]
+    fn native_replay_rejects_sglang_standalone_fpm_profile() {
+        let mut role = ReplayRoleConfig::default();
+        role.rank.backend = Backend::Sglang;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::json!({
+                "model": "test-model",
+                "backend": "sglang",
+                "system": "test-system",
+                "tp": 1,
+                "fpm_profile": {}
+            }),
+        };
+        let Err(error) = resolve_role_timing(
+            &mut role,
+            true,
+            ForwardPassWorkerType::Decode,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        ) else {
+            panic!("native replay cannot consume an SGLang timing-only profile");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("SGLang FPM profiles support standalone forward-pass timing only"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn launch_and_fit_must_agree_on_the_cuda_graph_capture_size() {
         for launch_size in [4096, 512] {
             let mut role = ReplayRoleConfig::default();
@@ -8026,6 +8443,7 @@ mod tests {
             systems_path: None,
             forward_model: None,
             fpm_profile: None,
+            fpm_checkpoint_source: None,
             fpm_interpolation: None,
             fpm_parquet_path: None,
             decoder_replay: false,
@@ -8229,9 +8647,25 @@ mod tests {
     }
 
     #[test]
+    fn replay_accepts_expanded_mtp_depths() {
+        pyo3::Python::initialize();
+        for depth in [6, 7] {
+            let mut config = aic_config();
+            config.speculation = Some(
+                serde_json::from_value(
+                    serde_json::json!({"kind": "mtp", "params": {"depth": depth}}),
+                )
+                .unwrap(),
+            );
+            config.validate_parallel_shape().unwrap();
+            assert_eq!(config.speculative_depth().unwrap(), depth);
+        }
+    }
+
+    #[test]
     fn replay_rejects_unsupported_depth_and_unmodeled_ngram_parameters() {
         for payload in [
-            serde_json::json!({"kind": "mtp", "params": {"depth": 6}}),
+            serde_json::json!({"kind": "mtp", "params": {"depth": 8}}),
             serde_json::json!({"kind": "ngram", "params": {"num_speculative_tokens": 2, "trigger_rate": 0.5}}),
         ] {
             let mut config = aic_config();
@@ -8604,6 +9038,93 @@ mod tests {
     }
 
     #[test]
+    fn nemotron_shortcut_profile_replay_requires_gdp_state() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().to_str().unwrap();
+        let architecture = "Nemotron4ForConditionalGeneration";
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"architectures": [architecture]}).to_string(),
+        )
+        .unwrap();
+        let worker = ForwardPassWorkerType::Decode;
+        let mut identity = ForwardPassPerfModelConfig::new(
+            model_path,
+            "b300_sxm",
+            crate::BackendKind::Vllm,
+            worker,
+        );
+        identity.estimation_mode = EstimationMode::FpmRegression;
+        identity.backend_version = Some("0.25.1".into());
+        identity.moe_tp_size = Some(1);
+        identity.moe_ep_size = Some(1);
+        // A token-only profile: it reserves attention KV but no GDP request state.
+        identity.fpm_profile = Some(serde_json::from_value(serde_json::json!({
+            "schema_version":1, "model":model_path, "model_revision":"local-test",
+            "architecture":architecture, "context_length":4096, "num_experts":1,
+            "provenance":"Synthetic state-cache test fixture.",
+            "deployments":[{
+                "system":"b300_sxm", "backend":"vllm", "backend_version":"0.25.1",
+                "tp":1,"dp":1,"moe_tp":1,"moe_ep":1,"gemm_quant_mode":"bfloat16",
+                "moe_quant_mode":"bfloat16","fmha_quant_mode":"bfloat16","comm_quant_mode":"half",
+                "kv_cache_dtype":"bfloat16",
+                "resources":{"weights_bytes":100,"activations_bytes":20,"runtime_overhead_bytes":30,
+                    "comm_overhead_bytes":50,"max_num_tokens":8192,"max_batch_size":1024,
+                    "provenance":"Synthetic allocation.", "cache_layout":"linear","kv_bytes_per_token":16}
+            }]
+        })).unwrap());
+        let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
+        model
+            .tune_with_fpms(&fitted_training_iterations(&[IterationKind::Decode], false))
+            .unwrap();
+        let saved = model
+            .save_state_snapshot(
+                &dir.path().join("snapshot"),
+                &crate::StateSnapshotOptions::default(),
+            )
+            .unwrap();
+        let mut role = ReplayRoleConfig::default();
+        role.rank.enable_prefix_caching = false;
+        role.rank.block_size = 16;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::to_value(saved).unwrap(),
+        };
+        let error = resolve_role_timing(
+            &mut role.clone(),
+            false,
+            worker,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        )
+        .err()
+        .expect("GDP state must be declared");
+        assert!(
+            error
+                .to_string()
+                .contains("do not account for per-request state"),
+            "{error:#}"
+        );
+        role.rank.num_gpu_blocks = 16;
+        role.rank.kv_cache_bytes_per_token = Some(16);
+        role.rank.state_cache =
+            Some(serde_json::from_value(serde_json::json!({"bytes_per_request": 128})).unwrap());
+        resolve_role_timing(
+            &mut role,
+            true,
+            worker,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn k31_fitted_replay_checks_local_checkpoint_after_snapshot_restore() {
         pyo3::Python::initialize();
         for architecture in [
@@ -8733,6 +9254,14 @@ mod tests {
             (
                 "registered-delta-state",
                 serde_json::json!({"architectures": ["Qwen3_5MoeForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                // Qwen4-Exp is a GDN + QSA hybrid: its config can omit the
+                // layer-type/recurrent declarations the marker branch reads,
+                // so the family list has to carry it like Qwen3.5.
+                "registered-qwen4exp-delta-state",
+                serde_json::json!({"architectures": ["Qwen4ExpForConditionalGeneration"]}),
                 Some(true),
             ),
             (
@@ -10919,7 +11448,8 @@ mod tests {
             ),
         ]);
         let fractions = |kind, passes: Option<&_>| {
-            AicTimingModel::prefill_fractions(kind, &query, &operations, passes)
+            let operations = operations.iter().map(rank_operation);
+            AicTimingModel::prefill_fractions(kind, &query, operations, passes)
         };
         assert_eq!(
             fractions(IterationKind::Mixed, Some(&passes)),
@@ -11377,6 +11907,66 @@ mod tests {
         }
         let memo = timing.iteration.as_ref().unwrap().memo.as_ref().unwrap();
         assert_eq!(memo.len(), 512);
+    }
+
+    #[test]
+    fn single_rank_whole_model_iteration_is_memoized_once() {
+        use crate::perf_database::fpm_forward::tests::RowSpec;
+        use crate::perfmodel::engine::runtime::tests::{build_fpm_engine_with_rows, rank_memo_len};
+
+        pyo3::Python::initialize();
+        let row = |workload_kind, total_prefill_tokens, total_kv_read_tokens, latency_ms| RowSpec {
+            workload_kind,
+            batch_size: 1,
+            total_prefill_tokens,
+            total_kv_read_tokens,
+            latency_ms,
+            ..RowSpec::default()
+        };
+        let rows = [
+            row("prefill", 8, 0, 10.0),
+            row("decode", 0, 4, 2.0),
+            row("decode", 0, 4096, 6.0),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let native = Arc::new(build_fpm_engine_with_rows(tmp.path(), &rows).unwrap());
+        let model = Arc::new(ForwardPassPerfModel::from_engine(
+            Arc::clone(&native),
+            Default::default(),
+        ));
+        let (_, mut timing) = fpm_timing_pair(&model);
+        // One request at 4..516 past KV tokens: more workloads than a
+        // multi-rank iteration memo keeps.
+        let works: Vec<_> = (0..512)
+            .map(|tokens| decode_work(0, 1, 5 + tokens, 1 << 20))
+            .collect();
+        let priced: Vec<_> = works
+            .iter()
+            .map(|work| iteration_ms(&timing, std::slice::from_ref(work)))
+            .collect();
+        // The first workload is the 2 ms decode row.
+        assert!(close(priced[0], 2.0), "{}", priced[0]);
+        let pricing = timing.iteration.as_ref().unwrap();
+        assert_eq!(pricing.memo.as_ref().unwrap().len(), 512);
+        assert_eq!(rank_memo_len(&native), 0);
+        // The plain estimate answers the same.
+        for (work, priced) in works.iter().zip(priced) {
+            let query = AicTimingModel::rank_query(pricing.dispatch, work)
+                .unwrap()
+                .unwrap();
+            assert_eq!(canonical_ms(&model, &[query]), priced);
+        }
+        // Captured diagnostics keep a detailed estimate per entry, priced
+        // without the rank memo, so that memo stays at the multi-rank bound.
+        timing.diagnostic_model = Some(Arc::clone(&model));
+        let pricing = timing.iteration.as_mut().unwrap();
+        pricing.bound_detailed_estimates();
+        for work in &works {
+            iteration_ms(&timing, std::slice::from_ref(work));
+        }
+        let memo = timing.iteration.as_ref().unwrap().memo.as_ref().unwrap();
+        let bound = 1..=IterationPricing::MULTI_RANK_CAPACITY;
+        assert!(bound.contains(&memo.len()), "{}", memo.len());
     }
 
     #[test]

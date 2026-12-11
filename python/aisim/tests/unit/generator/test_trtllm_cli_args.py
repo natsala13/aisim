@@ -10,7 +10,9 @@ Model path, served model name, and override-engine-args are handled elsewhere.
 from pathlib import Path
 
 import pytest
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import FileSystemLoader
+
+from aisim.generator.jinja_env import text_environment
 
 _TEMPLATE_DIR = (
     Path(__file__).resolve().parents[3] / "src" / "aisim" / "generator" / "config" / "backend_templates" / "trtllm"
@@ -19,7 +21,7 @@ _TEMPLATE_DIR = (
 
 @pytest.fixture(scope="module")
 def cli_args_template():
-    env = Environment(
+    env = text_environment(
         loader=FileSystemLoader(str(_TEMPLATE_DIR)),
         trim_blocks=True,
         lstrip_blocks=True,

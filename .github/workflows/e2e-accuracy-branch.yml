@@ -179,7 +179,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: python/aisim/src/aisim_core/data/op_latency_pin.json
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the CPU campaign environment
@@ -228,7 +228,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
         run: |
           "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/e2e_accuracy/private_artifacts.py seal "${RUNNER_TEMP}/accuracy-measurements" "${RUNNER_TEMP}/accuracy-measurements-encrypted"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: e2e-accuracy-measurements-${{ inputs.artifact_key }}
           path: ${{ runner.temp }}/accuracy-measurements-encrypted/
@@ -238,7 +238,9 @@ jobs:
           retention-days: 7
 
   shards:
-    environment: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+    environment:
+      name: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+      deployment: ${{ !inputs.preview }}
     name: Evaluate E2E shard ${{ matrix.shard }} (${{ inputs.artifact_key }})
     needs: [wheel, measurements]
     strategy:
@@ -269,7 +271,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)
@@ -372,7 +374,7 @@ jobs:
               "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/e2e_accuracy/private_artifacts.py seal "${RUNNER_TEMP}/accuracy-${kind}" "${RUNNER_TEMP}/accuracy-${kind}-encrypted"
             fi
           done
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: e2e-accuracy-results-${{ inputs.artifact_key }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/accuracy-shard-encrypted/
@@ -381,7 +383,7 @@ jobs:
           retention-days: 7
       - name: Preserve completed point checkpoints even on failure
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: e2e-accuracy-checkpoints-${{ inputs.artifact_key }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/accuracy-evidence-encrypted/results.jsonl.enc
@@ -390,7 +392,7 @@ jobs:
           retention-days: 7
       - name: Preserve PR preview evidence for local diagnosis
         if: always() && inputs.preview
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: e2e-accuracy-preview-evidence-${{ inputs.artifact_key }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/accuracy-evidence-encrypted/
@@ -422,7 +424,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)
@@ -485,7 +487,7 @@ jobs:
           print('\nPrediction exclusions:', summary['snapshot']['campaign']['exclusion_reasons'])
           print('\nAccuracy values do not gate release staging. Incomplete campaigns cannot publish.')
           PY
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.preview && 'e2e-accuracy-preview' || 'e2e-accuracy-web' }}-${{ inputs.artifact_key }}
           overwrite: true
@@ -495,7 +497,9 @@ jobs:
           retention-days: 90
 
   agentx:
-    environment: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+    environment:
+      name: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+      deployment: ${{ !inputs.preview }}
     name: Evaluate AgentX shard ${{ matrix.shard }} (${{ inputs.artifact_key }})
     needs: wheel
     strategy:
@@ -525,7 +529,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)
@@ -609,7 +613,7 @@ jobs:
           if test -d "${RUNNER_TEMP}/agentx-results"; then
             "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/e2e_accuracy/private_artifacts.py seal "${RUNNER_TEMP}/agentx-results" "${RUNNER_TEMP}/agentx-encrypted"
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: agentx-private-${{ inputs.artifact_key }}-${{ matrix.shard }}
@@ -642,7 +646,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)
@@ -704,7 +708,7 @@ jobs:
           python scripts/e2e_accuracy/run_agentx_accuracy.py qualify \
             --inputs "${RUNNER_TEMP}/agentx-inputs" --shards "${RUNNER_TEMP}/agentx-results" \
             --shard-count 2 --output "${RUNNER_TEMP}/agentx-public"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.preview && 'e2e-agentx-preview' || 'e2e-agentx-web' }}-${{ inputs.artifact_key }}
           path: ${{ runner.temp }}/agentx-public/

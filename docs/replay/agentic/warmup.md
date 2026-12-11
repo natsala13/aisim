@@ -9,8 +9,8 @@ The warmup run fills
 the same native engine cache that will serve the measured suffix. Its input is
 a prepared snapshot, its original prompt identity context, and the selected
 engine configuration. Its output is retained KV state and separate preparation
-evidence. The default `repeated_prefixes` policy preserves the snapshot frontier;
-the opt-in `live_trajectory_v1` policy advances it, and the opt-in
+evidence. The default `repeated_prefixes` policy repeats saved prefixes without
+advancing the plays. The opt-in `live_trajectory_v1` policy advances them, and the opt-in
 `primers_only` policy sends only the primers. The next sections describe the
 backward-compatible default; see [live trajectory policy](#live-trajectory-policy)
 and [primers-only policy](#primers-only-policy) for the alternatives.
@@ -93,8 +93,9 @@ it remains resident on every worker.
 
 Weka, Agentic Mooncake, and agentic Dynamo trace inputs use this same offline
 path. Reading a Dynamo trace does not require the Dynamo integration. Agentic
-TensorRT-LLM, G3 offload, G2 offload with speculation other than those MTP
-cases, and online P/D
+TensorRT-LLM, G3 offload outside
+[its scope](../engine/kv-cache.md#g3-offload), G2 offload with speculation
+other than those MTP cases, and online P/D
 are rejected;
 the built-in runner does not silently change the requested configuration.
 Dynamo-owned routing and online integration require separate downstream
@@ -226,8 +227,10 @@ caps). For example, a lane that advances far into a long play can wait while
 a freshly recycled lane starts at zero; this is not a scheduler stall. This
 matches the pinned reference's `_handoff_replay_offset_ms` and
 `_profiling_phase_t0_offset_ms` with its default spread phase starts. The
-reference's optional `--burst-phase-starts` mode instead re-anchors each lane;
-that alternative is not the policy modeled here.
+reference's optional `--burst-phase-starts` mode is available through
+`traffic.load.agentic_profile.burst_phase_starts: true`. In this mode, all
+primers start together. At the profiling boundary, each lane subtracts its
+own earliest eligible offset. Later turns retain their dependencies and delays.
 
 The formal request and trajectory cohorts exclude all preparation-only plays.
 Partially warmed active trees retain their cache/request identity but start

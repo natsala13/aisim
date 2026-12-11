@@ -898,11 +898,13 @@ def test_both_runners_hand_the_backend_of_an_attempt_to_the_program():
     versions = {"expected_backend_version": "my-label", "runtime_backend_version": "0.5.23"}
 
     for resource in (kubernetes, slurm_step):
-        resource.prepare_attempt(["pod-0"], **ATTEMPT, **versions)
-        assert commands[-1] == runner._attempt_provenance_command(**ATTEMPT, **versions)
-        resource.prepare_attempt(["pod-0"], **ATTEMPT, **versions, backend="sglang")
-        assert commands[-1] == runner._attempt_provenance_command(**ATTEMPT, **versions, backend="sglang")
-        assert "version('sglang')" in commands[-1][2]
+        for backend_args in ({}, {"backend": "sglang"}):
+            resource.prepare_attempt(["pod-0"], **ATTEMPT, **versions, **backend_args)
+            command = commands[-1]
+            assert command[:2] == ["bash", "-c"]
+            assert f"source {runner.REMOTE_WORKDIR}/{runner.RUNTIME_ENV_FILENAME}" in command[2]
+            assert command[3] == "fpm-attempt-provenance"
+            assert command[4:] == runner._attempt_provenance_command(**ATTEMPT, **versions, **backend_args)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1118,12 +1120,15 @@ def _fake_cluster(plan):
 
 
 def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(tmp_path, monkeypatch):
-    plan = build_collection_plan(**_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1)))
+    overrides = {"K8sConfig": {"k8s_image": "example/sglang:test"}}
+    plan = build_collection_plan(
+        **_plan_inputs(tmp_path, options=_options(fpm_max_gpus=1), generator_overrides=overrides)
+    )
     prefill, decode = plan.cells
     cluster, pods = _fake_cluster(plan)
     monkeypatch.setattr(runner, "KubernetesCellRunner", cluster)
     campaign = {
-        "generator_overrides": {"K8sConfig": {"k8s_image": "example/sglang:test"}},
+        "generator_overrides": overrides,
         "checkpoint_dir": str(tmp_path / "checkpoints"),
         "artifact_root": str(tmp_path / "artifacts"),
         "retry_failed": False,

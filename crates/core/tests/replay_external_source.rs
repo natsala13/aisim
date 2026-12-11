@@ -10,13 +10,14 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use aisim_core::engine::{Backend, EngineConfig, TimingModelConfig};
+use aisim_core::replay::loadgen::{AgenticSnapshotOptions, WorkloadDriver, load_agentic_mooncake};
 use aisim_core::replay::{
-    CURRENT_REPLAY_SPEC_VERSION, DirectRequest, PerRequestRecord, ReplayCaptureOptions,
-    ReplayComposition, ReplayDeterminism, ReplayEngineConfig, ReplayEngineFactory, ReplayError,
-    ReplayReport, ReplayRequestContext, ReplayResult, ReplayRuntimeInput, ReplayScalingDecision,
-    ReplayScalingPolicy, ReplayScalingSnapshot, ReplaySpec, ReplayTelemetrySampleKind,
-    ReplayTerminalStatus, ReplayTopology, ReplayWorkloadSource, Replayer, RoundRobinComposition,
-    WorkerPoolSpec, WorkerTopology,
+    AgenticRuntimeIdentity, CURRENT_REPLAY_SPEC_VERSION, DirectRequest, PerRequestRecord,
+    ReplayCaptureOptions, ReplayComposition, ReplayDeterminism, ReplayEngineConfig,
+    ReplayEngineFactory, ReplayError, ReplayReport, ReplayRequestContext, ReplayResult,
+    ReplayRuntimeInput, ReplayScalingDecision, ReplayScalingPolicy, ReplayScalingSnapshot,
+    ReplaySpec, ReplayTelemetrySampleKind, ReplayTerminalStatus, ReplayTopology,
+    ReplayWorkloadSource, Replayer, RoundRobinComposition, WorkerPoolSpec, WorkerTopology,
 };
 use uuid::Uuid;
 
@@ -155,7 +156,7 @@ fn spec_with(
         prefill_ms,
         decode_ms: 1.0,
     };
-    if backend == Backend::Vllm && prefill_ms == 0.0 {
+    if matches!(backend, Backend::Vllm | Backend::Trtllm) && prefill_ms == 0.0 {
         rank.async_scheduling = Some(false);
     }
     tune(&mut rank);
@@ -612,6 +613,156 @@ fn external_reaction_point_does_not_change_telemetry_samples() {
         serde_json::to_value(&report.telemetry.as_ref().unwrap().samples).unwrap()
     };
     assert_eq!(samples(&external), samples(&native));
+}
+
+#[rstest::rstest]
+#[case::shared(" shared ", Some(1))]
+#[case::blank(" \t", None)]
+fn disaggregated_running_sessions_use_authored_conversation_ids(
+    #[case] second_conversation: &str,
+    #[case] expected_prefill: Option<usize>,
+) {
+    let request = |ordinal, arrival_ms, conversation: &str| {
+        let mut request = direct_request(ordinal, 12, Some(arrival_ms));
+        request.replay_context = Some(ReplayRequestContext {
+            agentic: Some(AgenticRuntimeIdentity {
+                request_id: ordinal.to_string(),
+                play_id: "play".into(),
+                conversation_id: conversation.into(),
+                lane_id: Some("lane".into()),
+                root_id: None,
+                parent_id: None,
+                cache_id: None,
+                lineage: None,
+            }),
+            ..Default::default()
+        });
+        request
+    };
+    let report = Replayer::new(
+        spec_with(Backend::Vllm, true, 1, 4.0, |_| {}),
+        ReplayEngineFactory::new(),
+    )
+    .unwrap()
+    .with_telemetry_capture(1.0)
+    .unwrap()
+    .run_with_source(Box::new(OpenLoop::new(
+        VecDeque::from([
+            request(1, 0.0, "shared"),
+            request(2, 5.0, second_conversation),
+        ]),
+        [],
+    )))
+    .unwrap();
+    let capture = report.telemetry.unwrap();
+    assert!(capture.samples.iter().any(|row| {
+        let sample = &row.sample;
+        if !(6.0..9.0).contains(&sample.sampled_at_ms) {
+            return false;
+        }
+        let counts = sample.running_sessions.as_ref().unwrap();
+        counts.fleet_running_sessions == expected_prefill
+            && counts
+                .workers
+                .iter()
+                .map(|worker| (worker.role, worker.worker_id, worker.running_sessions))
+                .eq([("prefill", 0, expected_prefill), ("decode", 0, Some(1))])
+    }));
+}
+
+#[rstest::rstest]
+fn running_sessions_report_unknown_for_synthetic_legacy_agentic_ids(
+    #[values(false, true)] disaggregated: bool,
+    #[values(None, Some("agentic-session"))] session_id: Option<&str>,
+    #[values(false, true)] snapshot: bool,
+) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut row = serde_json::json!({
+        "request_id": "request",
+        "input_length": 8,
+        "output_length": 12,
+        "hash_ids": [0, 1],
+    });
+    if let Some(session_id) = session_id {
+        row["session_id"] = session_id.into();
+    }
+    std::fs::write(file.path(), row.to_string()).unwrap();
+    let graph = load_agentic_mooncake(file.path(), 4).unwrap();
+    let driver = if snapshot {
+        let prepared = graph
+            .into_prepared_snapshots(1, AgenticSnapshotOptions::seeded(0))
+            .unwrap();
+        let mut probe =
+            WorkloadDriver::new_agentic_snapshots(prepared.clone(), 4, true, 1.0).unwrap();
+        let ready = probe.pop_ready(0.0, 1);
+        let context = ready[0].request.replay_context.as_ref().unwrap();
+        let conversation_id = &context.agentic.as_ref().unwrap().conversation_id;
+        assert_eq!(context.session_id(), Some(conversation_id.as_str()));
+        WorkloadDriver::new_agentic_snapshots(prepared, 4, true, 1.0).unwrap()
+    } else {
+        WorkloadDriver::new_agentic_trace(graph, 4).unwrap()
+    };
+    let report = Replayer::new(
+        spec(Backend::Vllm, disaggregated),
+        ReplayEngineFactory::new(),
+    )
+    .unwrap()
+    .with_runtime_input(ReplayRuntimeInput::Workload(driver))
+    .with_telemetry_capture(1.0)
+    .unwrap()
+    .run()
+    .unwrap();
+    let capture = report.telemetry.unwrap();
+    let busy = capture
+        .samples
+        .iter()
+        .find(|row| row.sample.sampled_at_ms == 1.0)
+        .unwrap();
+    assert_eq!(
+        busy.sample
+            .running_sessions
+            .as_ref()
+            .unwrap()
+            .fleet_running_sessions,
+        session_id.map(|_| 1)
+    );
+}
+
+#[test]
+fn sglang_running_sessions_include_the_forward_awaiting_observation() {
+    let spec = spec_with(Backend::Sglang, false, 1, 10.0, |rank| {
+        rank.sglang.host_loop = true;
+    });
+    let request = DirectRequest {
+        replay_context: Some(ReplayRequestContext {
+            session_id: Some("session".into()),
+            ..Default::default()
+        }),
+        ..direct_request(1, 1, Some(0.0))
+    };
+    let report = Replayer::new(spec, ReplayEngineFactory::new())
+        .unwrap()
+        .with_runtime_input(ReplayRuntimeInput::Requests(VecDeque::from([request])))
+        .with_telemetry_capture(1.0)
+        .unwrap()
+        .run()
+        .unwrap();
+    let capture = report.telemetry.unwrap();
+    // The first forward produces the only output token at 10 ms.
+    for ms in 1..=10 {
+        let row = capture
+            .samples
+            .iter()
+            .find(|row| row.sample.sampled_at_ms == f64::from(ms))
+            .unwrap();
+        let counts = row.sample.running_sessions.as_ref().unwrap();
+        let expected = Some(usize::from(ms < 10));
+        assert_eq!(counts.fleet_running_sessions, expected, "sample at {ms} ms");
+        assert_eq!(
+            counts.workers[0].running_sessions, expected,
+            "sample at {ms} ms"
+        );
+    }
 }
 
 struct Failing {
@@ -1792,4 +1943,94 @@ fn passes_start_in_ascending_worker_order_and_reactions_join_only_later_ones() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn trtllm_adp_placement_requires_aggregated_trtllm_workers() {
+    for (backend, disaggregated) in topologies() {
+        let mut spec = spec(backend, disaggregated);
+        spec.adapters.placement.config = serde_json::json!({"load_balance_method": "trtllm_adp"});
+        let result = Replayer::new(spec, ReplayEngineFactory::new());
+        if backend == Backend::Trtllm && !disaggregated {
+            assert!(result.is_ok(), "{backend:?} {disaggregated}");
+        } else {
+            let error = result.err().unwrap().to_string();
+            assert!(
+                error.contains(
+                    "trtllm_adp is supported only for aggregated workers with backend=trtllm"
+                ),
+                "{backend:?} {disaggregated}: {error}"
+            );
+        }
+    }
+}
+
+// Fixed 2 ms prefill and 1 ms decode. No MTP or prefix reuse.
+#[rstest::rstest]
+#[case::serial(Some(false), [(0.0, 2.0), (0.0, 2.0), (2.0, 5.0), (5.0, 8.0)])]
+#[case::overlap(None, [(0.0, 2.0), (0.0, 2.0), (3.0, 6.0), (6.0, 9.0)])]
+fn trtllm_overlap_default_changes_admission_under_kv_pressure(
+    #[case] async_scheduling: Option<bool>,
+    #[case] expected: [(f64, f64); 4],
+) {
+    let spec = spec_with(Backend::Trtllm, false, 1, 2.0, |rank| {
+        rank.async_scheduling = async_scheduling;
+        rank.num_gpu_blocks = 9;
+    });
+    // Completion footprints are 4, 3, 2 and 3 blocks, in request order.
+    // Request 3 fits while the initial pair runs, but overlap commits a
+    // 1 ms decode pass before it arrives. Request 4 needs the blocks of
+    // request 2, which finishes in the first decode pass. Those blocks
+    // are available after the mixed pass in both schedules: at 5 ms in
+    // serial replay or 6 ms after the additional committed pass.
+    let mut long = direct_request(1, 12, Some(0.0));
+    long.tokens.truncate(4);
+    let mut mid_pass = direct_request(3, 2, Some(0.5));
+    mid_pass.tokens.truncate(4);
+    let report = run_native(
+        spec,
+        [
+            long,
+            direct_request(2, 2, Some(0.0)),
+            mid_pass,
+            direct_request(4, 4, Some(0.75)),
+        ],
+    );
+    assert_eq!(report.request_counts.completed_requests, 4);
+    let admission_and_first_token = [1, 2, 3, 4].map(|id| {
+        let record = record(&report, id);
+        (
+            record.first_admit_ms.unwrap(),
+            record.first_token_ms.unwrap(),
+        )
+    });
+    println!("(admission ms, first token ms): {admission_and_first_token:?}");
+    assert_eq!(admission_and_first_token, expected);
+}
+
+#[rstest::rstest]
+#[case::adp("trtllm_adp", 1)]
+#[case::round_robin("round_robin", 0)]
+fn trtllm_adp_reuses_the_rank_of_a_completed_request(
+    #[case] load_balance_method: &str,
+    #[case] replacement_rank: u32,
+) {
+    let mut spec = spec(Backend::Trtllm, false);
+    spec.engine["dp_size"] = serde_json::json!(2);
+    spec.adapters.placement.config =
+        serde_json::json!({"load_balance_method": load_balance_method});
+    let report = run_native(
+        spec,
+        [
+            direct_request(1, 8, Some(0.0)),
+            direct_request(2, 1, Some(0.0)),
+            direct_request(3, 1, Some(3.0)),
+        ],
+    );
+    assert_eq!(report.request_counts.completed_requests, 3);
+    let [long, short, replacement] = [1, 2, 3].map(|id| record(&report, id));
+    assert!(short.terminal_time_ms < replacement.arrival_time_ms);
+    assert!(replacement.arrival_time_ms < long.terminal_time_ms);
+    let ranks = [long, short, replacement].map(|request| request.routing_history[0].dp_rank);
+    assert_eq!(ranks, [Some(0), Some(1), Some(replacement_rank)]);
 }

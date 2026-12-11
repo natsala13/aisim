@@ -27,6 +27,7 @@ from aisim.sdk.sweep import (
     _preferred_sweep_exception,
     sweep_disagg,
 )
+from aisim.sweeper import encoder_candidates
 
 pytestmark = pytest.mark.unit
 
@@ -1031,7 +1032,7 @@ def test_encoder_worker_candidates_gated_by_gpu_memory(monkeypatch):
         projector_n_instances=1,
         partial_rotary_factor=0.0,
     )
-    monkeypatch.setattr(sweep, "get_model_config_from_model_path", lambda _path: {"extra_params": enc_cfg})
+    monkeypatch.setattr(encoder_candidates, "get_model_config_from_model_path", lambda _path: {"extra_params": enc_cfg})
     backend = MagicMock()
     backend.OTHERS_OVERHEAD_FRAC = 0.0
     memory_by_batch = {1: 10.0, 2: 15.0, 4: 25.0}
@@ -1041,7 +1042,7 @@ def test_encoder_worker_candidates_gated_by_gpu_memory(monkeypatch):
         {"total": memory_by_batch[b]},
         1.0,
     )
-    monkeypatch.setattr(sweep, "get_backend", lambda _name, *_, **_kw: backend)
+    monkeypatch.setattr(encoder_candidates, "get_backend", lambda _name, *_, **_kw: backend)
 
     database = MagicMock()
     database.system_spec = {
@@ -1126,7 +1127,7 @@ def _encoder_candidates_env(monkeypatch, *, latency: float = 50.0):
         projector_n_instances=1,
         partial_rotary_factor=0.0,
     )
-    monkeypatch.setattr(sweep, "get_model_config_from_model_path", lambda _path: {"extra_params": enc_cfg})
+    monkeypatch.setattr(encoder_candidates, "get_model_config_from_model_path", lambda _path: {"extra_params": enc_cfg})
     backend = MagicMock()
     backend.OTHERS_OVERHEAD_FRAC = 0.0
     backend.run_encoder_static.side_effect = lambda model, database, rc, b, latency_correction_scale=1.0: (
@@ -1135,7 +1136,7 @@ def _encoder_candidates_env(monkeypatch, *, latency: float = 50.0):
         {"total": 1.0},
         1.0,
     )
-    monkeypatch.setattr(sweep, "get_backend", lambda _name, *_, **_kw: backend)
+    monkeypatch.setattr(encoder_candidates, "get_backend", lambda _name, *_, **_kw: backend)
     database = MagicMock()
     database.system_spec = {
         "gpu": {"mem_capacity": 20 * (1 << 30)},

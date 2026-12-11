@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Dev: Publish to aisim-data"
+  short_description: "Validate and stage collected data for aisim-data"
+  default_prompt: "Use $aisim-dev-publish-aisim-data to validate this collected data and its eval records against the aisim-data gates, stage a candidate for the destination I name, and give me the exact upload step; upload nothing without my go-ahead."
+
+policy:
+  allow_implicit_invocation: true

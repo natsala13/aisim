@@ -400,6 +400,7 @@ impl SglangCore {
         allow_destination_admission: bool,
         now_ms: Option<f64>,
     ) -> anyhow::Result<SchedulerCommandEffects> {
+        command.ensure_handoff_role(self.config.worker_type)?;
         match command {
             SchedulerCommand::Submit(mut request) => {
                 let uuid = request.uuid.unwrap_or_else(Uuid::new_v4);
@@ -1113,6 +1114,10 @@ impl SglangCore {
             + self.pending_destinations.len()
             + self.destination_holds.len();
         (used + pending + retracted, requests)
+    }
+
+    pub(crate) fn running_request_ids(&self) -> impl Iterator<Item = &Uuid> {
+        self.running.iter().map(|request| &request.uuid)
     }
 
     pub(crate) fn mocker_metrics(&self) -> MockerMetrics {

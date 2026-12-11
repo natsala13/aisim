@@ -10,9 +10,9 @@ from tools.support_matrix.support_matrix import (
     _support_matrix_row_command,
 )
 
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.config import RuntimeConfig
-from aisim.sdk.utils import get_model_config_from_model_path
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.config import RuntimeConfig
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 

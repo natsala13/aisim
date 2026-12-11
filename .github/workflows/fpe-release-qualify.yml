@@ -38,6 +38,7 @@ jobs:
       image: quay.io/pypa/manylinux_2_28_x86_64@sha256:4dc41da7df20400310c80d162a2fe2d2c2f3d9734d8dec20f6b9843711618deb
     outputs:
       shards: ${{ steps.discover.outputs.shards }}
+      op-latency-artifact: ${{ steps.upload-data.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -72,7 +73,24 @@ jobs:
           echo "RELEASE_PROJECT=${project}" >> "${GITHUB_ENV}"
       - id: discover
         name: Discover the release inventory through its verified wheel
-        run: '"${RELEASE_PROJECT}/.venv/bin/python" scripts/fpe/run_release_fpe.py discover'
+        env:
+          AISIM_DATA_CACHE: ${{ runner.temp }}/fpe-release-data
+        run: |
+          "${RELEASE_PROJECT}/.venv/bin/python" scripts/fpe/run_release_fpe.py discover
+          # Older wheels package their operation tables and need no dataset handoff.
+          if [ -f "${RELEASE_PROJECT}/src/aisim_core/data/op_latency_pin.json" ]; then
+            python scripts/ci/op_latency_handoff.py pack --no-download --output "${RUNNER_TEMP}/op-latency-data.tar"
+            echo "has_dataset=true" >> "${GITHUB_OUTPUT}"
+          fi
+      - id: upload-data
+        if: steps.discover.outputs.has_dataset == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fpe-op-latency-${{ inputs.release }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/op-latency-data.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
       - uses: ./.github/actions/wheel-storage
         with:
           mode: upload
@@ -111,7 +129,7 @@ jobs:
           ref: ${{ inputs.source_sha }}
           path: release-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: ./.github/actions/wheel-storage
@@ -132,16 +150,28 @@ jobs:
           uv pip install --python "${project}/.venv/bin/python" --no-deps fpe-release-wheel/*.whl
           uv pip check --python "${project}/.venv/bin/python"
           echo "RELEASE_PROJECT=${project}" >> "${GITHUB_ENV}"
+      - name: Restore this release's verified op-latency dataset
+        if: needs.prepare.outputs.op-latency-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.op-latency-artifact }}
+          path: ${{ runner.temp }}/fpe-handoff
+          merge-multiple: true
       - name: Probe the complete release shard
         env:
+          AISIM_DATA_CACHE: ${{ runner.temp }}/fpe-release-data
+          AISIM_DATA_OFFLINE: "1"
           FPE_SYSTEM: ${{ matrix.shard.system }}
           FPE_BACKEND: ${{ matrix.shard.backend }}
         run: |
+          if [ -f "${RELEASE_PROJECT}/src/aisim_core/data/op_latency_pin.json" ]; then
+            python scripts/ci/op_latency_handoff.py unpack "${RUNNER_TEMP}/fpe-handoff/op-latency-data.tar"
+          fi
           "${RELEASE_PROJECT}/.venv/bin/python" scripts/fpe/run_release_fpe.py probe \
             --system "${FPE_SYSTEM}" --backend "${FPE_BACKEND}" \
             --output-dir "fpe-release-results/${FPE_SYSTEM}/${FPE_BACKEND}" \
             --forward-model op_level --sdk-log-level ERROR --max-workers 8
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: fpe-release-results-${{ inputs.release }}@${{ matrix.shard.system }}-${{ matrix.shard.backend }}
@@ -172,7 +202,7 @@ jobs:
           ref: ${{ inputs.source_sha }}
           path: release-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - uses: ./.github/actions/wheel-storage
@@ -191,7 +221,7 @@ jobs:
           path: fpe-release-results
       - name: Require complete same-wheel coverage and all required probes
         run: python scripts/fpe/run_release_fpe.py package
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fpe-support-matrix-web-release-${{ inputs.release }}
           path: fpe-release-web

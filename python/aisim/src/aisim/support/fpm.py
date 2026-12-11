@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from aisim.fpm_advisory import prefill_graph_advisory
 
-from .schema import FPMDeployment, SupportRequest
+from .schema import EXTERNAL_SYSTEM_COLLECTION, FPMDeployment, SupportRequest
 
 
 def fpm_cli_args(
@@ -137,6 +138,9 @@ def fpm_cli_args(
                     command.extend(("--fpm-slurm-container-image", value))
                 else:
                     command.extend(("--generator-set", f"K8sConfig.k8s_image={json.dumps(value)}"))
+            elif name == "extra_env":
+                encoded = json.dumps(value)
+                command.extend(("--generator-set", f"K8sConfig.extra_env={encoded}"))
             else:
                 prefix = "--fpm-slurm-" if name in {"cpus_per_task", "cpu_bind"} else "--"
                 command.extend((prefix + name.replace("_", "-"), str(value)))
@@ -252,6 +256,8 @@ def run_fpm(
 
     from .plan import check_plan, plan_lock
 
+    if execute and request.system_spec is not None:
+        raise ValueError(EXTERNAL_SYSTEM_COLLECTION)
     if check_readiness and (execute or smoke or limit is not None or resume):
         raise ValueError("--check-readiness is read-only and cannot use --execute, --smoke, --limit or --resume")
     root = Path(output_dir).expanduser().resolve()
@@ -315,13 +321,24 @@ def run_fpm(
     if advisory:
         print(advisory, file=sys.stderr)
     if not execute:
+        if request.system_spec is not None:
+            print(EXTERNAL_SYSTEM_COLLECTION, file=sys.stderr)
         if resume or (root.exists() and any(root.iterdir())):
             check_plan(request, root)
-        if request.fpm_profile is not None:
+        if request.fpm_profile is not None and request.system_spec is None:
             # A prediction profile can be valid for historical timings while
             # its precision is incompatible with a new native campaign.
+            # External systems require their own launcher, not packaged collector admission.
             _report_dropped_points(_resolve_execution(command)[1][0])
-        print(shlex.join(command))
+        preview = list(command)
+        for index, argument in enumerate(preview):
+            if argument.startswith("K8sConfig.extra_env="):
+                environment = json.loads(argument.split("=", 1)[1])
+                # Redact every user value: arbitrary environment names can carry credentials.
+                preview[index] = "K8sConfig.extra_env=" + json.dumps(
+                    [{**entry, "value": "<redacted>"} for entry in environment]
+                )
+        print(shlex.join(preview))
         return 0
     check_plan(request, root)
     from .runtime import runtime_probe_manifest, verify_collection_runtime, verify_runtime_acceptance
@@ -353,7 +370,18 @@ def run_fpm(
                         "full collection requires usable prefill and decode readiness for this exact runtime/launch; "
                         "inspect --check-readiness and run --smoke --execute first"
                     )
-            errors = run_resolved(args, resolved)
+            delivery = nullcontext()
+            if not recovery_only and resolved[1].get("K8sConfig", {}).get("extra_env"):
+                from collector.fpm_forward.config import bind_generator_environment
+
+                environment = {
+                    item["name"]: item["value"]
+                    for item in (deployment.extra_env if deployment else []) or []
+                    if "value" in item
+                }
+                delivery = bind_generator_environment(resolved[1], environment)
+            with delivery:
+                errors = run_resolved(args, resolved)
             status = collector_status = 1 if errors else 0
             if errors:
                 print(json.dumps(errors, indent=2, sort_keys=True), file=sys.stderr)

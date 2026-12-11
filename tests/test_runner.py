@@ -6,8 +6,13 @@
 import json
 import math
 import pickle
+import socket
+import sys
 from dataclasses import fields, replace
+from pathlib import Path
+from types import SimpleNamespace
 
+import psutil
 import pytest
 from pydantic import ValidationError
 
@@ -17,6 +22,7 @@ from aisim.cli_args import build_parser
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config.cli import CorePredictionConfig
 from aisim.config.traffic import SyntheticSource
+from aisim.predict import PredictionExecutionError, run_prediction
 from aisim.replay.config import ReplayCliConfig, ReplayOutputConfig
 from aisim.runner import (
     EngineReplayRunner,
@@ -523,7 +529,7 @@ def test_runner_canonical_mtp_g2_takes_either_scope(location, scope):
     assert rank["timing_model"]["config"]["speculation"] == {"kind": "mtp", "params": {"depth": 2}}
 
 
-@pytest.mark.parametrize("field,value", [("g3_offload", {"num_g3_blocks": 16}), ("enable_prefix_caching", False)])
+@pytest.mark.parametrize("field,value", [("enable_prefix_caching", False)])
 def test_runner_canonical_mtp_g2_rejects_unsupported_cache_compositions(field, value):
     deployment = _canonical_speculation_deployment({"kind": "mtp", "params": {"depth": 2}})
     args = {
@@ -533,7 +539,7 @@ def test_runner_canonical_mtp_g2_rejects_unsupported_cache_compositions(field, v
         "aic_nextn_accept_rates": "1,0.5",
         field: value,
     }
-    with pytest.raises(ValueError, match="uniform G1/G2 without G3"):
+    with pytest.raises(ValueError, match="uniform G1/G2"):
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(
             _spec(deployment=replace(deployment, agg_engine_args=args))
         )
@@ -894,13 +900,12 @@ def test_agentic_g2_checks_backend_on_role_without_offload(nested_rank, offload_
 @pytest.mark.parametrize(
     "rank_update,message",
     [
-        ({"g3_offload": {"num_g3_blocks": 8}}, "agentic replay does not support G3 offload"),
         ({"aic_nextn": 1}, "speculative decoding disabled"),
         ({"nextn": 1}, "speculative decoding disabled"),
         ({"speculation": {"type": "ngram"}}, "speculative decoding disabled"),
     ],
 )
-def test_agentic_g2_rejects_g3_and_speculation_on_other_role(nested_rank, rank_update, message):
+def test_agentic_g2_rejects_speculation_on_other_role(nested_rank, rank_update, message):
     spec = _agentic_g2_spec(scopes=("dp_rank_local", None), nested_rank=nested_rank)
     args = spec.backend_deployment.decode_engine_args
     args.get("rank", args).update(rank_update)
@@ -955,15 +960,10 @@ def test_agentic_g2_rejects_unknown_scope():
         capabilities.require_compatible(_agentic_g2_spec(scopes=("future_scope",)))
 
 
-@pytest.mark.parametrize("backend", ["vllm", "sglang"])
-@pytest.mark.parametrize("with_g2", [False, True])
-def test_agentic_rejects_g3_independently_of_g2(backend, with_g2):
-    capabilities = EngineReplayRunnerFactory().capabilities()
-    spec = _agentic_g2_spec(scopes=("dp_rank_local" if with_g2 else None,))
-    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend=backend))
+def test_agentic_g2_accepts_g3_on_an_aggregated_worker():
+    spec = _agentic_g2_spec()
     spec.backend_deployment.agg_engine_args["g3_offload"] = {"num_g3_blocks": 8}
-    with pytest.raises(ValueError, match="agentic replay does not support G3 offload"):
-        capabilities.require_compatible(spec)
+    EngineReplayRunnerFactory().capabilities().require_compatible(spec)
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -3871,6 +3871,7 @@ def test_prediction_compiler_carries_tokenization(tokenization, expected) -> Non
         ({"base_ms": 0, "per_input_token_us": 0}, None),
         ({"base_ms": 30, "per_input_token_us": 0.25}, {"base_ms": 30.0, "per_input_token_ms": 0.00025}),
         ({"per_input_token_us": 2}, {"base_ms": 0.0, "per_input_token_ms": 0.002}),
+        ({"jitter_ms": 2.0}, {"base_ms": 0.0, "per_input_token_ms": 0.0, "jitter_ms": 2.0}),
     ],
 )
 def test_prediction_compiler_carries_extra_cpu_overhead(extra, expected) -> None:
@@ -3884,6 +3885,9 @@ def test_prediction_compiler_carries_extra_cpu_overhead(extra, expected) -> None
 
     assert deployment.extra_cpu_overhead == (pytest.approx(expected) if expected else None)
     assert deployment.tokenization is None
+    if extra is not None:
+        saved = prediction.model_dump(mode="json")["engine"]["extra_cpu_overhead"]
+        assert saved.get("jitter_ms") == extra.get("jitter_ms")
 
 
 @pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
@@ -4004,6 +4008,236 @@ def test_tokenization_requires_capability_and_offline_replay() -> None:
         )
 
 
+def _kv_connector_prediction(connector: dict | None = None, **engine) -> CorePredictionConfig:
+    engine = {
+        "model": "example/model",
+        "hardware": "h200_sxm",
+        "context_length": 1024,
+        "workers": {"aggregated": {}},
+        "kv_connector": {"endpoint": "/run/kv-{worker}-{dp_rank}.sock", **(connector or {})},
+        **engine,
+    }
+    return CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_kv_connector_reaches_the_rank_and_requires_an_online_capable_runner() -> None:
+    spec = prediction_to_replay_spec(_kv_connector_prediction(), execution_mode="online")
+
+    assert spec.backend_deployment.agg_engine_args["kv_connector"] == {
+        "endpoint": "/run/kv-{worker}-{dp_rank}.sock",
+        "timeout_ms": 30_000,
+    }
+    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    assert not engine.supports_kv_connector
+    online = replace(engine, supported_execution_modes=("offline", "online"))
+    with pytest.raises(ValueError, match="does not support engine.kv_connector"):
+        online.require_compatible(spec)
+    online = replace(online, supports_kv_connector=True)
+    online.require_compatible(spec)
+    with pytest.raises(ValueError, match="engine.kv_connector requires online execution"):
+        online.require_compatible(replace(spec, execution_mode="offline"))
+
+
+def _aggregated(**worker) -> dict:
+    return {"workers": {"aggregated": worker}}
+
+
+@pytest.mark.parametrize(
+    ("connector", "engine", "message"),
+    [
+        ({}, {"backend": "sglang"}, "only for backend=vllm"),
+        ({}, {"mode": "disaggregated", "workers": {"prefill": {}, "decode": {}}}, "aggregated language workers only"),
+        ({}, {"nextn": 1, "nextn_accepted": 0.5}, "speculative decoding"),
+        ({}, _aggregated(kv_cache={"prefix_caching": False}), "requires prefix_caching=true"),
+        ({}, _aggregated(parallelism={"prefill_context": 2}), "pipeline or context parallelism"),
+        (
+            {},
+            _aggregated(
+                scheduler={
+                    "launch": {
+                        "decode_ms": 5,
+                        "piecewise_ms": 50,
+                        "eager_ms": 150,
+                        "max_cudagraph_capture_size": 512,
+                        "eager_queue_fraction": 0.4,
+                    }
+                }
+            ),
+            "cannot be combined with scheduler.launch",
+        ),
+        (
+            {},
+            _aggregated(kv_cache={"bytes_per_token": 16, "host_offload": {"num_host_blocks": 16}}),
+            "cannot be combined with host_offload",
+        ),
+        ({"launch": {"out_dir": "kv", "engine": "fake"}}, {}, "exactly one of endpoint and launch"),
+        ({"endpoint": None, "launch": {"out_dir": "kv"}}, {}, "needs lmcache_config with engine=lmcache"),
+        ({"endpoint": "/run/kv-{dp_rank}.sock"}, _aggregated(parallelism={"replicas": 2}), "needs {worker}"),
+        ({"endpoint": "/run/kv-{worker}.sock"}, _aggregated(parallelism={"attention_data": 2}), "needs {dp_rank}"),
+        (
+            {"endpoint": "/run/kv-{worker}{dp_rank}.sock"},
+            _aggregated(parallelism={"replicas": 12, "attention_data": 11}),
+            "maps two ranks to the same socket path",
+        ),
+    ],
+)
+def test_prediction_rejects_unsupported_kv_connector(connector, engine, message) -> None:
+    with pytest.raises(ValidationError, match=message):
+        _kv_connector_prediction(connector, **engine)
+
+
+def test_kv_connector_accepts_distinct_socket_paths_for_multiple_digit_ranks() -> None:
+    endpoint = "/run/kv-{worker}-{dp_rank}.sock"
+    config = _kv_connector_prediction(
+        {"endpoint": endpoint}, **_aggregated(parallelism={"replicas": 12, "attention_data": 11})
+    )
+    assert config.engine.kv_connector.endpoint == endpoint
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--socket", "/tmp/shared.sock"),
+        ("--out-dir", "shared"),
+        ("--tp", "2"),
+        ("--block-size", "32"),
+        ("--engine", "fake"),
+        ("--lmcache-config", "other.yaml"),
+    ],
+)
+@pytest.mark.parametrize("equals", [False, True])
+def test_kv_connector_rejects_launcher_option_overrides(flag, value, equals) -> None:
+    args = [f"{flag}={value}"] if equals else [flag, value]
+    with pytest.raises(ValidationError, match=f"cannot override launcher-owned {flag}"):
+        _kv_connector_prediction(
+            {"endpoint": None, "launch": {"out_dir": "kv", "lmcache_config": "cache.yaml", "args": args}},
+            **_aggregated(parallelism={"replicas": 2}),
+        )
+
+
+class _ConnectingRunner:
+    """Connects to every launched worker as the engine would, then fails the run."""
+
+    def run(self, spec, *, output_requirements=None):
+        endpoint = spec.backend_deployment.agg_engine_args["kv_connector"]["endpoint"]
+        self.sockets = [endpoint.replace("{worker}", str(worker)).replace("{dp_rank}", "0") for worker in range(2)]
+        self.workers = [child for child in psutil.Process().children() if "aisim.kv_connector" in child.cmdline()]
+        self.commands = [worker.cmdline() for worker in self.workers]
+        self.hash_seeds = [worker.environ()["PYTHONHASHSEED"] for worker in self.workers]
+        for path in self.sockets:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(path)
+        raise RuntimeError("the run stops here")
+
+    def close(self) -> None:
+        pass
+
+
+def _script(path: Path, body: str) -> str:
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _launched_prediction(runner, out_dir, *, attention_data=1, **launch) -> None:
+    config = _kv_connector_prediction(
+        {"endpoint": None, "launch": {"out_dir": str(out_dir), "engine": "fake", **launch}},
+        **_aggregated(parallelism={"replicas": 2, "attention_data": attention_data}),
+        kvcache_quant_mode="fp8",
+    )
+    with pytest.raises(ValueError, match="starts its workers in predict only"):
+        prediction_to_replay_spec(config, execution_mode="online")
+    capabilities = replace(
+        EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities(),
+        supported_execution_modes=("offline", "online"),
+        supports_kv_connector=True,
+    )
+    factory = SimpleNamespace(capabilities=lambda: capabilities, create=lambda _: runner)
+    run_prediction(config, stack="engine", runner_factory=factory, execution_mode="online")
+
+
+def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path) -> None:
+    runner = _ConnectingRunner()
+    python = _script(tmp_path / "python", f'touch "{tmp_path}/used"; exec "{sys.executable}" "$@"')
+    with pytest.raises(PredictionExecutionError, match="the run stops here"):
+        _launched_prediction(runner, tmp_path, python=python, hash_seed=7, args=["--chunk-size", "4"])
+
+    assert (tmp_path / "used").exists()
+    assert runner.hash_seeds == ["7", "7"]
+
+    assert len(runner.workers) == 2
+    assert all(command[-2:] == ["--chunk-size", "4"] for command in runner.commands)
+    assert {command[command.index("--out-dir") + 1] for command in runner.commands} == {
+        str(tmp_path / name) for name in ("0-0", "1-0")
+    }
+    # The worker sizes KV objects with the engine's KV quantization.
+    assert all(command[command.index("--kv-dtype") + 1] == "uint8" for command in runner.commands)
+    assert not any(worker.is_running() for worker in runner.workers)
+    assert not Path(runner.sockets[0]).parent.exists()
+    for name in ("0-0", "1-0"):
+        assert "client disconnected" in json.loads((tmp_path / name / "stats.json").read_text())["error"]
+
+
+def test_a_launched_kv_connector_worker_that_fails_to_start_stops_the_run(tmp_path) -> None:
+    runner = _ConnectingRunner()
+    with pytest.raises(PredictionExecutionError, match="(?s)worker 0-0 exited with status 2; see .*must be positive"):
+        _launched_prediction(runner, tmp_path, args=["--chunk-size", "0"])
+    assert not hasattr(runner, "sockets")
+
+    python = _script(tmp_path / "python", "exec sleep 60")
+    before = set(psutil.Process().children(recursive=True))
+    with pytest.raises(PredictionExecutionError, match="worker 0-0 was not ready after 0.2 s; see"):
+        _launched_prediction(runner, tmp_path, python=python, startup_timeout_s=0.2)
+    assert set(psutil.Process().children(recursive=True)) <= before
+
+
+@pytest.mark.parametrize("attention_data", [1, 2])
+def test_successful_launched_workers_close_normally_and_invalidate_results_on_retry(tmp_path, attention_data) -> None:
+    class SuccessfulRunner:
+        def run(self, spec, *, output_requirements=None):
+            endpoint = spec.backend_deployment.agg_engine_args["kv_connector"]["endpoint"]
+            self.sockets = []
+            for worker in range(2):
+                for rank in range(attention_data):
+                    path = endpoint.format(worker=worker, dp_rank=rank)
+                    self.sockets.append(path)
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(10)
+                        client.connect(path)
+                        with client.makefile("rwb") as stream:
+                            for message in (
+                                {"op": "hello", "v": 1, "dp_rank": rank, "block_size": 64},
+                                {"op": "request", "id": "done", "tokens": [1, 2, 3, 4]},
+                                {"op": "close", "finished": ["done"]},
+                            ):
+                                stream.write(json.dumps(message).encode() + b"\n")
+                                stream.flush()
+                                if message["op"] != "request":
+                                    assert json.loads(stream.readline())["ok"]
+            return ReplayReport(metrics={})
+
+        def close(self):
+            pass
+
+    runner = SuccessfulRunner()
+    _launched_prediction(runner, tmp_path, attention_data=attention_data)
+    assert len(set(runner.sockets)) == 2 * attention_data
+    assert not Path(runner.sockets[0]).parent.exists()
+    for worker in range(2):
+        for rank in range(attention_data):
+            directory = tmp_path / f"{worker}-{rank}"
+            stats = json.loads((directory / "stats.json").read_text())
+            assert "error" not in stats
+            assert stats["client"]["dp_rank"] == rank
+            assert json.loads((directory / "requests.jsonl").read_text())["id"] == "done"
+    with pytest.raises(PredictionExecutionError, match="exited with status 2"):
+        _launched_prediction(runner, tmp_path, attention_data=attention_data, args=["--chunk-size", "0"])
+    for worker in range(2):
+        for rank in range(attention_data):
+            directory = tmp_path / f"{worker}-{rank}"
+            assert not any((directory / name).exists() for name in ("stats.json", "requests.jsonl", "steps.jsonl"))
+
+
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:
     report = (
         EngineReplayRunnerFactory()
@@ -4060,12 +4294,19 @@ def test_extra_cpu_overhead_requires_capability_and_offline_replay() -> None:
         )
 
 
-def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queueing() -> None:
+@pytest.mark.parametrize("jitter_ms", [0.0, 2.0])
+def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queueing(
+    jitter_ms,
+) -> None:
     report = (
         EngineReplayRunnerFactory()
         .create(0)
         .run(
-            _spec(deployment=_extra_overhead_deployment({"base_ms": 3.0, "per_input_token_ms": 0.5})),
+            _spec(
+                deployment=_extra_overhead_deployment(
+                    {"base_ms": 3.0, "per_input_token_ms": 0.5, "jitter_ms": jitter_ms}
+                )
+            ),
             output_requirements=ReplayOutputRequirements(include_raw_report=True, capture_per_request=True),
         )
     )
@@ -4073,9 +4314,12 @@ def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queuein
     (record,) = report.metadata["native_report"]["per_request"]
     # 3 ms + 0.5 ms x 8 input tokens, counted from arrival.
     assert record["arrival_time_ms"] == 0.0
-    assert record["tokenized_ms"] == 7.0
-    assert record["first_admit_ms"] == 7.0
-    assert record["ttft_ms"] > 7.0
+    if jitter_ms == 0.0:
+        assert record["tokenized_ms"] == 7.0
+    else:
+        assert 7.0 < record["tokenized_ms"] < 7.0 + jitter_ms
+    assert record["first_admit_ms"] == record["tokenized_ms"]
+    assert record["ttft_ms"] > record["tokenized_ms"]
 
 
 def _detokenization_prediction(detokenization: dict | None = None) -> CorePredictionConfig:

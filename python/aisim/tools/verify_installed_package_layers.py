@@ -82,7 +82,6 @@ def _verify_payload() -> None:
             "aisimulate/__init__.py",
             "aisimulate_core/__init__.py",
             "aisim_core/__init__.py",
-            "aisim/legacy_cli/main.py",
             "aisim/generator/api.py",
             "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
@@ -121,6 +120,8 @@ def _verify_payload() -> None:
         resources / "systems" / "h100_sxm.yaml",
         # Operation tables come from the pinned dataset; the wheel ships only the pin.
         resources / "data" / "op_latency_pin.json",
+        # Model IDs `aisim init` prefetches from Hugging Face; the wheel ships no model metadata.
+        resources / "data" / "hf_model_manifest.json",
     )
     missing = [str(path) for path in required_resources if not path.is_file()]
     if missing:
@@ -286,6 +287,7 @@ def _verify_fpm_workflow() -> str:
             "collector/fpm_forward/cli.py",
             "collector/fpm_forward/runtime/fpm_exec.sh",
             "collector/fpm_forward/runtime/preflight.py",
+            "collector/fpm_forward/trtllm_model_manifest.json",
         ),
     )
 
@@ -321,6 +323,12 @@ def _verify_fpm_workflow() -> str:
             raise RuntimeError(f"installed FPM runtime asset is missing: {asset}")
         if asset != exact_distribution_path(relative_path):
             raise RuntimeError(f"installed FPM runtime asset did not resolve from its exact RECORD path: {asset}")
+    # The TRT-LLM runner reads its checkpoint manifest before every collection.
+    trtllm_runner = importlib.import_module("collector.fpm_forward.trtllm_runner")
+    trtllm_manifest = Path(trtllm_runner.MODEL_MANIFEST).resolve()
+    if trtllm_manifest != exact_distribution_path("collector/fpm_forward/trtllm_model_manifest.json"):
+        raise RuntimeError(f"installed TRT-LLM checkpoint manifest did not resolve from RECORD: {trtllm_manifest}")
+    json.loads(trtllm_manifest.read_bytes())
 
     env = {
         key: value for key, value in os.environ.items() if key not in {"FPM_COLLECTOR_SOURCE_REVISION", "PYTHONPATH"}

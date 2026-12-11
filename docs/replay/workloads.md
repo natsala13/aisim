@@ -77,13 +77,14 @@ the current SA convention.
 | `traffic.load.agentic_snapshot.initial_selections` | unset | `x` | `-` | Exact initial `{source_play_id, t_star_ms}` selections in lane order, one per lane, in the loaded graph's clock (Weka: per-play relative milliseconds). Requires `corpus_cursor`. Unset retains the original seed-based sampler. |
 | `traffic.load.agentic_snapshot.corpus_cursor` | unset | `x` | `-` | Unsigned 64-bit next sequential corpus draw, including any skipped initial draws. Requires `initial_selections` and must be at least the lane count. Recycled plays start at turn zero. |
 | `traffic.load.agentic_warmup` | `false` | `x` | `-` | Optional boolean; `true` requires `agentic_snapshot` and positive `agentic_lanes`. Primes caches before measurement; see [warmup](#agentic-warmup). |
-| `traffic.load.agentic_warmup_policy` | `repeated_prefixes` | `x` | `-` | `repeated_prefixes` preserves the original frontier; `live_trajectory_v1` advances the live dependency graph during ten additional one-token requests per lane; `primers_only` sends only the primers. The live policy requires `agentic_warmup: true` and `agentic_profile`, `primers_only` requires `agentic_warmup: true`, and both require offline execution on a stack that advertises them (`supports_agentic_live_warmup`, `supports_agentic_primers_only`), such as `--stack engine`. |
+| `traffic.load.agentic_warmup_policy` | `repeated_prefixes` | `x` | `-` | `repeated_prefixes` repeats saved prefixes without advancing the plays; `live_trajectory_v1` advances the live dependency graph during ten additional one-token requests per lane; `primers_only` sends only the primers. The live policy requires `agentic_warmup: true` and `agentic_profile`, `primers_only` requires `agentic_warmup: true`, and both require offline execution on a stack that advertises them (`supports_agentic_live_warmup`, `supports_agentic_primers_only`), such as `--stack engine`. |
 | `traffic.load.agentic_profile` | `null` (unset) | `x` | `-` | Optional object; `{}` enables continuous lane replenishment with the defaults below and releases requests that depend on others in their play from dependency events alone, as AIPerf does. Requires `trace_timestamps`, positive `agentic_lanes`, and `agentic_snapshot`; cannot be combined with `traffic.stop.max_virtual_time_seconds`. Unset preserves finite replay. See [continuous profile](#agentic-profile). |
 | `traffic.load.agentic_profile.duration_seconds` | `3600` when enabled | `x` | `-` | Positive finite admission duration, starting at the preparation barrier or simulation start without warmup. No new workload requests or replacement plays are issued after the deadline. |
 | `traffic.load.agentic_profile.response_grace_seconds` | `30` when enabled | `x` | `-` | Nonnegative finite time for already submitted requests to respond after the admission deadline; remaining client requests are then canceled. |
 | `traffic.load.agentic_profile.cancel_drain_seconds` | `10` when enabled | `x` | `-` | Nonnegative finite upper bound for cancellation acknowledgements. The supported offline runtimes acknowledge synchronously; this does not guarantee server/GPU cleanup. |
 | `traffic.load.agentic_profile.tree_idle_cap_seconds` | `300` when enabled | `x` | `-` | Positive finite idle cap for advancing a play's pending workload timers when that play has no outstanding requests. |
 | `traffic.load.agentic_profile.global_idle_cap_seconds` | `10` when enabled | `x` | `-` | Positive finite idle cap for advancing pending workload timers when the entire client workload has no outstanding requests. Engine completions and server cleanup keep their actual timestamps. |
+| `traffic.load.agentic_profile.burst_phase_starts` | `false` | `x` | `-` | Align each lane's first eligible profiling request to the phase start. Also start primers together for `live_trajectory_v1` and `primers_only` warmup. |
 | `traffic.stop.requests` | `100` for default traffic | `x` | `-` | Positive integer; 10× default concurrency; synthetic request source only. |
 | `traffic.stop.requests_per_load_unit` | `null` | `x` | `-` | Positive; synthetic request source only. |
 | `traffic.stop.sessions` | `null` | `x` | `-` | Positive integer; synthetic session source only. |
@@ -166,6 +167,25 @@ concurrency for `concurrency` and resolved `kv_capacity_fraction` traffic, reque
 
 For `synthetic-session`, a session with four turns contributes four requests but only one unit to the
 load and stopping condition.
+
+<a id="aiperf-warmup"></a>
+
+Synthetic traffic has no warmup field, and an AIPerf closed-loop run with
+`--warmup-request-count N` needs none. AIPerf runs its warmup requests as a
+separate phase and starts profiling only after every warmup request has
+returned (its warmup phase waits for in-flight requests without a time limit,
+and the profiling phase starts after it unless it is `seamless`). In this
+case, profiling starts with no running requests. Without a profiling
+concurrency ramp, AIPerf sends its first `concurrency` requests at once, as
+replay does at time zero. For `source.type: synthetic`, set
+`traffic.stop.requests` to AIPerf's profiled `--request-count` and leave the
+warmup out. Its only lasting effect is on a prefix cache that
+synthetic prompts could hit. Replay's throughput divides the profiled output
+tokens by the time from zero to the last response, which is AIPerf's
+profiling duration. A `seamless` profiling phase, which starts while warmup
+requests are still running, is not modeled. This follows
+[AIPerf 32a2493ff](https://github.com/ai-dynamo/aiperf/tree/32a2493ffb0e6a071c5eb5e95762113d81224723)
+`timing/phase_orchestrator.py`, `timing/config.py` and `metrics/types/benchmark_duration_metric.py`, and AIPerf 0.13.0.
 
 `sessions_per_second` controls the arrival rate of new sessions. For a multi-turn session, it schedules
 the first turn; later turns follow that session's completion and `inter_turn_delay_ms` rules and do not
@@ -419,8 +439,9 @@ of any count and `attention_data`, and an aggregated SGLang worker supports
 [HiCache](engine/kv-cache.md#sglang-hicache). Speculation with G2 is limited to canonical
 MTP with prefix caching, and to MTP on a
 [hybrid G2](engine/kv-cache.md#hybrid-g2) with `engine.speculation.disable_eagle_block_drop`.
-TensorRT-LLM, G3 offload and online
-P/D are rejected. Results are qualified `functional_only`, not hardware
+[G3 offload](engine/kv-cache.md#g3-offload) is supported below G2 on
+aggregated and prefill workers. TensorRT-LLM
+and online P/D are rejected. Results are qualified `functional_only`, not hardware
 accuracy. [Start an AgentX simulation](agentic/quickstart.md) walks through a
 complete run.
 
@@ -428,7 +449,10 @@ These controls only shape the workload. Forward-pass timing comes from the
 worker's `timing` settings like any other workload; see
 [performance-model configuration](../perf-model/configuration.md). Replaying an
 AgentX trace also does not enable conversation affinity: on the `engine` stack,
-placement stays round-robin.
+placement stays round-robin unless the workers set
+[`scheduler.session_affinity`](engine/workers.md#session-affinity). With several
+workers or attention-DP ranks, round-robin placement sends the turns of one
+conversation to different prefix caches.
 
 <a id="agentic-lanes"></a>
 
@@ -650,11 +674,20 @@ also applies without a continuous profile.
 | `cancel_drain_seconds` | `10` | Upper bound for cancellation acknowledgements. Offline runtimes acknowledge immediately. |
 | `tree_idle_cap_seconds` | `300` | Longest idle wait inside a play with no outstanding requests; longer authored waits are shortened. |
 | `global_idle_cap_seconds` | `10` | Longest idle wait when no client request is outstanding. |
+| `burst_phase_starts` | `false` | Align each lane's first eligible profiling request to the phase start. Also start primers together for `live_trajectory_v1` and `primers_only` warmup. |
 
 `agentic_profile: {}` uses all defaults. Durations and idle caps must be
 positive; grace periods may be zero. The profile cannot be combined with
 `traffic.stop.max_virtual_time_seconds`. Idle caps shorten client wait timers
 only; engine work keeps its real timing.
+
+With `burst_phase_starts: true`, `live_trajectory_v1` and `primers_only`
+release their snapshot primers together. `repeated_prefixes` keeps its normal
+preparation schedule. With any warmup policy, each lane's first eligible
+profiling request is due at the preparation barrier. Without warmup, it is due
+at simulation time zero. Each lane retains the relative offsets of its other
+initial work. Later turns still wait for their dependencies and recorded
+delays, subject to the idle caps.
 
 Throughput uses the successful requests, including those that finish during
 the grace period. The observed interval runs from their earliest arrival to

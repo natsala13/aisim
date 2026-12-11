@@ -1,0 +1,143 @@
+{
+  "architecture": "UnregisteredWindowMoeForCausalLM",
+  "context_length": 2048,
+  "deployments": [
+    {
+      "attention_backend": "auto",
+      "backend": "vllm",
+      "backend_version": "0.32.0",
+      "comm_quant_mode": "half",
+      "cp": 1,
+      "dp": 1,
+      "enable_eplb": false,
+      "enable_wideep": false,
+      "fmha_quant_mode": "bfloat16",
+      "gemm_quant_mode": "fp8",
+      "kv_cache_dtype": "fp8",
+      "moe_backend": "auto",
+      "moe_ep": 1,
+      "moe_quant_mode": "fp8",
+      "moe_tp": 2,
+      "pp": 1,
+      "resources": {
+        "cache_groups": [
+          {
+            "block_size_tokens": 64,
+            "kind": "attention",
+            "name": "full",
+            "num_layers": 1,
+            "page_size_bytes": 64,
+            "prefix_cacheable": true,
+            "sliding_window": null
+          },
+          {
+            "block_size_tokens": 64,
+            "kind": "attention",
+            "name": "window",
+            "num_layers": 2,
+            "page_size_bytes": 64,
+            "prefix_cacheable": true,
+            "sliding_window": 512
+          },
+          {
+            "block_size_tokens": 64,
+            "blocks_per_request": 1,
+            "kind": "state",
+            "name": "state",
+            "num_layers": 2,
+            "page_size_bytes": 64,
+            "prefill_checkpoint_blocks": 0,
+            "prefix_cacheable": true,
+            "sliding_window": null
+          }
+        ],
+        "cache_layout": "grouped",
+        "max_batch_size": 4,
+        "max_num_tokens": 128,
+        "provenance": "Hand-sized fake cache pages including aggregate group layers; not measured GPU resources.",
+        "runtime_memory": {
+          "enable_prefix_caching": true,
+          "gpu_memory_utilization": 0.9,
+          "hash_block_size_tokens": 64,
+          "kv_cache_bytes": 3456,
+          "mamba_cache_mode": "align",
+          "max_model_len": 1024,
+          "provenance": "Synthetic pool of 54 blocks of 64 bytes from a fictional probe. No GPU qualification."
+        }
+      },
+      "system": "h200_sxm",
+      "tp": 2
+    },
+    {
+      "attention_backend": "auto",
+      "backend": "vllm",
+      "backend_version": "0.32.0",
+      "comm_quant_mode": "half",
+      "cp": 1,
+      "dp": 2,
+      "enable_eplb": false,
+      "enable_wideep": false,
+      "fmha_quant_mode": "bfloat16",
+      "gemm_quant_mode": "fp8",
+      "kv_cache_dtype": "fp8",
+      "moe_backend": "auto",
+      "moe_ep": 2,
+      "moe_quant_mode": "fp8",
+      "moe_tp": 1,
+      "pp": 1,
+      "resources": {
+        "cache_groups": [
+          {
+            "block_size_tokens": 64,
+            "kind": "attention",
+            "name": "full",
+            "num_layers": 1,
+            "page_size_bytes": 64,
+            "prefix_cacheable": true,
+            "sliding_window": null
+          },
+          {
+            "block_size_tokens": 64,
+            "kind": "attention",
+            "name": "window",
+            "num_layers": 2,
+            "page_size_bytes": 64,
+            "prefix_cacheable": true,
+            "sliding_window": 512
+          },
+          {
+            "block_size_tokens": 64,
+            "blocks_per_request": 1,
+            "kind": "state",
+            "name": "state",
+            "num_layers": 2,
+            "page_size_bytes": 64,
+            "prefill_checkpoint_blocks": 0,
+            "prefix_cacheable": true,
+            "sliding_window": null
+          }
+        ],
+        "cache_layout": "grouped",
+        "max_batch_size": 4,
+        "max_num_tokens": 128,
+        "provenance": "Hand-sized fake cache pages including aggregate group layers; not measured GPU resources.",
+        "runtime_memory": {
+          "enable_prefix_caching": true,
+          "gpu_memory_utilization": 0.9,
+          "hash_block_size_tokens": 64,
+          "kv_cache_bytes": 3456,
+          "mamba_cache_mode": "align",
+          "max_model_len": 1024,
+          "provenance": "Synthetic pool of 54 blocks of 64 bytes from a fictional probe. No GPU qualification."
+        }
+      },
+      "system": "h200_sxm",
+      "tp": 1
+    }
+  ],
+  "model": "historical-checkpoint",
+  "model_revision": "synthetic-v1",
+  "num_experts": 4,
+  "provenance": "Fictional model and timings; functional coverage only, no silicon accuracy claim.",
+  "schema_version": 1
+}

@@ -30,8 +30,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, ParamSpec
 
 from aisim_core.sdk.memory import estimate_kv_cache
 from aisim_core.sdk.perf_database import get_latest_database_version
@@ -56,6 +56,10 @@ _TP_DIVISIBILITY = re.compile(r"divisible by (tp_size|tensor parallel size)")
 
 class NoPerfDatabase(RuntimeError):
     """No perf database for this ``(hardware_sku, backend)`` — cannot estimate KV cache."""
+
+
+class NoGroupedKVCapacity(ValueError):
+    """The grouped memory estimator found no bytes available for KV."""
 
 
 class IllegalParallelShape(ValueError):
@@ -91,28 +95,53 @@ def estimate_grouped_cache_budget(
     request_occupancy_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Use the canonical Rust grouped budget, including transient prefill pages."""
-    return estimate_kv_cache(
-        model_name,
-        hardware_sku,
-        backend,
-        backend_version=backend_version,
-        max_num_tokens=max_num_tokens,
-        max_batch_size=max_batch_size,
-        context_length=context_length,
-        request_occupancy_tokens=request_occupancy_tokens,
-        memory_fraction_kind=memory_fraction_kind(backend),
-        memory_fraction_value=memory_fraction,
-        tp_size=shape.tp,
-        pp_size=shape.pp,
-        attention_dp_size=shape.dp,
-        moe_tp_size=shape.moe_tp,
-        moe_ep_size=shape.moe_ep,
-        nextn=nextn,
-        **(model_controls or {}),
-        systems_path=list(resolve_systems_paths(systems_paths)) if systems_paths is not None else None,
-        fpm_profile=fpm_profile,
-        worker_type=worker_type,
-    )
+    try:
+        return estimate_kv_cache(
+            model_name,
+            hardware_sku,
+            backend,
+            backend_version=backend_version,
+            max_num_tokens=max_num_tokens,
+            max_batch_size=max_batch_size,
+            context_length=context_length,
+            request_occupancy_tokens=request_occupancy_tokens,
+            memory_fraction_kind=memory_fraction_kind(backend),
+            memory_fraction_value=memory_fraction,
+            tp_size=shape.tp,
+            pp_size=shape.pp,
+            attention_dp_size=shape.dp,
+            moe_tp_size=shape.moe_tp,
+            moe_ep_size=shape.moe_ep,
+            nextn=nextn,
+            **(model_controls or {}),
+            systems_path=list(resolve_systems_paths(systems_paths)) if systems_paths is not None else None,
+            fpm_profile=fpm_profile,
+            worker_type=worker_type,
+        )
+    except ValueError as exc:
+        # The native grouped resource estimator reports capacity exhaustion through ValueError.
+        if exc.args == ("invalid engine config: no KV budget after non-KV resources and CUDA graphs",):
+            raise NoGroupedKVCapacity(str(exc)) from exc
+        raise
+
+
+_BudgetParameters = ParamSpec("_BudgetParameters")
+
+
+def _request_fits(
+    estimator: Callable[_BudgetParameters, dict[str, Any]],
+) -> Callable[_BudgetParameters, bool]:
+    def fits(*args: _BudgetParameters.args, **kwargs: _BudgetParameters.kwargs) -> bool:
+        try:
+            budget = estimator(*args, **kwargs)
+        except NoGroupedKVCapacity:
+            return False
+        return budget["total_kv_size_bytes"] >= budget["request_peak_cache_bytes"]
+
+    return fits
+
+
+grouped_request_fits = _request_fits(estimate_grouped_cache_budget)
 
 
 def resolve_backend_version(

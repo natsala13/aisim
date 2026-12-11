@@ -3,9 +3,10 @@
 
 """Sweeper integration of the encoder pool: analytical overlay and native terms.
 
-This module hosts both the analytical overlay, imported from the in-tree AIC EPD
+This module hosts both the analytical overlay, built on the in-tree AIC EPD
 estimator (the implementation of AIC PR #1340 already shipped in this repository;
-its candidate/overlay helpers are reused instead of maintaining a second model),
+its candidate/overlay helpers live in :mod:`aisim.sweeper.encoder_candidates` and
+are shared with the legacy AIC sweep instead of maintaining a second model),
 and the native encoder pool's resolved terms for the Rust replay. The analytical
 overlay is not an event-level encoder queue simulation.
 """
@@ -68,10 +69,11 @@ def resolve_encoder_pools(
     gpu_budget: int | None = None,
 ) -> dict[str, EncoderPoolSpec]:
     """Shared AIC resolution for search domains and one concrete CLI prediction."""
-    from aisim.sdk.sweep import _get_encoder_worker_candidates, _vision_encoder_config
     from aisim_core.sdk.backends.base_backend import BaseBackend
     from aisim_core.sdk.config import RuntimeConfig
     from aisim_core.sdk.perf_database import get_database_view
+
+    from .encoder_candidates import _get_encoder_worker_candidates, _vision_encoder_config
 
     images = workload.images
     if images is None:
@@ -198,11 +200,11 @@ def _native_encoder_rows(encoder, *, model_name, system, backend, version, datab
     preprocessing extrapolates the tokenizer manager's measured `process` stage per
     image: the encoder servers run the same image processor over the whole batch.
     """
-    from aisim.sdk.errors import InsufficientMemoryError, NoFeasibleConfigError
-    from aisim.sdk.sweep import _get_encoder_worker_candidates
+    from aisim_core.sdk.errors import InsufficientMemoryError, NoFeasibleConfigError
 
     from ..config.engine import FrontendMeasurementConfig, FrontendPredictionConfig, HostProfileConfig
     from ..vl.table import resolve_frontend
+    from .encoder_candidates import _get_encoder_worker_candidates
 
     (cap,) = encoder.batch_size
     if encoder.frontend is not None:
@@ -341,7 +343,7 @@ def language_replay_key(spec: ReplaySpec) -> str:
 
 def apply_encoder_overlay(report: ReplayReport, spec: ReplaySpec) -> ReplayReport:
     """Reuse AIC rate/TTFT composition; never label this as per-request replay."""
-    from aisim.sdk.sweep import _overlay_encoder_stage
+    from .encoder_candidates import _overlay_encoder_stage
 
     encoder = spec.backend_deployment.encoder
     if encoder is None:

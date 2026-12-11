@@ -6,8 +6,13 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
+import math
+import os
+import re
+import stat
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -18,6 +23,7 @@ import yaml
 from aisim.fpm_profile import FpmModelProfile
 
 from .config_profile import (
+    _unique_object,
     linear_block_bytes,
     linear_runtime_resources,
     load_model_config,
@@ -36,7 +42,8 @@ from .schema import (
     SupportRequest,
 )
 
-PROVENANCE_SCHEMA = "aisimulate-onboarding-runtime-probe/v1"
+LEGACY_PROVENANCE_SCHEMA = "aisimulate-onboarding-runtime-probe/v1"
+PROVENANCE_SCHEMA = "aisimulate-onboarding-runtime-probe/v2"
 _PRECISION = (
     "gemm_quant_mode",
     "moe_quant_mode",
@@ -109,8 +116,10 @@ def checkpoint_launch(
     *,
     resolve_cpu_defaults: bool = False,
     resume_output_dir: Path | None = None,
+    private_environment: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Resolve stage-2 facts; configuration names never determine topology."""
+    from collector.fpm_forward.config import model_requires_eager
     from collector.fpm_forward.runtime_probe import normalize_probe_launch
 
     config = state.configurations[name]
@@ -220,6 +229,7 @@ def checkpoint_launch(
         **_object(inputs.get("collection_deployment", {}), "inputs.collection_deployment"),
         **(deployment_overrides or {}),
     }
+    environment = deployment.get("extra_env")
     deployment = FPMDeployment.model_validate(deployment).model_dump(mode="json", exclude_none=True)
     if resume_output_dir is not None:
         from collector.fpm_forward.runtime_probe import resolve_probe_cpu_policy
@@ -234,6 +244,8 @@ def checkpoint_launch(
     max_sequences = collection.max_batch_size or (selected.resources.max_batch_size if selected else 256)
     if max_tokens < max_sequences:
         raise ValueError("resolved collection max_num_tokens must be at least max_batch_size")
+    if private_environment is not None:
+        private_environment[name] = deepcopy(environment)
     launch = normalize_probe_launch(
         {
             **({"worker_type": payload["worker_type"]} if payload.get("worker_type") is not None else {}),
@@ -246,6 +258,7 @@ def checkpoint_launch(
                 "max_num_seqs": max_sequences,
                 "gpu_memory_utilization": collection.memory_fraction,
                 "prefill_cudagraph_policy": collection.prefill_cudagraph_policy,
+                "enforce_eager": model_requires_eager(model_config.suggestions.get("architecture"), collection),
                 "max_prefill_cudagraph_size": collection.max_prefill_cudagraph_size,
                 **{
                     field: getattr(collection, field)
@@ -334,13 +347,81 @@ def runtime_probe_manifest(request: SupportRequest) -> dict[str, Any] | None:
     return _probe_provenance(runtime.provenance)
 
 
-def _probe_provenance(provenance: Any) -> dict[str, Any] | None:
+def _invalid_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not a JSON value")
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"JSON number out of range: {value}")
+    return number
+
+
+def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
+    if not isinstance(provenance, str):
+        return None
+    text = provenance.lstrip(" \t\r\n").removeprefix("\ufeff")
     try:
-        value = json.loads(provenance)
-    except (TypeError, ValueError):
+        value = json.loads(
+            text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_json_constant,
+            parse_float=_finite_json_float,
+        )
+    except ValueError as error:
+        start = re.sub(r"^[\s\ufeff]+", "", provenance)
+        if not start.startswith(("{", "[")):
+            return None
+        # A comma or quote within an operator's unquoted label is ordinary text. An array starts
+        # with a JSON value, a string, or a container. A date or build identifier is a whole word.
+        label = re.match(r"^\[([^\]\r\n]+)\](?:\s|$)", start)
+        if label and any(char.isalnum() for char in label[1]):
+            first = re.split(r"[,\s]", label[1].lstrip(), maxsplit=1)[0]
+            if first and first[0] not in '"[{}':
+                try:
+                    json.loads(first, parse_int=str, parse_float=str, parse_constant=str)
+                except ValueError:
+                    if not re.fullmatch(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]*)?", first):
+                        return None
+        raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
+    if not isinstance(value, (dict, list)):
         return None
-    if not isinstance(value, dict) or value.get("schema_version") != PROVENANCE_SCHEMA:
+    if not isinstance(value, dict):
+        raise ValueError("structured runtime memory provenance must be an object")
+    return value
+
+
+def _probe_provenance(provenance: Any) -> dict[str, Any] | None:
+    value = _parse_runtime_provenance(provenance)
+    schema = value.get("schema_version") if isinstance(value, dict) else None
+    snapshot = value.get("nixl_observation") if isinstance(value, dict) else None
+    if (
+        schema != PROVENANCE_SCHEMA
+        and isinstance(snapshot, dict)
+        and ("worker_observations" in snapshot or "worker_observations_sha256" in snapshot)
+    ):
+        raise ValueError("a bound NIXL observation requires the current runtime probe schema")
+    if schema not in (LEGACY_PROVENANCE_SCHEMA, PROVENANCE_SCHEMA):
+        if isinstance(schema, str) and schema.startswith("aisimulate-onboarding-runtime-probe/"):
+            raise ValueError(f"unsupported onboarding runtime probe version: {schema}")
         return None
+    if (
+        schema == LEGACY_PROVENANCE_SCHEMA
+        and "nixl_observation" in value
+        and (
+            not isinstance(snapshot, dict)
+            or ("worker_attention_backends" in snapshot and not isinstance(snapshot["worker_attention_backends"], list))
+        )
+    ):
+        raise ValueError("invalid legacy NIXL observation")
+    if value["schema_version"] != LEGACY_PROVENANCE_SCHEMA and (
+        not isinstance(snapshot, dict)
+        or not isinstance(snapshot.get("runtime_settings"), dict)
+        or not isinstance(snapshot.get("worker_observations"), list)
+        or not isinstance(snapshot.get("worker_observations_sha256"), str)
+    ):
+        raise ValueError("onboarding runtime probe is missing its NIXL observation")
     if (
         any(
             not isinstance(value.get(key), str) or not value[key]
@@ -359,6 +440,254 @@ def _probe_provenance(provenance: Any) -> dict[str, Any] | None:
     return value
 
 
+def _worker_attention_backends(evidence: dict[str, Any]) -> list:
+    return [
+        item["evidence"].get("attention_backend")
+        for item in evidence["artifacts"]
+        if item["evidence"]["kind"] == "worker"
+    ]
+
+
+# The original v2 compact writer retained lowercase backend selectors and omitted the installed worker version.
+_LATER_WORKER_FIELDS = (
+    "recorded_backend_sets",
+    "runtime_version",
+    "backend_class_count",
+    "backend_class_groups",
+    "backend_selected_names",
+    "packed_backend_names_complete",
+    "transfer_widths",
+    "packed_mla_members",
+    "packed_mla_group_count",
+    "gpu_mla_pages",
+    "backend_name_source",
+)
+
+
+def _old_worker_projection(rows: list[dict[str, Any]], fields: tuple[str, ...] = _LATER_WORKER_FIELDS) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and not any(key in row for key in fields) for row in rows
+    )
+
+
+def _has_selected_class_bounds(rows: list[dict[str, Any]]) -> bool:
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and isinstance(bounds := row.get("backend_selected_names"), dict)
+        and "class_bounds" in bounds
+        for row in rows
+    )
+
+
+def _has_page_or_query_geometry(rows: list[dict[str, Any]]) -> bool:
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and (
+            "gpu_mla_pages" in row
+            or (isinstance(heads := row.get("uniform_attention"), dict) and "query_heads" in heads)
+        )
+        for row in rows
+    )
+
+
+def _has_mla_region_sizes(rows: list[dict[str, Any]]) -> bool:
+    return isinstance(rows, list) and any(
+        isinstance(row, dict) and isinstance(pages := row.get("gpu_mla_pages"), dict) and "block_tokens" in pages
+        for row in rows
+    )
+
+
+def _worker_observations(
+    evidence: dict[str, Any],
+    architecture: str | None = None,
+    *,
+    checkpoint: Path | None = None,
+    kv_cache_bytes: int | None = None,
+    cache_groups: list[dict[str, Any]] | None = None,
+    old_projection: bool = False,
+    previous_layouts: bool = False,
+    include_coverage: bool = True,
+    include_class_groups: bool = True,
+    include_selected_names: bool = True,
+    include_class_bounds: bool = True,
+    include_transfer_widths: bool = True,
+    include_packed_members: bool = True,
+    include_packed_group_count: bool = True,
+    include_page_or_query_geometry: bool = True,
+    include_mla_region_sizes: bool = True,
+) -> list:
+    from aisim import _runtime
+
+    records = []
+    for item in evidence["artifacts"]:
+        record = item["evidence"]
+        if (
+            checkpoint is not None
+            and record.get("kind") in ("worker", "scheduler")
+            and (reference := record.get("launch", {}).get("model_config"))
+        ):
+            # Preserve the observer's digest. Rust verifies the staged content against it.
+            launch = {**record["launch"], "model_config": {**reference, "path": str(checkpoint)}}
+            record = {**record, "launch": launch}
+        records.append({**item, "evidence": record})
+    workers = json.loads(
+        _runtime.nixl_worker_observations(
+            json.dumps({**evidence, "artifacts": records}),
+            architecture,
+            kv_cache_bytes,
+            json.dumps(cache_groups) if cache_groups is not None else None,
+            previous_layouts=previous_layouts,
+        )
+    )
+    if old_projection:
+        for worker in workers:
+            for key in _LATER_WORKER_FIELDS:
+                worker.pop(key, None)
+    elif not include_coverage:
+        # The next writer retained exact spelling but had no source for the selected
+        # names and no upper bound for dotted class identities.
+        for worker in workers:
+            worker.pop("backend_name_source", None)
+            if classes := worker.get("backend_class_count"):
+                classes.pop("upper_bound", None)
+    if old_projection or not include_page_or_query_geometry:
+        for worker in workers:
+            worker.pop("gpu_mla_pages", None)
+            if (attention := worker.get("uniform_attention")) and "query_heads" in attention:
+                del attention["query_heads"]
+                # Older writers emitted a constructor only with KV dimensions or a known NemotronH layer order.
+                if not attention.keys() - {"architecture", "ordered_architecture", "query_head_candidates"} and not (
+                    attention.get("architecture") == "NemotronHForCausalLM" and attention.get("ordered_architecture")
+                ):
+                    del worker["uniform_attention"]
+    if not include_mla_region_sizes:
+        for worker in workers:
+            if pages := worker.get("gpu_mla_pages"):
+                pages.pop("block_tokens", None)
+                pages.pop("region_widths", None)
+    if not include_packed_group_count:
+        for worker in workers:
+            worker.pop("packed_mla_group_count", None)
+    if not include_packed_members:
+        for worker in workers:
+            worker.pop("packed_mla_members", None)
+    if not include_transfer_widths:
+        for worker in workers:
+            worker.pop("transfer_widths", None)
+    if not include_class_groups:
+        for worker in workers:
+            worker.pop("backend_class_groups", None)
+    if not include_selected_names:
+        for worker in workers:
+            worker.pop("backend_selected_names", None)
+    elif not include_class_bounds:
+        for worker in workers:
+            if selected := worker.get("backend_selected_names"):
+                selected.pop("class_bounds", None)
+    return workers
+
+
+def _worker_observation_digest(
+    snapshot: dict[str, Any],
+    evidence: dict[str, Any],
+    inventory: dict[str, Any],
+    *,
+    draft: bool = False,
+    cell: dict[str, Any] | None = None,
+) -> str:
+    from aisim import _runtime
+
+    source = (
+        evidence["plan_sha256"]
+        if evidence.get("source") == "vllm_initialized_cache"
+        else evidence["observations_index"]["sha256"]
+    )
+    references = {k: inventory[k] for k in ("observations_index", "source_artifacts", "formal_data") if k in inventory}
+    resources = inventory.get("observed_resources") if draft else cell
+    return _runtime.nixl_observation_digest(
+        json.dumps(snapshot),
+        source,
+        json.dumps(references),
+        draft,
+        json.dumps(resources) if resources is not None else None,
+    )
+
+
+def _probe_sources(index: Path, evidence: dict[str, Any], digests: dict[Path, str]) -> list[dict[str, str]]:
+    root = index.parent
+    kinds = {index: "observations_index", root / "launch.json": "launch", root / "model-config.json": "model_config"}
+    for artifact in evidence["artifacts"]:
+        kinds[root / artifact["path"]] = artifact["evidence"]["kind"]
+    for launch in evidence["launch_artifacts"]:
+        kinds[root / launch["path"]] = "launch_manifest"
+    for artifact in evidence["runtime_artifacts"]:
+        kinds[root / artifact["path"]] = artifact.get("kind", "runtime_artifact")
+    if kinds.keys() - digests.keys():
+        raise ValueError("runtime probe provenance is missing immutable source artifacts")
+    return [
+        {"path": str(path), "sha256": digest, **({"kind": kinds[path]} if path in kinds else {})}
+        for path, digest in sorted(digests.items())
+    ]
+
+
+def _observed_transfer_settings(
+    evidence: dict[str, Any],
+    *,
+    schema: str,
+    inventory: dict[str, Any],
+    old_projection: bool = False,
+    previous_layouts: bool = False,
+    include_coverage: bool = True,
+    include_class_groups: bool = True,
+    include_selected_names: bool = True,
+    include_class_bounds: bool = True,
+    include_transfer_widths: bool = True,
+    include_packed_members: bool = True,
+    include_packed_group_count: bool = True,
+    include_page_or_query_geometry: bool = True,
+    include_mla_region_sizes: bool = True,
+) -> dict[str, Any]:
+    """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
+    settings = evidence["runtime_settings"]
+    sections = {"model_config": ("model", "dtype"), "cache_config": ("cache_dtype",)}
+    if schema != LEGACY_PROVENANCE_SCHEMA:
+        sections["scheduler_config"] = ("disable_hybrid_kv_cache_manager",)
+    snapshot = {
+        "runtime_settings": {
+            section: {key: settings[section][key] for key in fields if key in settings[section]}
+            for section, fields in sections.items()
+            if section in settings
+        }
+    }
+    if schema == LEGACY_PROVENANCE_SCHEMA:
+        snapshot["worker_attention_backends"] = _worker_attention_backends(evidence)
+    else:
+        architecture = inventory.get("model_metadata", {}).get("architecture")
+        staged = Path(inventory["observations_index"]).with_name("model-config.json")
+        snapshot["worker_observations"] = _worker_observations(
+            evidence,
+            architecture,
+            checkpoint=staged if staged.is_file() else None,
+            kv_cache_bytes=inventory["observed_resources"]["runtime_memory"]["kv_cache_bytes"],
+            cache_groups=inventory["observed_resources"]["cache_groups"],
+            old_projection=old_projection,
+            previous_layouts=previous_layouts,
+            include_coverage=include_coverage,
+            include_class_groups=include_class_groups,
+            include_selected_names=include_selected_names,
+            include_class_bounds=include_class_bounds,
+            include_transfer_widths=include_transfer_widths,
+            include_packed_members=include_packed_members,
+            include_packed_group_count=include_packed_group_count,
+            include_page_or_query_geometry=include_page_or_query_geometry,
+            include_mla_region_sizes=include_mla_region_sizes,
+        )
+        if version := evidence.get("runtime", {}).get("version"):
+            snapshot["runtime"] = {"version": version}
+        snapshot["worker_observations_sha256"] = _worker_observation_digest(snapshot, evidence, inventory, draft=True)
+    return snapshot
+
+
 def _resource_values(resources: dict[str, Any]) -> dict[str, Any]:
     values = deepcopy(resources)
     values.pop("provenance", None)
@@ -370,8 +699,8 @@ def _resource_values(resources: dict[str, Any]) -> dict[str, Any]:
 # record writes prefix_cacheable, and it writes transfer_bytes_per_block only for the measured cache shape from a
 # probe phase with prefix caching.
 _LATER_GROUP_FIELDS = ("prefix_cacheable", "transfer_bytes_per_block")
-# The runtime memory field that such sessions did not save. The import of a vLLM 0.33.0 record writes it.
-_LATER_MEMORY_FIELDS = ("runtime_framework_version",)
+# Later observations of the vLLM version and initialized model dtype.
+_LATER_MEMORY_FIELDS = ("runtime_framework_version", "model_dtype")
 
 
 def as_saved_resources(saved: dict[str, Any], fresh: dict[str, Any]) -> dict[str, Any]:
@@ -456,12 +785,97 @@ def _request_launch(request: SupportRequest, launch: dict[str, Any]) -> dict[str
     return result
 
 
+def _ordered_runtime_evidence(value: Any) -> Any:
+    """Compare recovered evidence with the portable manifest, including its embedded cell JSON."""
+    if isinstance(value, list):
+        return [_ordered_runtime_evidence(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if (
+            key == "provenance"
+            and "kv_cache_bytes" in value
+            and isinstance(item, str)
+            and (evidence := _parse_runtime_provenance(item)) is not None
+        ):
+            result[key] = _json(_ordered_runtime_evidence(evidence))
+            continue
+        item = _ordered_runtime_evidence(item)
+        if isinstance(item, list) and key in (
+            "source_artifacts",
+            "formal_data",
+            "artifacts",
+            "runtime_artifacts",
+            "launch_artifacts",
+            "worker_observations",
+            "rank_capacities",
+            "worker_observation_digests",
+        ):
+            item.sort(key=_json)
+        result[key] = item
+    return result
+
+
+def _has_indexed_cell(manifest: dict[str, Any]) -> bool:
+    indexed = False
+    compact = manifest.get("observation_provenance") in ("source_references", "source_references_v2")
+    cells = manifest.get("cell_observations", [])
+    if not isinstance(cells, list):
+        raise ValueError("finalized cell_observations must be a list")
+    if compact and not cells:
+        raise ValueError("compact finalization requires a nonempty cell_observations list")
+    for cell in cells:
+        try:
+            evidence = _parse_runtime_provenance(cell["runtime_memory"]["provenance"])
+        except (KeyError, TypeError, ValueError) as error:
+            if compact:
+                raise ValueError(f"unreadable finalized runtime cell provenance: {error}") from error
+            if isinstance(error, ValueError):
+                raise
+            continue
+        if compact and (
+            not isinstance(evidence, dict)
+            or evidence.get("source") not in ("runtime_observations", "vllm_initialized_cache")
+        ):
+            raise ValueError("invalid finalized runtime cell provenance")
+        indexed |= isinstance(evidence, dict) and evidence.get("source") == "runtime_observations"
+    return indexed
+
+
+def _matches_finalized_resources(
+    request: SupportRequest,
+    source: SupportRequest,
+    observations: list[dict[str, Any]],
+    evidence: dict[str, Any],
+    manifest: dict[str, Any],
+) -> bool:
+    """Compare the complete saved resources with each applicable projection of the verified sources."""
+    from .finalization import _finalized_resources
+
+    actual = _ordered_runtime_evidence(request.profile_deployment().resources.model_dump(mode="json"))
+    observation_format = manifest.get("observation_provenance", "source_references")
+    projections = (False, True) if observation_format == "source_references_v2" else (False,)
+    for previous_layouts in projections:
+        expected, _ = _finalized_resources(
+            source,
+            observations,
+            evidence,
+            source_references="observation_provenance" in manifest,
+            observation_format=observation_format,
+            saved_manifest=manifest,
+            previous_layouts=previous_layouts,
+        )
+        if actual == _ordered_runtime_evidence(expected):
+            return True
+    return False
+
+
 def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
     """Revalidate source files and the exact runtime binding of an imported draft."""
     manifest = runtime_probe_manifest(request)
     if manifest is None:
         from .finalization import (
-            _finalized_resources,
             _verify_collection,
             finalization_manifest,
             verify_finalized_quality,
@@ -470,26 +884,30 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
 
         finalized = finalization_manifest(request)
         quality = verify_finalized_quality(finalized) if finalized is not None else None
+        if finalized is not None and (
+            _has_indexed_cell(finalized) or "runtime_compatibility" in finalized or "runtime_probe" in finalized
+        ):
+            compatible = finalized.get("runtime_compatibility")
+            index = compatible.get("source_observations_index") if isinstance(compatible, dict) else None
+            probe = _probe_provenance(json.dumps(finalized.get("runtime_probe")))
+            if not index or probe is None or probe["observations_index"] != index:
+                raise ValueError("finalized runtime compatibility requires its source runtime probe")
         if finalized is not None and "runtime_probe" in finalized:
             root = Path(finalized["source_directory"])
             original = SupportRequest.from_yaml(root / "request.yaml")
             if request_id(original) != finalized.get("source_request_id"):
                 raise ValueError("finalized runtime source request changed")
             source = verify_runtime_profile(original)
-            if source is None or finalized["runtime_probe"] != runtime_probe_manifest(original):
+            if source is None or _ordered_runtime_evidence(finalized["runtime_probe"]) != _ordered_runtime_evidence(
+                runtime_probe_manifest(original)
+            ):
                 raise ValueError("finalized runtime probe provenance changed")
             observations, evidence, _, _ = _verify_collection(
                 original, root, memory_revision=finalized.get("memory_revision")
             )
             if quality is not None:
                 evidence["collection_quality"] = quality
-            expected, _ = _finalized_resources(
-                original,
-                observations,
-                evidence,
-                source_references=finalized.get("observation_provenance") == "source_references",
-            )
-            if request.profile_deployment().resources.model_dump(mode="json") != expected:
+            if not _matches_finalized_resources(request, original, observations, evidence, finalized):
                 raise ValueError("finalized runtime resources differ from verified formal observations")
             launch = source["provenance"]["launch"]
             if _request_launch(request, launch) != launch:
@@ -499,18 +917,27 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             }
             if metadata != finalized["runtime_probe"]["model_metadata"]:
                 raise ValueError("finalized model metadata changed; a compatible fresh probe is required")
+        elif finalized is not None:
+            from aisim import _runtime
+
+            resources = request.profile_deployment().resources
+            memory = resources.runtime_memory
+            selected = None
+            if finalized.get("observation_provenance") == "source_references_v2":
+                selected = resources.model_dump_json(exclude={"runtime_memory": {"provenance"}}, exclude_none=True)
+            _runtime.observed_model_dtype(memory.provenance, memory.model_dtype, selected)
         return None
     from collector.fpm_forward.runtime_instrumentation import read_json
     from collector.fpm_forward.runtime_observations import validate_observations
 
-    covered = set()
+    covered = {}
     for ref in manifest["source_artifacts"]:
         path = Path(ref["path"])
         if path.is_symlink() or not path.is_file() or _hash(path) != ref["sha256"]:
             raise ValueError(f"runtime probe source artifact changed: {path}")
-        covered.add(str(path))
+        covered[path] = ref["sha256"]
     index = Path(manifest["observations_index"])
-    if {str(index), str(index.parent / "launch.json"), str(index.parent / "model-config.json")} - covered:
+    if {index, index.parent / "launch.json", index.parent / "model-config.json"} - covered.keys():
         raise ValueError("runtime probe provenance is missing immutable source artifacts")
     name = manifest["configuration"]
     launch = read_json(index)["configurations"][name]["launch"]
@@ -522,6 +949,45 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
     expected = as_saved_resources(manifest["observed_resources"], _resource_values(result["resources"]))
     if manifest["observed_resources"] != expected:
         raise ValueError("saved observed resources differ from immutable runtime evidence")
+    if "nixl_observation" in manifest:
+        saved = deepcopy(manifest["nixl_observation"])
+        if manifest["schema_version"] == PROVENANCE_SCHEMA and sorted(
+            manifest["source_artifacts"], key=_json
+        ) != sorted(_probe_sources(index, result["provenance"], covered), key=_json):
+            raise ValueError("runtime probe provenance differs from its immutable source artifacts")
+        workers = saved.get("worker_observations", [])
+        if "worker_observations" in saved:
+            if saved["worker_observations_sha256"] != _worker_observation_digest(
+                saved, result["provenance"], manifest, draft=True
+            ):
+                raise ValueError("saved NIXL settings differ from immutable runtime evidence")
+            workers.sort(key=_json)
+        # Both writers used v2. Reconstruct each complete snapshot, including its digest,
+        # from the authenticated source records. A checkpoint must match one writer exactly.
+        projections = (False, True) if manifest["schema_version"] == PROVENANCE_SCHEMA else (False,)
+        for previous_layouts in projections:
+            fresh = _observed_transfer_settings(
+                result["provenance"],
+                schema=manifest["schema_version"],
+                inventory=manifest,
+                old_projection=_old_worker_projection(workers),
+                previous_layouts=previous_layouts,
+                include_coverage=not _old_worker_projection(workers, ("backend_name_source",)),
+                include_class_groups=not _old_worker_projection(workers, ("backend_class_groups",)),
+                include_selected_names=not _old_worker_projection(workers, ("backend_selected_names",)),
+                include_class_bounds=_has_selected_class_bounds(workers),
+                include_transfer_widths=not _old_worker_projection(workers, ("transfer_widths",)),
+                include_packed_group_count=not _old_worker_projection(workers, ("packed_mla_group_count",)),
+                include_packed_members=not _old_worker_projection(workers, ("packed_mla_members",)),
+                include_page_or_query_geometry=_has_page_or_query_geometry(workers),
+                include_mla_region_sizes=_has_mla_region_sizes(workers),
+            )
+            if "worker_observations" in fresh:
+                fresh["worker_observations"].sort(key=_json)
+            if saved == fresh:
+                break
+        else:
+            raise ValueError("saved NIXL settings differ from immutable runtime evidence")
     selected = request.profile_deployment()
     actual = _resource_values(selected.resources.model_dump(mode="json"))
     observed_capacity = expected["runtime_memory"].pop("kv_cache_bytes")
@@ -597,7 +1063,7 @@ def preserve_runtime_overrides(previous: dict[str, Any], current: dict[str, Any]
             finalized = finalization_manifest(request)
             if finalized is not None and (
                 (
-                    finalized.get("runtime_probe") == manifest
+                    _ordered_runtime_evidence(finalized.get("runtime_probe")) == _ordered_runtime_evidence(manifest)
                     and finalized.get("source_request_id") == request_id(SupportRequest.model_validate(previous))
                 )
                 or (
@@ -657,8 +1123,22 @@ def runtime_collection_inputs(
     if result is None:
         return [], deployment
     root = Path(manifest["observations_index"]).parent
-    observed_deployment = FPMDeployment.model_validate(result["provenance"]["launch"]["deployment"])
-    if deployment is not None and deployment != observed_deployment:
+    from collector.fpm_forward.config import archive_generator_overrides, generator_environment_identity
+
+    observed = deepcopy(result["provenance"]["launch"]["deployment"])
+    environment = observed.get("extra_env")
+    if environment is not None:
+        archived = archive_generator_overrides({"K8sConfig": {"extra_env": environment}})["K8sConfig"]["extra_env"]
+        names = {item["name"] for item in environment}
+        observed["extra_env"] = [item for item in archived if item["name"] in names]
+    observed_deployment = FPMDeployment.model_validate(observed)
+
+    def identity(value):
+        payload = value.model_dump(mode="json", exclude_none=True)
+        payload["extra_env"] = generator_environment_identity(value.extra_env or [])
+        return payload
+
+    if deployment is not None and identity(deployment) != identity(observed_deployment):
         raise ValueError(
             "collection deployment differs from the runtime probe; use matching options or probe the changed deployment"
         )
@@ -897,7 +1377,7 @@ def _draft(
         raise ValueError("model config changed during runtime import")
     profile = profile_from_observations(model, request, precision, result["resources"], overrides)
     if payload.get("fpm_profile"):
-        provenance = json.loads(profile.provenance)
+        provenance = json.loads(profile.provenance, object_pairs_hook=_unique_object)
         provenance["source_profile_provenance"] = payload["fpm_profile"].get("provenance")
         profile.provenance = _json(provenance)
     manifest = {
@@ -905,15 +1385,18 @@ def _draft(
         "checkpoint": str(checkpoint),
         "configuration": name,
         "observations_index": str(snapshot),
-        "source_artifacts": [
-            {"path": str(path), "sha256": _hash(path)} for path in sorted(snapshot.parent.rglob("*")) if path.is_file()
-        ],
+        "source_artifacts": _probe_sources(
+            snapshot, result["provenance"], {path: _hash(path) for path in snapshot.parent.rglob("*") if path.is_file()}
+        ),
         "observed_resources": _resource_values(result["resources"]),
         "model_metadata": {key: getattr(profile, key) for key in ("architecture", "context_length", "num_experts")},
         "user_overrides": {},
         "review_status": "requires_review",
         "timing_status": "not_established_by_runtime_probe",
     }
+    manifest["nixl_observation"] = _observed_transfer_settings(
+        result["provenance"], schema=PROVENANCE_SCHEMA, inventory=manifest
+    )
     profile.deployments[0].resources.runtime_memory.provenance = _json(manifest)
     payload = deepcopy(payload)
     payload["fpm_profile"] = profile.model_dump(mode="json", exclude_none=True)
@@ -1047,7 +1530,9 @@ def import_observations(
                 request=str(directory / "request.yaml"), profile=str(directory / "fpm-model-profile.json")
             )
             # The layout outcome of a cache_layout or kv_bytes_per_token claim; the profile provenance keeps it too.
-            reason = json.loads(request.fpm_profile.provenance).get("cache_layout_reason")
+            reason = json.loads(request.fpm_profile.provenance, object_pairs_hook=_unique_object).get(
+                "cache_layout_reason"
+            )
             if reason is not None:
                 results[name]["cache_layout_reason"] = reason
             # Without a typed layout claim the profile stays grouped; name the linear form when one is exact.
@@ -1075,8 +1560,103 @@ def import_observations(
     return result
 
 
+def _recorded_probe_launch(root: Path, name: str, entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Recover the launch identity from the latest attempt's retained phase contexts."""
+    from collector.fpm_forward.runtime_instrumentation import contained_file, read_json, validate_sha256
+    from collector.fpm_forward.runtime_probe import LAUNCH_SCHEMA
+
+    launch = _object(entry.get("launch"), "saved observation launch")
+    attempts = entry.get("attempts")
+    if not isinstance(attempts, list):
+        raise ValueError("saved runtime probe attempts must be a list")
+    if not attempts:
+        return None
+    attempt = _object(attempts[-1], "saved probe attempt")
+    phases = _object(attempt.get("phases"), "saved probe phases")
+    recorded = None
+    for phase, payload in phases.items():
+        reference = _object(payload, "saved probe phase").get("launch_manifest")
+        if reference is None:  # The host can stop before it saves the first launch context.
+            continue
+        reference = _object(reference, "saved probe launch manifest")
+        context = read_json(
+            contained_file(root, reference.get("path")),
+            expected_sha256=validate_sha256(reference.get("sha256"), "saved probe launch manifest"),
+        )
+        if (
+            context.get("schema_version") != LAUNCH_SCHEMA
+            or context.get("configuration") != name
+            or context.get("attempt_id") != attempt.get("attempt_id")
+            or context.get("phase") != phase
+            or context.get("launch") != launch
+        ):
+            raise ValueError("saved probe launch differs from its archived phase context")
+        recorded = launch
+    return recorded
+
+
+def _publish_staged_probe_reports(state, output):
+    # A stopped command may have committed the checkpoint without publishing
+    # its pre-plan report. Only a checkpoint-bound digest can authorize replay.
+    for config in state.configurations.values():
+        for event in config.history:
+            if (
+                event.get("event") != "runtime_probe"
+                or event.get("output_dir") != str(output)
+                or not event.get("report")
+            ):
+                continue
+            path = Path(event["report"])
+            if path.parent != output or not re.fullmatch(r"onboarding-probe-[0-9a-f]{32}\.json", path.name):
+                continue
+            staged = output.parent / f".{path.name}.pending"
+            if not staged.exists():
+                continue
+            # Keep one lock inode for this output, outside its fresh-directory check.
+            key = hashlib.sha256(os.fsencode(output.name)).hexdigest()
+            lock = output.parent / f".onboarding-probe-reports-{key}.lock"
+            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise ValueError(f"runtime probe report lock must be a regular file: {lock}")
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                if staged.exists():
+                    if output.is_symlink():
+                        raise ValueError("runtime output must not be a symlink")
+                    output.mkdir(parents=True, exist_ok=True)
+                    _publish_probe_report(path, staged, event["sha256"])
+            finally:
+                os.close(descriptor)
+
+
+def _publish_probe_report(path: Path, staged: Path, expected_digest: str):
+    if staged.is_symlink() or not staged.is_file():
+        raise ValueError("staged runtime probe report must be a regular file")
+    content = staged.read_bytes()
+    if hashlib.sha256(content).hexdigest() != expected_digest:
+        raise ValueError("staged runtime probe report differs from its checkpoint")
+    if path.exists():
+        if path.is_symlink() or _hash(path) != expected_digest:
+            raise ValueError("runtime probe report differs from its checkpoint")
+    else:
+        # Stage the final rename on the output filesystem, including
+        # when the chosen probe directory is a separate mount point.
+        local = path.with_name(f".{path.name}.publishing")
+        if local.is_symlink() or path.is_symlink():
+            raise ValueError("runtime probe report cannot be a symlink")
+        if local.exists():
+            if not local.is_file() or not content.startswith(local.read_bytes()):
+                raise ValueError("partial runtime probe report differs from its checkpoint")
+            local.unlink()
+        with local.open("xb") as stream:
+            stream.write(content)
+        local.replace(path)
+    staged.unlink(missing_ok=True)
+
+
 def run_runtime_command(args: argparse.Namespace) -> int:
-    from collector.fpm_forward.runtime_probe import normalize_probe_launch, probe_runtime
+    from collector.fpm_forward.runtime_instrumentation import contained_file, read_json
+    from collector.fpm_forward.runtime_probe import INDEX_SCHEMA, normalize_probe_launch, probe_runtime
 
     from .checkpoint import _load, _target, save_checkpoint
 
@@ -1090,8 +1670,42 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     state = _load(checkpoint)
     names = _selected(state, args.configuration)
     output = _new_root(args.output_dir, checkpoint, fresh=False)
+    _publish_staged_probe_reports(state, output)
     overrides = {key: getattr(args, key) for key in FPMDeployment.model_fields if getattr(args, key, None) is not None}
-    launches, failed, detected = {}, {}, {}
+    launches, failed, private_environment, detected = {}, {}, {}, {}
+    deferred_detection = set()
+    frozen_launches = {}
+    if args.execute and args.resume and (output / "probe-plan.json").is_file():
+        frozen = read_json(contained_file(output, "probe-plan.json"))
+        if frozen.get("schema_version") != "aisimulate-runtime-probe-plan/v1":
+            raise ValueError("unsupported saved runtime probe plan")
+        frozen_launches = _object(frozen.get("configurations"), "saved probe configurations")
+
+    recorded_configurations = {}
+    if args.execute and args.resume and (output / "observations.json").is_file():
+        observations = read_json(contained_file(output, "observations.json"))
+        if observations.get("schema_version") != INDEX_SCHEMA:
+            raise ValueError("unsupported saved runtime probe observations")
+        recorded_configurations = _object(observations.get("configurations"), "saved observation configurations")
+
+    def detect_version(name, launch):
+        from collector.fpm_forward.config import resolve_archived_generator_overrides
+
+        from .versioning import detect_runtime_versions
+
+        deployment = dict(launch["deployment"])
+        deployment["extra_env"] = resolve_archived_generator_overrides(
+            {"K8sConfig": {"extra_env": private_environment[name] or []}}
+        )["K8sConfig"]["extra_env"]
+        return detect_runtime_versions(FPMDeployment.model_validate(deployment), gpu=launch["identity"].get("gpu"))[
+            "backend_version"
+        ]
+
+    def before_worker_launch(name, launch):
+        if name in deferred_detection:
+            return detect_version(name, launch)
+        return detected.get(name) or launch["identity"]["runtime_framework_version"]
+
     for name in names:
         try:
             _, launches[name], _ = checkpoint_launch(
@@ -1101,12 +1715,33 @@ def run_runtime_command(args: argparse.Namespace) -> int:
                 overrides,
                 resolve_cpu_defaults=not args.resume,
                 resume_output_dir=output if args.resume else None,
+                private_environment=private_environment,
             )
             if args.execute and launches[name]["identity"].get("runtime_framework_version") is None:
-                from .versioning import detect_runtime_versions
+                from collector.fpm_forward.bundled_instrumentation import bundled_instrumentation
 
-                observed = detect_runtime_versions(FPMDeployment.model_validate(launches[name]["deployment"]))
-                actual = observed["backend_version"]
+                # A preview can replace probe-plan.json with a different selection.
+                # The recorded attempt retains the version used for its configuration.
+                frozen = None
+                if name in recorded_configurations:
+                    entry = _object(recorded_configurations[name], "saved observation configuration")
+                    frozen = _recorded_probe_launch(output, name, entry)
+                if frozen is None and name in frozen_launches:
+                    frozen = _object(frozen_launches[name], "saved probe launch")
+                if frozen is not None:
+                    identity = launches[name]["identity"]
+                    frozen_identity = _object(frozen.get("identity"), "saved probe identity")
+                    for field in ("framework_version", "runtime_framework_version"):
+                        if identity.get(field) is None and field in frozen_identity:
+                            identity[field] = frozen_identity[field]
+                    if normalize_probe_launch(launches[name]) != frozen:
+                        raise ValueError("launch settings changed; use a fresh probe output directory")
+                    if args.instrumentation or bundled_instrumentation(
+                        identity.get("runtime_framework_version") or identity.get("framework_version")
+                    ):
+                        deferred_detection.add(name)
+                        continue
+                actual = detect_version(name, launches[name])
                 detected[name] = actual
                 # Preserve old numeric launch identities when observation agrees.
                 # Custom labels carry a separate runtime pin into instrumentation.
@@ -1129,7 +1764,18 @@ def run_runtime_command(args: argparse.Namespace) -> int:
             output_dir=output,
             execute=args.execute,
             resume=args.resume,
+            private_environment=private_environment,
+            previous_reports={
+                event["report"]: event["sha256"]
+                for name in names
+                for event in state.configurations[name].history
+                if event.get("event") == "runtime_probe"
+                and event.get("output_dir") == str(output)
+                and event.get("report")
+                and event.get("sha256")
+            },
             detected_versions=detected,
+            **({"before_worker_launch": before_worker_launch} if deferred_detection else {}),
         )
         if launches
         else {"status": "failed", "configurations": {}}
@@ -1139,11 +1785,18 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     if failed:
         result["status"] = "partial" if launches else "failed"
     report_reference = {"output_dir": str(output)}
+    staged_report = None
     if not pending_preview:
-        output.mkdir(parents=True, exist_ok=True)
         path = output / f"onboarding-probe-{uuid.uuid4().hex}.json"
-        path.write_text(_json(result))
-        report_reference.update(report=str(path), sha256=_hash(path))
+        if (output / "probe-plan.json").exists():
+            path.write_text(_json(result))
+            report_reference.update(report=str(path), sha256=_hash(path))
+        else:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            staged_report = output.parent / f".{path.name}.pending"
+            with staged_report.open("x") as stream:
+                stream.write(_json(result))
+            report_reference.update(report=str(path), sha256=_hash(staged_report))
     # Pending previews have no executable probe plan yet. Record their result
     # directly in the checkpoint without occupying the future probe directory.
     patches = {}
@@ -1174,6 +1827,8 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     state, _ = save_checkpoint(
         checkpoint, patch={"configurations": patches}, expected_revision=state.revision, accept=[]
     )
+    if staged_report is not None:
+        _publish_staged_probe_reports(state, output)
     result.update(checkpoint=str(checkpoint), revision=state.revision)
     print(_json(result), end="")
     return 0 if result["status"] in {"preview", "completed"} else 1

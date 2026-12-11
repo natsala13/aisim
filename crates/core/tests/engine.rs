@@ -1209,9 +1209,9 @@ fn aggregated_prefill_batch_uses_the_final_prefill_forward_once(
 #[case::vllm_prefill_only(Backend::Vllm, 1, 10.0, 10.0, &[])]
 #[case::vllm_full_round(Backend::Vllm, 3, 10.0, 12.0, &[5])]
 #[case::vllm_truncated_last_round(Backend::Vllm, 4, 10.0, 14.0, &[5, 7])]
-#[case::trtllm_first_output_unchanged(Backend::Trtllm, 1, 12.0, 12.0, &[4])]
-#[case::trtllm_truncated_last_round_unchanged(Backend::Trtllm, 3, 12.0, 14.0, &[4, 6])]
-#[case::trtllm_full_round_unchanged(Backend::Trtllm, 4, 12.0, 14.0, &[4, 6])]
+#[case::trtllm_prefill_only(Backend::Trtllm, 1, 10.0, 10.0, &[])]
+#[case::trtllm_full_round(Backend::Trtllm, 3, 10.0, 12.0, &[5])]
+#[case::trtllm_whole_last_round(Backend::Trtllm, 4, 10.0, 14.0, &[5, 7])]
 fn speculative_first_output_and_verification_follow_backend_policy(
     #[case] backend: Backend,
     #[case] output_tokens: usize,
@@ -1231,8 +1231,9 @@ fn speculative_first_output_and_verification_follow_backend_policy(
     assert_eq!(report.per_request[0].first_token_ms, Some(first_token_ms));
     assert_eq!(report.per_request[0].terminal_time_ms, terminal_ms);
     // Hand oracle: prefill costs 10 ms, every verification costs 2 ms, and
-    // K=1/all-accept emits two tokens per round. vLLM's initial prefill emits
-    // one base token; TRT-LLM keeps its existing initial verification burst.
+    // K=1/all-accept emits two tokens per round. Both engines sample the
+    // first token in the prefill forward. vLLM drops drafts that would pass
+    // the output limit; TRT-LLM verifies a whole round and keeps what fits.
     let mut expected = vec![TimingCall::Prefill(1, 4, 0)];
     expected.extend(
         decode_contexts
@@ -1249,9 +1250,9 @@ fn aggregated_mixed_pass_prices_only_ongoing_decoders_and_completes_together(
     let timing = Arc::new(RecordingTiming::default());
     let mut replay = recording_timing_spec(backend);
     // The mixed pass needs the mid-pass arrival in the next pass, where a
-    // synchronous vLLM engine admits it.
+    // synchronous vLLM engine or a serial TensorRT-LLM executor admits it.
     let mut config: ReplayEngineConfig = serde_json::from_value(replay.engine).unwrap();
-    config.rank.async_scheduling = (backend == Backend::Vllm).then_some(false);
+    config.rank.async_scheduling = Some(false);
     replay.engine = serde_json::to_value(config).unwrap();
     replay.requests = vec![
         request_with_tokens("decoding", 0.0, vec![1, 2, 3, 4], 2),

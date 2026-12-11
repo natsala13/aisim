@@ -15,12 +15,11 @@ Boundary: native self_attn (Q/K/V and indexer projections, sparse attention,
 g_proj, sigmoid gate and o_proj). The decoder's attention normalization and
 TP reduction live outside this boundary. No DeepSeek attention is substituted.
 
-Deviation: this initial lane explicitly configures eager serving. Its rows
-carry an ``_eager`` kernel_source suffix. Native graph replay/overlap can change
-latency in either direction; qualification must compare graph serving before
-removing this note or claiming default-serving prediction accuracy. The
-registry admits SM90 (H100/H200), SM100 (B200/GB200), and SM103 (B300/GB300)
-after native TP1/2/4/8 collection. See docs/perf-model/models/kimi-k31.md
+Prefill is explicitly eager. Decode times the module inside native full CUDA
+graph replay, with a fresh pair of timestamps for each retained repetition.
+Decode requires observed graph replay on every rank. The registry admits
+SM90 (H100/H200), SM100 (B200/GB200), and SM103 (B300/GB300) after
+native TP1/2/4/8 collection. See docs/perf-model/models/kimi-k31.md
 for the campaign receipts and platform runtimes. Grace TP8 uses
 two four-GPU hosts within one NVLink fabric. Other topologies need their own smoke.
 """
@@ -32,6 +31,7 @@ import copy
 import importlib.metadata
 import json
 import logging
+import math
 import os
 import platform
 import shutil
@@ -40,7 +40,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from collector.framework_manifest import platform_runtime_version
@@ -188,7 +188,7 @@ def perf_item(case: ModuleCase, phase: str, latency: float) -> dict:
     }
 
 
-def executed_kernel_source(backend, pool, phase: str) -> str:
+def executed_kernel_source(backend, pool, phase: str, *, cuda_graph: bool = False) -> str:
     # HybridLinearAttnBackend delegates full attention to this native member.
     backend = getattr(backend, "full_attn_backend", backend)
     pool = getattr(pool, "full_kv_pool", pool)
@@ -202,13 +202,16 @@ def executed_kernel_source(backend, pool, phase: str) -> str:
         raise RuntimeError("native K31 KV pool does not match a supported physical layout")
     # Dense-prefill kernel choice does not identify the KV write format. Keep
     # the actual pool identity even when short prefill bypasses sparse reads.
+    if cuda_graph != (phase == "generation"):
+        raise ValueError("Kimi K3.1 requires eager prefill and observed CUDA graph replay for decode")
     if phase == "context" and backend.use_mha:
         leaf = "trtllm_ragged" if backend.device_sm_major >= 10 else "fa3"
         return f"sglang_dsa_dense_mha_{leaf}_{layout}_eager"
     leaf = backend.dsa_prefill_impl if phase == "context" else backend.dsa_decode_impl
     if not isinstance(leaf, str) or not leaf:
         raise RuntimeError("native DSA backend did not report its executed implementation")
-    return f"sglang_dsa_indexer_{leaf}_{layout}_eager"
+    mode = "cuda_graph" if cuda_graph else "eager"
+    return f"sglang_dsa_indexer_{leaf}_{layout}_{mode}"
 
 
 def run_kimi_k31_dsa_worker(*args, device="cuda:0", perf_filename=None):
@@ -564,6 +567,151 @@ def local_tp_size(tp: int, nnodes: int, node_rank: int) -> int:
     return tp // nnodes
 
 
+def _native_attention(model, case):
+    modules = [module for name, module in model.named_modules() if name.endswith("layers.0.self_attn")]
+    if len(modules) != 1:
+        raise RuntimeError("native Kimi K3.1 model did not build one attention observation boundary")
+    attention = modules[0]
+    if type(attention).__name__ != "KimiK3MLAAttention" or attention.indexer is None:
+        raise RuntimeError("native model builder did not select Kimi Gated DSA")
+    if not attention.use_output_gate or attention.num_local_heads != case.num_heads:
+        raise RuntimeError("native gate or local TP head geometry differs from the case")
+    return attention
+
+
+@contextmanager
+def _capture_decode_attention(case):
+    import torch
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import FullCudaGraphBackend
+
+    # afcd DecodeCudaGraphRunner.capture_one_shape supplies the complete ShapeKey.
+    # Its FullCudaGraphBackend.capture_one runs eager warmups before capture and
+    # stores the resulting native CUDAGraph in _graphs[shape_key].
+    captures = {}
+    original = FullCudaGraphBackend.capture_one
+
+    def capture(backend, shape_key, *args, **kwargs):
+        if shape_key.size != case.batch_size:
+            return original(backend, shape_key, *args, **kwargs)
+        attention = _native_attention(backend._cuda_graph_runner.model_runner.model, case)
+        starts, ends, sources = [], [], []
+
+        def before(_module, _args):
+            if torch.cuda.is_current_stream_capturing():
+                native_backend = get_attn_backend()
+                sources.append(
+                    executed_kernel_source(
+                        native_backend, native_backend.token_to_kv_pool, "generation", cuda_graph=True
+                    )
+                )
+                event = torch.cuda.Event(enable_timing=True, external=True)
+                event.record()
+                starts.append(event)
+
+        def after(_module, _args, _output):
+            if torch.cuda.is_current_stream_capturing():
+                event = torch.cuda.Event(enable_timing=True, external=True)
+                event.record()
+                ends.append(event)
+
+        with attention.register_forward_pre_hook(before), attention.register_forward_hook(after):
+            result = original(backend, shape_key, *args, **kwargs)
+        if len(starts) != 1 or len(ends) != 1:
+            raise RuntimeError("native decode graph did not capture the Kimi attention boundary exactly once")
+        captures[backend._graphs[shape_key]] = (starts[0], ends[0], sources[0])
+        return result
+
+    FullCudaGraphBackend.capture_one = capture
+    try:
+        yield captures
+    finally:
+        FullCudaGraphBackend.capture_one = original
+
+
+def _measure_decode_graph(cuda, runner, batch, captures):
+    # afcd ModelRunner._forward_raw returns can_run_graph only after
+    # DecodeCudaGraphRunner.execute dispatched backend.replay(_replay_graph_key).
+    # Index by the captured graph itself so a different bucket, variant or
+    # re-capture cannot inherit an earlier graph's timestamps.
+    graph_runner = runner.decode_cuda_graph_runner
+    if graph_runner is None or not captures:
+        raise RuntimeError("native decode CUDA graph did not capture the requested Kimi attention bucket")
+    outer_start = cuda.Event(enable_timing=True)
+    outer_end = cuda.Event(enable_timing=True)
+    samples = []
+    timed_graph = None
+    for iteration in range(13):
+        outer_start.record()
+        result = runner.forward(batch)
+        outer_end.record()
+        # Each replay overwrites the same external event nodes. Read them
+        # before the next replay and reject stale timestamps outside this call.
+        outer_end.synchronize()
+        if not result.can_run_graph:
+            raise RuntimeError("native Kimi decode did not replay a CUDA graph")
+        key = graph_runner._replay_graph_key
+        graph = graph_runner.backend._graphs[key]
+        if key.size != batch.batch_size or graph not in captures:
+            raise RuntimeError("native Kimi decode replay selected a different attention capture or padded bucket")
+        if timed_graph is not None and timed_graph is not graph:
+            raise RuntimeError("native Kimi decode selected different CUDA graphs across observations")
+        timed_graph = graph
+        start, end, source = captures[graph]
+        lead = outer_start.elapsed_time(start)
+        elapsed = start.elapsed_time(end)
+        tail = end.elapsed_time(outer_end)
+        span = outer_start.elapsed_time(outer_end)
+        if not math.isfinite(span) or not all(0 <= value <= span for value in (lead, elapsed, tail)) or elapsed <= 0:
+            raise RuntimeError("native Kimi attention timestamps are invalid or outside this graph replay")
+        if iteration >= 3:
+            samples.append(elapsed)
+    return (
+        samples,
+        source,
+        {
+            "backend": type(graph_runner.backend).__name__,
+            "capture_batch_size": key.size,
+            "native_replays": 13,
+            "warmups": 3,
+            "timing": "native_cuda_graph_external_events_around_self_attn",
+        },
+    )
+
+
+def _measure_eager(torch, attention, runner, batch):
+    # KimiK3DecoderLayer._run_self_attn calls the Module normally. Events
+    # observe that boundary without replacing its implementation or inputs.
+    starts, ends = [], []
+
+    def before(_module, _args):
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        starts.append(event)
+
+    def after(_module, _args, _output):
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        ends.append(event)
+
+    handles = [attention.register_forward_pre_hook(before), attention.register_forward_hook(after)]
+    try:
+        for _ in range(3):
+            runner.forward(batch)
+        torch.cuda.synchronize()
+        starts.clear()
+        ends.clear()
+        for _ in range(10):
+            runner.forward(batch)
+        torch.cuda.synchronize()
+        if len(starts) != 10 or len(ends) != 10:
+            raise RuntimeError("native serving bypassed the declared attention measurement boundary")
+        return [start.elapsed_time(end) for start, end in zip(starts, ends, strict=True)]
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
 def _rank_main(local_rank, server_args, port_args, case_values, phase, output, first_gpu):
     import torch
     from sglang.benchmark.one_batch import _init_process_global_configs, load_model
@@ -585,53 +733,29 @@ def _rank_main(local_rank, server_args, port_args, case_values, phase, output, f
         ),
     )
     _init_process_global_configs()
-    bench, _tokenizer = load_model(server_args, port_args, gpu, rank)
+    with _capture_decode_attention(case) if phase == "generation" else nullcontext() as captures:
+        bench, _tokenizer = load_model(server_args, port_args, gpu, rank)
     runner = bench.torch_runner
-    modules = [module for name, module in runner.model.named_modules() if name.endswith("layers.0.self_attn")]
-    if len(modules) != 1:
-        raise RuntimeError("native Kimi K3.1 model did not build one attention observation boundary")
-    attention = modules[0]
-    if type(attention).__name__ != "KimiK3MLAAttention" or attention.indexer is None:
-        raise RuntimeError("native model builder did not select Kimi Gated DSA")
-    if not attention.use_output_gate or attention.num_local_heads != case.num_heads:
-        raise RuntimeError("native gate or local TP head geometry differs from the case")
-    batch, history = _prepare_forward(bench, case, phase)
-    batch_receipt = validate_forward_batch(batch, case, phase)
-
-    # KimiK3DecoderLayer._run_self_attn calls the Module normally. Events
-    # observe that boundary without replacing its implementation or inputs.
-    starts, ends = [], []
-
-    def before(_module, _args):
-        event = torch.cuda.Event(enable_timing=True)
-        event.record()
-        starts.append(event)
-
-    def after(_module, _args, _output):
-        event = torch.cuda.Event(enable_timing=True)
-        event.record()
-        ends.append(event)
-
-    handles = [attention.register_forward_pre_hook(before), attention.register_forward_hook(after)]
     try:
+        attention = _native_attention(runner.model, case)
+        batch, history = _prepare_forward(bench, case, phase)
+        batch_receipt = validate_forward_batch(batch, case, phase)
         with torch.inference_mode():
-            for _ in range(3):
-                runner.forward(batch)
-            torch.cuda.synchronize()
-            starts.clear()
-            ends.clear()
-            for _ in range(10):
-                runner.forward(batch)
-            torch.cuda.synchronize()
-        if len(starts) != 10 or len(ends) != 10:
-            raise RuntimeError("native serving bypassed the declared attention measurement boundary")
-        latency = statistics.median(start.elapsed_time(end) for start, end in zip(starts, ends, strict=True))
-        source = executed_kernel_source(runner.attn_backend, runner.token_to_kv_pool, phase)
+            if phase == "generation":
+                samples, source, graph_receipt = _measure_decode_graph(torch.cuda, runner, batch, captures)
+                batch_receipt["decode_cuda_graph"] = graph_receipt
+            else:
+                samples = _measure_eager(torch, attention, runner, batch)
+                source = executed_kernel_source(runner.attn_backend, runner.token_to_kv_pool, phase)
         # Every rank executes, while the physical key is one local shard. Use
         # the slowest rank's local module duration; TP reduction stays outside.
-        duration = torch.tensor(latency, device=f"cuda:{gpu}")
-        torch.distributed.all_reduce(duration, op=torch.distributed.ReduceOp.MAX)
+        rank_observations = [None] * server_args.tp_size
+        torch.distributed.all_gather_object(rank_observations, (source, samples))
+        if any(rank_source != source for rank_source, _ in rank_observations):
+            raise RuntimeError("native Kimi attention kernel sources differ across TP ranks")
         if rank == 0:
+            rank_samples = [values for _, values in rank_observations]
+            latency = max(statistics.median(values) for values in rank_samples)
             print(
                 json.dumps(
                     {
@@ -644,14 +768,15 @@ def _rank_main(local_rank, server_args, port_args, case_values, phase, output, f
                         "forward_batch": batch_receipt,
                         "history_preparation": history,
                         "kernel_source": source,
-                        "observations": len(starts),
-                        "latency_ms": duration.item(),
+                        "observations": len(samples),
+                        "per_rank_observations_ms": rank_samples,
+                        "latency_ms": latency,
                     }
                 ),
                 flush=True,
             )
             log_perf(
-                [perf_item(case, phase, duration.item())],
+                [perf_item(case, phase, latency)],
                 "SGLang",
                 RUNTIME_VERSION,
                 torch.cuda.get_device_name(gpu),
@@ -660,8 +785,6 @@ def _rank_main(local_rank, server_args, port_args, case_values, phase, output, f
                 output,
             )
     finally:
-        for handle in handles:
-            handle.remove()
         torch.distributed.destroy_process_group()
 
 
@@ -791,7 +914,7 @@ def _collect_native(args, case, tp, local_size):
             dist_init_addr=args.dist_init_addr,
             trust_remote_code=True,
             disable_radix_cache=True,
-            disable_cuda_graph=True,
+            disable_cuda_graph=args.phase == "context",
             disable_prefill_cuda_graph=True,
             disable_overlap_schedule=True,
             max_running_requests=max(2 * case.batch_size, 8),

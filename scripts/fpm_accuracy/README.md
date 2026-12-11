@@ -268,7 +268,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   gated. Override a pattern with `--mtp-phase-ops <prefill|decode>:<phase>=regex`; an estimator without the
   breakdown (`AttributeError`), or an iteration with an operation that matches no pattern (its time would be missing
   from every forward pass) or more than one (it would be counted twice), leaves the forward passes `unavailable`
-  as `prediction_unsupported:`. A response without rank or operation evidence (a learned, regression or whole-model estimator) leaves them `unavailable` as `prediction_unsupported:` and keeps the iteration's own score, and the estimate's `correction_factor` multiplies the phase sums (the operations are uncorrected; a factor that is not a positive finite number leaves them `unavailable`). A breakdown that raises `ValueError` or `RuntimeError` after the iteration priced
+  as `prediction_unsupported:`. An operation named `iteration_*` in a decode iteration (the GPU work and idle between
+  the forwards' device timers, such as sampling or a state commit) is priced in the iteration only: the iteration
+  row counts it, no forward pass does, and it is not unassigned; one that a `--mtp-phase-ops` pattern also matches is
+  ambiguous. A response without rank or operation evidence (a learned, regression or whole-model estimator) leaves them `unavailable` as `prediction_unsupported:` and keeps the iteration's own score, and the estimate's `correction_factor` multiplies the phase sums (the operations are uncorrected; a factor that is not a positive finite number leaves them `unavailable`). A breakdown that raises `ValueError` or `RuntimeError` after the iteration priced
   leaves them `unavailable` with the message (`prediction_error:` in the record); a malformed one (a `max_rank` outside `ranks`) stops the run. A forward pass with no usable measurement is `invalid` on every path
   (the record drops it from the truth table), unless its iteration was dropped.
 - Every `--pairs-out` row carries a unique `case_id` and the step's `phase`, `batch_size`, `num_tokens`,
@@ -373,7 +376,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `--system-spec`, `--evaluator-revision`, `--root` and `--producer-name` are required; `--work` (default: a temporary
   directory) holds the Parquet files while they are built, each export in a subdirectory of its own that is removed afterwards (one that cannot be removed is named in a warning once the record is built, or in a note on the error that stopped the export); `--assumption NAME=TEXT` (repeatable, estimated calibration
   note; a value that is not `NAME=TEXT` stops the command); `--allow-diagnostic` writes a calibration-seed or warm-up
-  record; `--assert-system-spec` exports a result whose scorer recorded no system spec digest (a data pin replaced the roots,
+  record, which carries the truth assumption `diagnostic` (`true`) so that readers can keep it out of a cell's accuracy (a held-out result is never marked, even with the flag); `--assert-system-spec` exports a result whose scorer recorded no system spec digest (a data pin replaced the roots,
   or the roots were not explicit) with `--system-spec` as the producer's assertion, which the record's `system_spec_check`
   assumption says; without it such a result is refused, because nothing would tie the spec to the predictions. Example:
 
@@ -394,12 +397,12 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 
   | Reader | How it treats a step record |
   |---|---|
-  | `aisim_core.data.catalog` (`build_catalog`, `Catalog`) | Reads the current records under `eval/` (`current_records`: a record that a successor in the same directory supersedes is left out, and so is not counted in `n_eval_records`) into their (`fpm`, model, hardware, framework) cells. The cell's `acc_*` columns come from the latest complete current record with a MAPE by `created_at`, whatever its prediction path, so a step record is the cell's accuracy (`acc_tier` `submitted`, `acc_record_id`, `acc_mape_pct`, `n_eval_records`) until a later record of any path replaces it, or until a successor supersedes it. The cell is `stale` when the record's `spec_sha256` is not the packaged spec of its hardware. |
+  | `aisim_core.data.catalog` (`build_catalog`, `Catalog`) | Reads the current records under `eval/` (`current_records`: a record that a successor in the same directory supersedes is left out, and so is not counted in `n_eval_records`) into their (`fpm`, model, hardware, framework) cells. The cell's `acc_*` columns come from the latest complete current record with a MAPE by `created_at` that is not a diagnostic (`aisim_core.data.eval.is_diagnostic`: the `diagnostic` truth assumption is `true`), whatever its prediction path, so a held-out step record is the cell's accuracy (`acc_tier` `submitted`, `acc_record_id`, `acc_mape_pct`, `n_eval_records`) until a later non-diagnostic record of any path replaces it, or until a successor supersedes it. A diagnostic record (a calibration-seed or warm-up step record) counts in `n_eval_records` and never becomes the accuracy, however new; a cell whose current records are all diagnostics has null `acc_*` columns. The cell is `stale` when the record's `spec_sha256` is not the packaged spec of its hardware. |
   | `aisim_core.data.mirror.validate_tree` | The record sits at its identity path, each truth and finding artifact (the truth table and the per-case Parquet) verifies, and a superseding record is not of a lower tier. A changed file is `eval-record-invalid`. |
   | `aisim_core.data.promote` | The closure needs every file the record names and the configuration it evaluated (`truth.configuration_ids`) in the same selection; internal to public promotion also needs the public label and approvals. |
   | `aisim_core.data.validate` (PR validation) | Re-verification needs a predictor factory for the record; none is registered for `op_model_step` (`no_predictor` fails closed), so a step record is not attested `verified` there. |
-  | `aisim-benchmark-plan` (`plan_catalog.py`) | Counts only `verified` or `qualified` accuracy with a matching prediction fingerprint as reusable, so a cell that has only step records is listed under `evaluate_only`. |
-  | `aisim-benchmark-evaluate` (`check_eval_record.py`) | Without `--predictor` it loads the record, checks that its file name is its content hash and reports its `gpu_time` findings. |
+  | `aisim-onboard` plan (`scripts/plan_catalog.py`) | Counts only `verified` or `qualified` accuracy with a matching prediction fingerprint as reusable, so a cell that has only step records is listed under `evaluate_only`. |
+  | `aisim-onboard-validate` record check (`scripts/check_eval_record.py`) | Without `--predictor` it loads the record, checks that its file name is its content hash and reports its `gpu_time` findings. |
   | AISimLab (`aisimlab doctor --lint`, an external tool) | Lints the records against its producer conventions. |
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, inputs that scored

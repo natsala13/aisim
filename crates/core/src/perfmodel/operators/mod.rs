@@ -25,6 +25,8 @@ pub mod embedding;
 pub mod fpm_forward;
 pub(crate) mod fpm_sol;
 pub mod gemm;
+pub mod kimi_fused_allreduce;
+pub mod kimi_fused_moe;
 pub mod mamba;
 pub mod measured_composite;
 pub mod mhc;

@@ -31,7 +31,9 @@ use crate::perfmodel::engine::spec::EncoderImageShape;
 use crate::perfmodel::engine::{Engine, PerOpValue};
 use crate::{AicError, ForwardPassMetrics};
 
-use super::config::{EstimationMode, ForwardPassFallbackPolicy, ForwardPassPerfModelConfig};
+use super::config::{
+    EstimationMode, ForwardPassFallbackPolicy, ForwardPassPerfModelConfig, ProfileRegistration,
+};
 use super::correction::CorrectionBuckets;
 use super::coverage::{FpmCoverageState, FpmQueryCoverage};
 use super::estimator::{RegressionFitConfig, RegressionSamplingConfig, StateSnapshotTuning};
@@ -875,7 +877,7 @@ impl ForwardPassPerfModel {
     /// Select one estimator for a resolved configuration.
     fn select(
         config: ForwardPassPerfModelConfig,
-        registered: Option<bool>,
+        registration: Option<ProfileRegistration>,
     ) -> Result<Self, AicError> {
         let requested_estimation_mode = config.estimation_mode;
         let requested_database_mode = config.database_mode;
@@ -890,7 +892,9 @@ impl ForwardPassPerfModel {
                 )
                 }));
             }
-            if mode == EstimationMode::OpLevel && registered == Some(false) {
+            if mode == EstimationMode::OpLevel
+                && registration.as_ref().is_some_and(|r| !r.registered)
+            {
                 let error = AicError::UnsupportedModel(format!(
                     "op-level timing requires a registered architecture for {:?}",
                     config.model,
@@ -1010,6 +1014,7 @@ impl ForwardPassPerfModel {
                 });
                 match build_native_candidate(
                     op_level_without_library.as_ref().unwrap_or(&candidate),
+                    registration.as_ref().map(|r| r.source.as_str()),
                 ) {
                     Ok((engine, root, fingerprint)) => {
                         candidate.backend_version = Some(engine.database().version.clone());
@@ -2666,6 +2671,7 @@ type NativeCandidate = (Engine, PathBuf, super::snapshot::perf_db::LoadedFingerp
 #[cfg(feature = "python")]
 fn build_native_candidate(
     config: &ForwardPassPerfModelConfig,
+    checkpoint_source: Option<&str>,
 ) -> Result<NativeCandidate, AicError> {
     if config.estimation_mode == EstimationMode::FpmInterpolation
         && (config.enable_eplb
@@ -2698,7 +2704,7 @@ fn build_native_candidate(
         // Fingerprint before the engine reads anything, once per process and
         // root, so a snapshot can prove which data the model loaded.
         let fingerprint = super::snapshot::perf_db::loaded(&root, &config.system, fpm_parquet);
-        match build_engine_via_python(config, &root).and_then(|engine| {
+        match build_engine_via_python(config, &root, checkpoint_source).and_then(|engine| {
             engine.validate_forward_pass_readiness(config.worker_type)?;
             Ok(engine)
         }) {
@@ -2719,6 +2725,7 @@ fn build_native_candidate(
 #[cfg(not(feature = "python"))]
 fn build_native_candidate(
     _config: &ForwardPassPerfModelConfig,
+    _checkpoint_source: Option<&str>,
 ) -> Result<NativeCandidate, AicError> {
     Err(AicError::UnsupportedModel(
         "native engine construction requires the python feature".into(),
@@ -2782,6 +2789,7 @@ fn prepare_learned_iteration(
 fn build_engine_via_python(
     config: &ForwardPassPerfModelConfig,
     systems_root: &std::path::Path,
+    checkpoint_source: Option<&str>,
 ) -> Result<Engine, AicError> {
     let systems_path = systems_root.to_str().ok_or_else(|| {
         AicError::InvalidEngineConfig(format!(
@@ -2789,7 +2797,7 @@ fn build_engine_via_python(
             systems_root.display()
         ))
     })?;
-    crate::py::compile_forward_pass_model_to_engine(config, systems_path)
+    crate::py::compile_forward_pass_model_to_engine(config, systems_path, checkpoint_source)
 }
 
 #[cfg(feature = "python")]
@@ -3385,7 +3393,7 @@ mod fallback_errors {
         );
         config.moe_kernel_source = Some("source_that_does_not_exist".into());
         config.estimation_mode = EstimationMode::FpmInterpolation;
-        let error = build_native_candidate(&config).err().unwrap();
+        let error = build_native_candidate(&config, None).err().unwrap();
         assert!(error.to_string().contains("moe_kernel_source overrides"));
     }
 

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit checks for the disclosure scanner's credential, name and URL rules."""
 
+import hashlib
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -9,6 +11,54 @@ import pytest
 from aisim_core.data.redaction import DEFAULT_POLICY, _check_table_text, check_disclosure, scan_json_file, scan_value
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("version", [6, 7])
+@pytest.mark.parametrize("value", ["synthetic public note", "hf_" + "a" * 24])
+def test_unstamped_native_fpm_is_hash_checked_and_fully_scanned(tmp_path, version, value):
+    from aisim_core.data import Artifact, Identity, Manifest, configuration_id
+    from aisim_core.data.redaction import _check_manifest
+
+    path = tmp_path / "native.parquet"
+    pq.write_table(pa.table({"note": [value]}), path)
+    original = path.read_bytes()
+    identity = Identity(
+        hardware="gb300",
+        framework="vllm",
+        framework_version="synthetic",
+        operation_family=None,
+        model="synthetic/model",
+        effective_settings={},
+        unresolved_identity=None,
+    )
+    artifact = Artifact(
+        artifact_id="native",
+        path=path.name,
+        role="fpm-library",
+        format="parquet",
+        schema=f"aic_fpm_forward_perf/v{version}",
+        sha256=hashlib.sha256(original).hexdigest(),
+        bytes=len(original),
+        rows=1,
+    )
+    manifest = Manifest(
+        schema_version="aisim-artifact-manifest/v1",
+        category="fpm",
+        purpose="execution-profile",
+        configuration_id=configuration_id("fpm", "execution-profile", identity),
+        identity=identity,
+        requested_settings=None,
+        artifacts=[artifact],
+        provenance={},
+        evidence_gaps=[],
+    )
+    findings = _check_manifest(tmp_path, "manifest.json", manifest, DEFAULT_POLICY, set())
+    assert ("secret" in {f.code for f in findings}) is value.startswith("hf_")
+    assert path.read_bytes() == original
+    path.write_bytes(original + b"tampered")
+    findings = _check_manifest(tmp_path, "manifest.json", manifest, DEFAULT_POLICY, set())
+    assert any(f.code == "hash-mismatch" and "integrity" in f.message for f in findings)
+    assert "secret" not in {f.code for f in findings}
 
 
 @pytest.mark.parametrize("key", ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "DOCKER_AUTH_CONFIG"])

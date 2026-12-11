@@ -1,0 +1,19 @@
+{
+  "role": "aggregated",
+  "engine_rows": 326,
+  "engine_idle": 1,
+  "trace_idle": 23,
+  "matched_busy": 325,
+  "matched_prefill": 54,
+  "matched_decode": 198,
+  "matched_prefill_with_prior_context": 118,
+  "matched_mixed": 73,
+  "label_vs_gpu_forward": {
+    "passes_compared": 325,
+    "label_seconds": 34.199783,
+    "gpu_forward_seconds": 28.759026,
+    "passes_with_label_over_twice_gpu_forward": 3,
+    "largest_extra_ms": 2739.834,
+    "largest_extra_iter": 0
+  }
+}

@@ -1,0 +1,178 @@
+{
+  "accuracy": {
+    "detail": "No measured accuracy or E2E validation is claimed by this plan.",
+    "status": "not_assessed"
+  },
+  "fpm": {
+    "collection_gpus_required": 2,
+    "plan_command": [
+      "python3",
+      "-m",
+      "collector.fpm_forward",
+      "--backend",
+      "vllm",
+      "--model-path",
+      "historical-checkpoint",
+      "--gpu",
+      "h200_sxm",
+      "--fpm-max-gpus",
+      "2",
+      "--fpm-gpu-counts",
+      "2",
+      "--fpm-parallel-presets",
+      "pure_tp",
+      "--fpm-max-model-len",
+      "1024",
+      "--fpm-max-num-batched-tokens",
+      "128",
+      "--fpm-max-num-seqs",
+      "4",
+      "--fpm-max-prefill-isl",
+      "128",
+      "--fpm-max-prefill-batch-size",
+      "4",
+      "--checkpoint-dir",
+      "/archived-aisim/collection/fpm-checkpoint",
+      "--fpm-artifact-root",
+      "/archived-aisim/collection/fpm-artifacts",
+      "--fpm-database-root",
+      "/archived-aisim/collection/systems/data",
+      "--fpm-backend-version",
+      "0.32.0",
+      "--model-architecture",
+      "UnregisteredWindowMoeForCausalLM",
+      "--fpm-weight-quantizations",
+      "fp8",
+      "--fpm-kv-cache-dtypes",
+      "fp8",
+      "--fpm-attention-backend",
+      "auto",
+      "--fpm-moe-backend",
+      "auto",
+      "--fpm-model-profile",
+      "/archived-aisim/collection/fpm-model-profile.json",
+      "--plan-only"
+    ],
+    "resource_requirement": "At least this many GPUs are required for one selected worker (attention TP times attention DP). Actual available GPUs, placement and collector runtime resources remain unchecked.",
+    "runtime_limits": {
+      "context_length": 1024,
+      "max_batched_tokens": 128,
+      "max_prefill_cudagraph_size": 2048,
+      "max_sequences": 4,
+      "sources": {
+        "context_length": "reviewed context within the observed runtime memory limit of 1024 tokens",
+        "gpu_memory_utilization": "recorded runtime memory fraction 0.9; reused without scaling capacity",
+        "max_batched_tokens": "user collection override",
+        "max_prefill_cudagraph_size": "collector default (2048); review against the target runtime CUDA graph configuration",
+        "max_sequences": "user collection override"
+      }
+    },
+    "sampling": "Dynamo self-benchmark generates the prefill/decode grid from CUDA graph sizes and the reviewed runtime limits. The new-token budget, per-request context, scheduler sequence bound and total KV capacity are separate quantities. Exact points resolve at runtime; validation traffic and SLAs do not change these collection settings. Smoke and limited runs do not publish formal FPM data.",
+    "status": "planned"
+  },
+  "generated_files_sha256": {
+    "commands.json": "fb59b880f130bf758edc3c6cfdc040b73a70d098ae12b9421162bdd8bb4f1f2f",
+    "fpm-model-profile.json": "decf81a30e5d268bcc9853b452efe3c9246cfc97d8b5cd512967d791b9033f87",
+    "predict/pilot.yaml": "924eb9a619bd3552c671a8025b1c41f31d694a457e4abaecc50b26796f8b5349",
+    "recommend/pilot.yaml": "f8fd794251a97f5e5528d3690ad783e19193d69b87cf0c18c200023894adc286",
+    "request.yaml": "2c24b34ba981f7c13db2e5445b16dfb2665e612da4bfff211582175adaaface1",
+    "systems/h200_sxm.yaml": "1d7359c1a6615efb6c09bb0edcac05fd35ba0a3743a9908e041c4a6c1ec3909d"
+  },
+  "outputs": {
+    "commands": "/archived-aisim/collection/commands.json",
+    "fpm_model_profile": "/archived-aisim/collection/fpm-model-profile.json",
+    "prediction_configs": [
+      "/archived-aisim/collection/predict/pilot.yaml"
+    ],
+    "recommendation_configs": [
+      "/archived-aisim/collection/recommend/pilot.yaml"
+    ],
+    "recommendation_results": [
+      "/archived-aisim/collection/recommend-results/pilot"
+    ],
+    "request": "/archived-aisim/collection/request.yaml",
+    "systems_root": "/archived-aisim/collection/systems"
+  },
+  "prerequisites": [
+    {
+      "detail": "Observed cache capacity and grouped geometry are bound to this deployment and runtime envelope.",
+      "id": "model_integration",
+      "status": "runtime_memory_resolved"
+    },
+    {
+      "detail": "Prepare and verify the declared model/tokenizer snapshots, visible GPUs, model access and compatible Dynamo self-benchmark runtime. At collection, choose Kubernetes with the packaged Generator and required deployment permissions, or a caller-owned sbatch/salloc Slurm allocation with Pyxis/Enroot, an explicit --image and a campaign directory shared at the same absolute path across allocated nodes. The Slurm allocation must match the collector plan's node count and provide the required GPUs per node. This plan does not download a pinned checkpoint or inspect a running worker. During collection execution, the collector checks the observed worker vLLM version against the profile's literal backend version before benchmarking on either executor. Model/tokenizer revision declarations and this version check do not verify the loaded checkpoint weights.",
+      "id": "runtime",
+      "status": "not_checked"
+    },
+    {
+      "detail": "Collect matching prefill/decode timings into the local systems tree before prediction or recommendation. The profile resource estimate does not establish timing coverage or measured accuracy.",
+      "id": "fpm_data",
+      "status": "not_checked"
+    }
+  ],
+  "request_id": "onboarding-a645c0a025874a37ce345d20d50824ccc45cbd45775a47dc3a865c611c1a25c2",
+  "resources": {
+    "cache_groups": [
+      {
+        "block_size_tokens": 64,
+        "kind": "attention",
+        "name": "full",
+        "num_layers": 1,
+        "page_size_bytes": 64,
+        "prefix_cacheable": true,
+        "sliding_window": null
+      },
+      {
+        "block_size_tokens": 64,
+        "kind": "attention",
+        "name": "window",
+        "num_layers": 2,
+        "page_size_bytes": 64,
+        "prefix_cacheable": true,
+        "sliding_window": 512
+      },
+      {
+        "block_size_tokens": 64,
+        "blocks_per_request": 1,
+        "kind": "state",
+        "name": "state",
+        "num_layers": 2,
+        "page_size_bytes": 64,
+        "prefill_checkpoint_blocks": 0,
+        "prefix_cacheable": true,
+        "sliding_window": null
+      }
+    ],
+    "cache_layout": "grouped",
+    "kv_size_per_token_bytes": null,
+    "kvcache_quant_mode": "fp8",
+    "memory_breakdown": null,
+    "request_peak_cache_bytes": 1792,
+    "resource_provenance": "Hand-sized fake cache pages including aggregate group layers; not measured GPU resources.",
+    "source": "profile",
+    "tolerance_adjusted": null,
+    "total_gpu_capacity_bytes": 151397597184,
+    "total_kv_size_bytes": 3456,
+    "total_kv_size_tokens": null
+  },
+  "schema_version": "aisimulate-support-plan/v2",
+  "search": {
+    "baseline_rule": "Selected deployment uses observed cache capacity for the exact recorded runtime settings. Timing coverage and silicon accuracy require separate validation.",
+    "candidate_count": 1,
+    "candidates": [
+      {
+        "parallelism": {
+          "attention_data": 1,
+          "moe_expert": 1,
+          "moe_tensor": 2,
+          "pipeline": 1,
+          "replicas": 1,
+          "tensor": 2
+        },
+        "required_gpus": 2
+      }
+    ],
+    "detail": "Prediction and recommendation are single-worker validation examples for the selected topology. The recommendation GPU cap equals that worker's required GPUs; no available allocation is declared. Set deployment replicas and optimization budgets in ordinary predict/recommend configs."
+  },
+  "validation_id": "validation-3ee3f25af2090719dc08f1a0c08310b99c2cab4fc9c7a01a84c22b2b9b703cd9"
+}

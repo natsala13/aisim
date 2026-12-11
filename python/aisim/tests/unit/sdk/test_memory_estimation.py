@@ -33,8 +33,8 @@ pytestmark = pytest.mark.unit
 # extension (e.g. the FPM pyclass).
 pytest.importorskip("aisim_core")
 
-from aisim.sdk import memory
-from aisim.sdk.memory import NaiveKVCacheEstimator
+from aisim_core.sdk import memory
+from aisim_core.sdk.memory import NaiveKVCacheEstimator
 from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
 
 _GIB = 1 << 30
@@ -2199,11 +2199,39 @@ def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
 
 
 @pytest.mark.parametrize("name", ["zai-org/GLM-5.3-Flash", "nvidia/GLM-5.3-Flash-NVFP4"])
-def test_sparse_mla_linear_attention_hybrids_still_need_runtime_cache_geometry(name):
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize(("kv_mode", "expected"), [(None, 5995), ("fp8", 5995), ("bfloat16", 11627)])
+def test_glm53flash_auto_kv_bytes_per_token_uses_canonical_model(name, backend, tp_size, kv_mode, expected):
     from aisim.capacity import estimate_kv_bytes_per_token
 
-    with pytest.raises(ValueError, match="could not derive KV bytes per token"):
-        estimate_kv_bytes_per_token(name, tp_size=1, pp_size=1, backend="sglang")
+    # 11 sparse-MLA layers * (512 * latent_bytes + (128 + 4) / 4 pooled index bytes);
+    # 34 KDA linear-attention layers keep fixed per-request state, excluded from the per-token rate.
+    assert (
+        estimate_kv_bytes_per_token(name, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("name", ["zai-org/GLM-5.3-Flash", "nvidia/GLM-5.3-Flash-NVFP4"])
+def test_sparse_mla_linear_attention_naive_estimator_stays_refused_and_invalid_topologies_fail(name):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    naive = NaiveKVCacheEstimator.from_hf_config(
+        _load_pre_downloaded_hf_config(name),
+        tp_size=1,
+        pp_size=1,
+        backend="sglang",
+        include_vision=False,
+    )
+    assert naive.kv_bytes_per_token() is None
+    with pytest.raises(NotImplementedError, match="vLLM and SGLang"):
+        estimate_kv_bytes_per_token(name, tp_size=1, pp_size=1, backend="trtllm")
+    with pytest.raises(NotImplementedError, match="DP=PP=CP=1"):
+        estimate_kv_bytes_per_token(name, tp_size=1, pp_size=2, backend="vllm")
+    with pytest.raises(NotImplementedError, match="Decode context parallelism"):
+        estimate_kv_bytes_per_token(name, tp_size=2, pp_size=1, dcp_size=2, backend="sglang")
 
 
 def test_every_linear_attention_hybrid_is_covered_by_the_kv_oracle():
@@ -2297,8 +2325,8 @@ def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_t
 )
 def test_linear_attention_hybrid_rate_matches_the_native_model_cache_accounting(name, tp_size):
     from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim.sdk import common
-    from aisim.sdk import config as sdk_config
+    from aisim_core.sdk import common
+    from aisim_core.sdk import config as sdk_config
     from aisim_core.sdk import models as core_models
 
     config = sdk_config.ModelConfig(

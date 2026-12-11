@@ -147,11 +147,18 @@ def _bandwidth(value: Any, field: str) -> int | float:
     return value
 
 
-def _hardware_envelope(system: str, interconnect: str, memory_fraction: float) -> HardwareEnvelope:
-    path = packaged_hardware_path(system)
-    if not path.is_file():
-        raise ValueError(f"no packaged hardware metadata for {system}; select an explicit topology")
-    payload = path.read_bytes()
+def _hardware_envelope(
+    system: str, interconnect: str, memory_fraction: float, *, system_spec: str | None = None
+) -> HardwareEnvelope:
+    if system_spec is None:
+        path = packaged_hardware_path(system)
+        if not path.is_file():
+            raise ValueError(f"no packaged hardware metadata for {system}; select an explicit topology")
+        payload = path.read_bytes()
+        origin = "packaged"
+    else:
+        payload = system_spec.encode("utf-8")
+        origin = "caller-supplied"
     spec = yaml.safe_load(payload)
     if not isinstance(spec, dict):
         raise ValueError(f"packaged hardware metadata for {system} must be an object")
@@ -206,7 +213,7 @@ def _hardware_envelope(system: str, interconnect: str, memory_fraction: float) -
     return HardwareEnvelope(
         system=system,
         declared_interconnect=interconnect,
-        source=f"packaged systems/{system}.yaml",
+        source=f"{origin} systems/{system}.yaml",
         sha256=hashlib.sha256(payload).hexdigest(),
         per_gpu_bytes=capacity,
         memory_budget_bytes=int(capacity * memory_fraction),
@@ -358,7 +365,10 @@ def suggest_topologies(
     if request.fpm_profile is not None:
         raise ValueError("an attached FPM profile belongs to an exact topology; use explicit onboarding")
     hardware = _hardware_envelope(
-        request.identity.gpu, request.identity.interconnect, request.collection.memory_fraction
+        request.identity.gpu,
+        request.identity.interconnect,
+        request.collection.memory_fraction,
+        system_spec=request.system_spec,
     )
     candidates = []
     rejected = []

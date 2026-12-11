@@ -34,17 +34,16 @@ from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig
 from aisim.main import main
 from aisim.runner import EngineReplayRunnerFactory
-from aisim.sdk import common, models
-from aisim.sdk import config as sdk_config
-from aisim.sdk.backends.factory import get_backend
-from aisim.sdk.operations import FPMForwardOp
-from aisim.sdk.perf_database import PerfDatabase
 from aisim.sweeper.replay import ReplayOutputRequirements
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, models
+from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.backends.factory import get_backend
 from aisim_core.sdk.engine import EngineHandle, compile_engine
 from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.fpm_config import FpmCompileConfig
+from aisim_core.sdk.operations import FPMForwardOp
 from aisim_core.sdk.operations.fpm_forward import _CELL_MATCH_COLUMNS
+from aisim_core.sdk.perf_database import PerfDatabase
 
 pytestmark = pytest.mark.unit
 
@@ -711,8 +710,8 @@ class TestForwardModelRewrite:
 
     @pytest.mark.usefixtures("raw_data_coordinates")
     def test_fpm_spec_preserves_explicit_attention_backend_for_nested_ops(self):
-        from aisim.sdk.engine import build_engine_spec_json
-        from aisim.sdk.perf_database import get_database
+        from aisim_core.sdk.engine import build_engine_spec_json
+        from aisim_core.sdk.perf_database import get_database
 
         attention_backend = "trtllm_mha"
         model = models.get_model(
@@ -969,8 +968,7 @@ class TestFPMStaticAndMixed:
     @pytest.mark.parametrize("ctx_tokens", [256, 512])
     @pytest.mark.parametrize("gen_requests", [0, 2])
     def test_public_mixed_hybrid_keeps_native_component_sources(self, fpm_session, ctx_tokens, gen_requests):
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import InferenceSession
+        from aisim_core.sdk.config import RuntimeConfig
         from aisim_core.sdk.operations.elementwise import ElementWise
         from aisim_core.sdk.rust_engine_step import _cached_engine_handle
         from aisim_core.sdk.speculation import SpeculationConfig
@@ -994,8 +992,8 @@ class TestFPMStaticAndMixed:
         model.generation_ops.append(generation)
         handle = _cached_engine_handle(model, database)
         native, _ = handle._mixed_step_breakdown_per_op_with_metadata(ctx_tokens, gen_requests, isl, osl, 0)
-        estimate = InferenceSession(model, database, backend).run_mixed(
-            RuntimeConfig(isl=isl, osl=osl), MixedStepInput(ctx_tokens, gen_requests)
+        estimate = backend.run_mixed(
+            model, database, RuntimeConfig(isl=isl, osl=osl), MixedStepInput(ctx_tokens, gen_requests)
         )
         shared, context, decode = native
         assert {row[0] for row in shared} == {"fpm_forward_prefill", "draft_context"}
@@ -1032,8 +1030,7 @@ class TestFPMStaticAndMixed:
         assert estimate.energy_wms == pytest.approx(sum(row[2] for row in rows.values()))
 
     def test_ngram_verify_width_reaches_native_fpm_query(self, fpm_session):
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import InferenceSession
+        from aisim_core.sdk.config import RuntimeConfig
         from aisim_core.sdk.speculation import SpeculationConfig
 
         baseline, database, backend, isl, osl = fpm_session
@@ -1045,36 +1042,30 @@ class TestFPMStaticAndMixed:
             ),
             BACKEND,
         )
-        summary = InferenceSession(model, database, backend).run_static(
-            RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl), mode="static_gen"
+        summary = backend.run_static(
+            model, database, RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl), "static_gen"
         )
         # Two requests verify four queries each; shared KV remains 2 * 513.
         # The synthetic fixture has an exact (batch=8, KV=1026) row at 6.5 ms.
         assert summary.get_generation_latency_dict() == {"fpm_forward_decode": pytest.approx(6.5)}
 
     def test_static_ctx_uses_fpm_row(self, fpm_session):
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import InferenceSession
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
-        session = InferenceSession(model, database, backend)
-        summary = session.run_static(
-            runtime_config=RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl),
-            mode="static_ctx",
+        summary = backend.run_static(
+            model, database, RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl), "static_ctx"
         )
         latency_dict = summary.get_context_latency_dict()
         assert list(latency_dict) == ["fpm_forward_prefill"]
         assert latency_dict["fpm_forward_prefill"] == pytest.approx(40.0)
 
     def test_static_gen_uses_fpm_row(self, fpm_session):
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import InferenceSession
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
-        session = InferenceSession(model, database, backend)
-        summary = session.run_static(
-            runtime_config=RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl),
-            mode="static_gen",
+        summary = backend.run_static(
+            model, database, RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl), "static_gen"
         )
         latency_dict = summary.get_generation_latency_dict()
         assert list(latency_dict) == ["fpm_forward_decode"]
@@ -1082,7 +1073,7 @@ class TestFPMStaticAndMixed:
         assert latency_dict["fpm_forward_decode"] == pytest.approx(6.0)
 
     def test_mixed_step_is_prefill_plus_marginal_decode(self, fpm_session):
-        from aisim.sdk.config import RuntimeConfig
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
         runtime_config = RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl)
@@ -1107,7 +1098,7 @@ class TestFPMStaticAndMixed:
         # scheduled tokens. ctx=2048 alone sits ON the capture boundary
         # (graph side, 47 ms); the same chunk with 8 decode riders crosses
         # it and must price on the eager plateau (99 ms).
-        from aisim.sdk.config import RuntimeConfig
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
         runtime_config = RuntimeConfig(batch_size=2, beam_width=1, isl=2048, osl=osl)
@@ -1127,7 +1118,7 @@ class TestFPMStaticAndMixed:
         # and (1, 258, 256)=13.0 for ctx=256 of isl=512 — and the component is
         # their per-iteration average, identical to pricing the chunks
         # independently (no double billing, no averaging artifacts).
-        from aisim.sdk.config import RuntimeConfig
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
         runtime_config = RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl)
@@ -1140,7 +1131,7 @@ class TestFPMStaticAndMixed:
     def test_mixed_step_gen_zero_prices_pure_chunk(self, fpm_session):
         # Spec test 5 (gen=0 degenerate): a pure-prefill step prices its own
         # totals with no decode marginal term.
-        from aisim.sdk.config import RuntimeConfig
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
         runtime_config = RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl)
@@ -1163,7 +1154,7 @@ class TestFPMStaticAndMixed:
         # requires context_tokens > 0, so the gen-only contract lives behind
         # `_get_genonly_step_latency` (the mixed entry raises instead of
         # silently rerouting).
-        from aisim.sdk.config import RuntimeConfig
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
         runtime_config = RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl)
@@ -1178,7 +1169,7 @@ class TestFPMStaticAndMixed:
             )
 
     def test_genonly_step_works_with_single_op(self, fpm_session):
-        from aisim.sdk.config import RuntimeConfig
+        from aisim_core.sdk.config import RuntimeConfig
 
         model, database, backend, isl, osl = fpm_session
         runtime_config = RuntimeConfig(batch_size=2, beam_width=1, isl=isl, osl=osl)
@@ -1216,6 +1207,335 @@ def test_text_only_kimi_profile_preserves_encoder_weights_and_dcp_identity():
     assert _fpm_spec_dict(prefill)["FpmForward"]["dcp_size"] == 8
     resident = _fpm_spec_dict(prefill)["FpmForward"]["weight_bytes"]
     assert resident == prefill.get_weights() + sum(op.get_weights() for op in model.encoder_ops)
+
+
+@pytest.mark.parametrize("attention_backend", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize(
+    "state_dtype,conv_dtype",
+    [
+        ("float32", "bfloat16"),
+        ("auto", "bfloat16"),
+        ("unaudited_auto", "bfloat16"),
+        ("bfloat16", "bfloat16"),
+        (None, "bfloat16"),
+        ("float32", "float32"),
+    ],
+)
+@pytest.mark.parametrize("provenance_kind", ["probe", "collection", "finalized", "finalized_references"])
+@pytest.mark.parametrize("model_location", ["local", "hub"])
+def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
+    tmp_path, monkeypatch, attention_backend, state_dtype, conv_dtype, provenance_kind, model_location
+):
+    # Extend the repository's K3 fixture with independently declared sparse
+    # geometry. Neither this config nor the synthetic timing anchors are a
+    # redistributed K3.1 checkpoint or a measurement/qualification claim.
+    from copy import deepcopy
+
+    from aisim_core.sdk.utils import get_model_config_from_model_path
+
+    raw = deepcopy(get_model_config_from_model_path("moonshotai/Kimi-K3")["raw_config"])
+    raw["architectures"] = ["KimiK31ForConditionalGeneration"]
+    raw["text_config"]["dsa_config"] = {
+        "dsa_layers": list(raw["text_config"]["linear_attn_config"]["full_attn_layers"]),
+        "index_topk": 2048,
+        "index_head_dim": 128,
+        "index_num_heads": 32,
+        "index_rope_dim": 0,
+        "index_k_norm_type": "layernorm",
+        "index_topk_freq": 1,
+        "index_skip_topk_offset": 1,
+    }
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps(raw))
+    if model_location == "hub":
+        from aisimulate_core.sdk import fpm_profile, utils
+
+        checkpoint = "test/pinned-k31"
+        fpm_profile._load_pinned_checkpoint_config.cache_clear()
+        utils._load_model_config_from_model_path.cache_clear()
+        utils.get_model_config_from_model_path.cache_clear()
+
+        def pinned_download(model, filename, *, revision="main", raise_on_404=True):
+            assert model == checkpoint
+            assert revision == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", (
+                "graph construction read an unpinned/default revision"
+            )
+            if filename == "config.json":
+                return deepcopy(raw)
+            if filename == "preprocessor_config.json":
+                return {"patch_limit_on_one_side": 384}
+            return None
+
+        monkeypatch.setattr(utils, "_download_hf_json", pinned_download)
+        # Processor loading has its own assertion; the timing fixture below
+        # remains language-only and does not depend on encoder execution.
+        parsed = get_model_config_from_model_path(checkpoint, model_revision="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        assert parsed["extra_params"].vision_config.max_patches_per_side == 384
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    shutil.copyfile(Path(_CORE_SYSTEMS) / f"{SYSTEM}.yaml", systems / f"{SYSTEM}.yaml")
+    identity = {
+        "tp": "8",
+        "moe_tp": "8",
+        "moe_ep": "1",
+        "fmha_quant_mode": "bfloat16",
+        "moe_quant_mode": "w4a16_mxfp4",
+        "kv_cache_dtype": "fp8",
+        "attention_backend": attention_backend,
+    }
+    rows = [
+        _row("prefill", 1, 128, 0, 7.0, model_path=str(checkpoint), identity=identity),
+        _row("decode", 1, 0, 128, 3.0, model_path=str(checkpoint), identity=identity),
+        _row("decode", 1, 0, 512, 5.0, model_path=str(checkpoint), identity=identity),
+        _row("decode", 1, 0, 4096, 9.0, model_path=str(checkpoint), identity=identity),
+        _row("decode", 4, 0, 512, 10.0, model_path=str(checkpoint), identity=identity),
+        _row("decode", 4, 0, 4096, 18.0, model_path=str(checkpoint), identity=identity),
+    ]
+    parquet = _write_pair(str(tmp_path / "measured"), rows)
+    # Same envelope as the native probe and the final collection importer;
+    # values are synthetic declarations, not hardware observations.
+    state_provenance = {
+        "runtime": json.loads(
+            (Path(__file__).parents[3] / "collector/fpm_forward/runtime/vllm-kimi-k31.example.json").read_text()
+        )["runtime"],
+        "runtime_settings": {"cache_config": {"mamba_cache_dtype": conv_dtype, "mamba_ssm_cache_dtype": state_dtype}},
+    }
+    if state_dtype == "unaudited_auto":
+        state_provenance["runtime_settings"]["cache_config"]["mamba_ssm_cache_dtype"] = "auto"
+        # Keep the reported version, but alter the actual runtime's source map.
+        state_provenance["runtime"]["source_files"]["vllm/model_executor/models/config.py"] = "0" * 64
+    if provenance_kind == "collection":
+        state_provenance = {
+            "source": "bound_collection_phases",
+            "phases": {"prefill": state_provenance, "decode": state_provenance},
+        }
+    profile = {
+        "schema_version": 1,
+        "model": str(checkpoint),
+        "model_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "architecture": "KimiLinearForCausalLM",
+        "context_length": 4096,
+        "num_experts": 896,
+        "provenance": "Synthetic backend-identity fixture; timing and memory are not hardware evidence.",
+        "deployments": [
+            {
+                "system": SYSTEM,
+                "backend": BACKEND,
+                "backend_version": VERSION,
+                "tp": 8,
+                "dp": 1,
+                "moe_tp": 8,
+                "moe_ep": 1,
+                "gemm_quant_mode": "bfloat16",
+                "moe_quant_mode": "w4a16_mxfp4",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+                "attention_backend": attention_backend,
+                "resources": {
+                    "cache_layout": "linear",
+                    "kv_bytes_per_token": 1,
+                    "max_num_tokens": 128,
+                    "max_batch_size": 4,
+                    # Synthetic runtime settings, not native measurement or
+                    # a live-state accuracy claim. Memory is not queried here.
+                    "runtime_memory": {
+                        "kv_cache_bytes": 1024,
+                        "gpu_memory_utilization": 0.8,
+                        "max_model_len": 4096,
+                        "provenance": json.dumps(state_provenance),
+                    },
+                    "provenance": "Synthetic timing and dtype fixture; memory is not queried.",
+                },
+            }
+        ],
+    }
+    if provenance_kind.startswith("finalized"):
+        from aisimulate.support.finalization import _merge_resources
+
+        # Exercise the real finalizer's output, including its source-reference
+        # form, rather than constructing a lookalike provenance envelope.
+        observation = deepcopy(profile["deployments"][0]["resources"])
+        observation.pop("kv_bytes_per_token")
+        group = {
+            "name": "synthetic-state",
+            "kind": "state",
+            "num_layers": 1,
+            "block_size_tokens": 4096,
+            "page_size_bytes": 1024,
+            "blocks_per_request": 1,
+        }
+        observation.update(cache_layout="grouped", cache_groups=[group])
+        evidence = {
+            **state_provenance,
+            "observations_index": {"path": "synthetic-observations-index.json", "sha256": "b" * 64},
+            "artifacts": [
+                {
+                    "path": "synthetic-worker.json",
+                    "sha256": "a" * 64,
+                    "evidence": {"kind": "worker", "cache": {"groups": [group]}},
+                }
+            ],
+        }
+        observations = []
+        for phase in ("prefill", "decode"):
+            cell = deepcopy(observation)
+            cell["runtime_memory"]["provenance"] = json.dumps(
+                {**evidence, "rank_capacities": [{"phase": phase, "dp_rank": 0, "tp_rank": 0}]}
+            )
+            observations.append(cell)
+        profile["deployments"][0]["resources"] = _merge_resources(
+            observations, {}, source_references=provenance_kind == "finalized_references"
+        )
+    config = ForwardPassPerfModelConfig(
+        model=str(checkpoint),
+        system=SYSTEM,
+        backend=BACKEND,
+        backend_version=VERSION,
+        worker_type="aggregated",
+        tp=8,
+        moe_tp_size=8,
+        moe_ep_size=1,
+        estimation_mode="fpm_interpolation",
+        fallback_policy="deny",
+        fpm_profile=profile,
+        systems_paths=(str(systems),),
+        estimator_config={"fpm_interpolation": {"method": "sol", "text_only": True, "fpm_parquet_path": parquet}},
+    )
+    if conv_dtype == "float32" or state_dtype == "unaudited_auto":
+        diagnostic = (
+            "FP32 convolution state; .*'direct' or 'auto'" if conv_dtype == "float32" else "SOL interpolation requires"
+        )
+        with pytest.raises(ValueError, match=diagnostic):
+            RustForwardPassPerfModel.best_available(config)
+        from dataclasses import replace
+
+        config = replace(
+            config,
+            estimator_config={"fpm_interpolation": {"method": "auto", "text_only": True, "fpm_parquet_path": parquet}},
+        )
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        resolved = model.diagnostics()["provenance"]["config"]
+        assert resolved["attention_backend"] == attention_backend
+        assert resolved["estimator_config"]["fpm_interpolation"]["text_only"] is True
+        restored = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**resolved))
+        try:
+            for predictor in (model, restored):
+                assert predictor.estimate_forward_pass_time_ms(
+                    {
+                        "scheduled_requests": {
+                            "num_prefill_requests": 1,
+                            "sum_prefill_tokens": 128,
+                        }
+                    }
+                ) == pytest.approx(7.0)
+                assert predictor.estimate_forward_pass_time_ms(
+                    {
+                        "scheduled_requests": {
+                            "num_decode_requests": 1,
+                            "sum_decode_kv_tokens": 128,
+                        }
+                    }
+                ) == pytest.approx(3.0)
+                # Same-batch interpolation stays on the measured curve.
+                estimate = predictor.estimate_forward_pass_time_ms(
+                    {
+                        "scheduled_requests": {
+                            "num_decode_requests": 1,
+                            "sum_decode_kv_tokens": 256,
+                        }
+                    }
+                )
+                assert 3.0 < estimate < 5.0
+                # Batch 3 has no measured curve or adjacent capture-rung pair.
+                # Transfer utilization from batches 1 and 4 at total KV=4096:
+                # their per-request contexts (4096 and 1024) straddle top-k.
+                # This requires KDA SOL and distinguishes native DSA layouts.
+                transfer_metrics = [{"scheduled_requests": {"num_decode_requests": 3, "sum_decode_kv_tokens": 4096}}]
+                if conv_dtype == "float32" or state_dtype == "unaudited_auto":
+                    assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+                    # Linear interpolation between measured B1=9ms and B4=18ms.
+                    assert predictor.estimate_forward_pass_time_ms(transfer_metrics) == pytest.approx(15.0)
+                    continue
+                if state_dtype not in {"float32", "auto"}:
+                    with pytest.raises(PerfDataNotAvailableError, match="KDA SOL requires observed float32"):
+                        predictor.estimate_forward_pass_time_ms(transfer_metrics)
+                    continue
+                transferred = predictor.estimate_forward_pass_time_ms(transfer_metrics)
+                # Independent hand ledger, in ms on H200 (HBM=4.8e12 B/s,
+                # link=450e9 B/s), summed from this fixture's graph geometry:
+                # batch        other ops          KDA       DSA FlashMLA / TRT
+                #   1       5.233475826666667    .02362560    .50655744 / .50573824
+                #   3       6.535682093333333    .07087680    .51336310 / .51172510
+                #   4       7.186785226666665    .09450240    .51341312 / .51177472
+                # Other ops sum memory-bound GEMMs (2*(b*n+b*k+n*k) bytes),
+                # routed MoE (0.5*(16*b*3584*2+16*b*3072*3/8
+                # +3584*3072*3/8*16*b) bytes per MoE layer), embedding/norm
+                # byte counts and ring allreduces (4*b*hidden*7/8/link seconds),
+                # with the model's layer multiplicities; PP1 costs zero.
+                # The attention output already pays for its all-reduce. The
+                # 92 MoE layers exclude the pre-dispatch proxy at hidden=3584.
+                # KDA: 69 layers * b*(10*1536+2*12*128*128*4+3*1536*6*2) bytes / HBM.
+                # The last term is the fused four-tap BF16 convolution update.
+                # DSA: 24*(96272384+3145728+132*b*s+entry*b*min(s,2048)+9216*b)
+                # bytes / HBM, including 3,145,728 absorbed-BMM weight bytes.
+                # s=floor(4096/b), entry=656 (FlashMLA) or 576
+                # (TRT). This extends the independent projection/cache ledger
+                # in perf_database/dsa.rs::kimi_k31_fp8_sol_uses_executed_cache_layout.
+                # All terms above convert seconds to ms with *1000.
+                # Let S_b be the row sum. Transfer utilization, not latency:
+                # w_i=1/((log2(i)-log2(3))**2+1e-12), i in {1,4};
+                # result=S_3*(w_1+w_4)/(w_1*S_1/9+w_4*S_4/18).
+                # The 9/18 ms anchors are synthetic input, separate from SOL.
+                # A plain latency interpolation, omitted KDA roofline, or a
+                # shared DSA cache layout cannot satisfy these values.
+                expected_transfer = {
+                    "flashmla": 15.951584378851997,
+                    "trtllm_mla": 15.951167461500372,
+                }
+                assert transferred == pytest.approx(expected_transfer[attention_backend], rel=1e-10)
+            # Direct interpolation never asks for a KDA roofline, even with
+            # explicit BF16 or absent runtime dtype evidence.
+            resolved["estimator_config"]["fpm_interpolation"]["method"] = "direct"
+            direct = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**resolved))
+            try:
+                assert direct.estimate_forward_pass_time_ms(
+                    [{"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 256}}]
+                ) == pytest.approx(3.0 + 2.0 / 3.0)
+            finally:
+                direct.close()
+            resolved["estimator_config"]["fpm_interpolation"]["method"] = "auto"
+            automatic = RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**resolved))
+            try:
+                expected_method = "sol" if state_dtype in {"float32", "auto"} and conv_dtype == "bfloat16" else "direct"
+                auto_config = automatic.diagnostics()["provenance"]["config"]
+                assert auto_config["estimator_config"]["fpm_interpolation"]["method"] == expected_method
+                # Missing/BF16 state still admits an unmeasured query through
+                # direct interpolation, without invoking the KDA roofline.
+                if expected_method == "direct":
+                    # Linear interpolation between measured B1=9ms and B4=18ms.
+                    assert automatic.estimate_forward_pass_time_ms(transfer_metrics) == pytest.approx(15.0)
+            finally:
+                automatic.close()
+        finally:
+            restored.close()
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("dtype", [None, "float32", "bfloat16"])
+def test_kda_recurrent_dtype_survives_native_pickle_and_spec_roundtrip(dtype):
+    import pickle
+
+    import aisimulate_core
+    from aisimulate_core.sdk.operations import KDAKernel
+
+    op = KDAKernel("kda", 1, "flashkda_fwd", "context", 4096, 16, 128, 16, 128, 4, recurrent_state_dtype=dtype)
+    for restored in (pickle.loads(pickle.dumps(op)), aisimulate_core.op_from_spec_json(op._spec_json())):
+        assert restored._recurrent_state_dtype == dtype
+        assert json.loads(restored._spec_json())["Kda"]["recurrent_state_dtype"] == dtype
 
 
 @pytest.fixture
@@ -1277,6 +1597,95 @@ def kimi_fpm_profile(tmp_path, request):
     )
 
 
+def test_kimi_k3_unmeasured_batch_uses_direct_interpolation(tmp_path):
+    from aisim_core.sdk.utils import get_model_config_from_model_path
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps(get_model_config_from_model_path("moonshotai/Kimi-K3")["raw_config"])
+    )
+    identity = {
+        "tp": "8",
+        "moe_tp": "8",
+        "moe_ep": "1",
+        "fmha_quant_mode": "bfloat16",
+        "moe_quant_mode": "w4a16_mxfp4",
+        "kv_cache_dtype": "fp8",
+        "attention_backend": "FLASHINFER_MLA",
+    }
+    parquet = _write_pair(
+        str(tmp_path / "systems" / "data" / SYSTEM / BACKEND / VERSION),
+        [_row("prefill", 1, 128, 0, 7.0, model_path=str(checkpoint), identity=identity)]
+        + [
+            _row("decode", batch, 0, 128, latency, model_path=str(checkpoint), identity=identity)
+            for batch, latency in [(1, 3.0), (4, 9.0)]
+        ],
+    )
+    profile = {
+        "schema_version": 1,
+        "model": str(checkpoint),
+        "model_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "architecture": "KimiLinearForCausalLM",
+        "context_length": 4096,
+        "num_experts": 896,
+        "provenance": "Synthetic K3 interpolation fixture; no hardware qualification.",
+        "deployments": [
+            {
+                "system": SYSTEM,
+                "backend": BACKEND,
+                "backend_version": VERSION,
+                "tp": 8,
+                "dp": 1,
+                "moe_tp": 8,
+                "moe_ep": 1,
+                "gemm_quant_mode": "bfloat16",
+                "moe_quant_mode": "w4a16_mxfp4",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+                "attention_backend": "FLASHINFER_MLA",
+                "resources": {
+                    "cache_layout": "linear",
+                    "kv_bytes_per_token": 1,
+                    "max_num_tokens": 128,
+                    "max_batch_size": 4,
+                    "provenance": "Synthetic timing-only fixture; memory unresolved and not queried.",
+                },
+            }
+        ],
+    }
+    systems = tmp_path / "systems"
+    systems.mkdir(exist_ok=True)
+    shutil.copyfile(Path(_CORE_SYSTEMS) / f"{SYSTEM}.yaml", systems / f"{SYSTEM}.yaml")
+    config = ForwardPassPerfModelConfig(
+        model=str(checkpoint),
+        system=SYSTEM,
+        backend=BACKEND,
+        backend_version=VERSION,
+        systems_paths=(str(systems),),
+        worker_type="aggregated",
+        tp=8,
+        moe_tp_size=8,
+        moe_ep_size=1,
+        estimation_mode="fpm_interpolation",
+        fallback_policy="deny",
+        fpm_profile=profile,
+        estimator_config={"fpm_interpolation": {"text_only": True, "fpm_parquet_path": parquet}},
+    )
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        method = model.diagnostics()["provenance"]["config"]["estimator_config"]["fpm_interpolation"]["method"]
+        assert method == "direct"
+        # Synthetic measured batches 1=3 ms and 4=9 ms: direct linear
+        # interpolation at batch 3 gives 3 + (3-1)/(4-1)*(9-3) = 7 ms.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 3, "sum_decode_kv_tokens": 128}}]
+        ) == pytest.approx(7.0)
+    finally:
+        model.close()
+
+
 @pytest.mark.parametrize("kimi_fpm_profile", [None, 1, 8], indirect=True)
 def test_canonical_kimi_dcp_profile_queries_measured_points(kimi_fpm_profile):
     from aisim_core.sdk import RustForwardPassPerfModel
@@ -1326,7 +1735,6 @@ def test_canonical_kimi_dcp_profile_queries_measured_points(kimi_fpm_profile):
 def test_session_cache_preserves_fpm_identity(kimi_fpm_profile):
     from dataclasses import replace
 
-    from aisim.sdk.inference_session import InferenceSession
     from aisim_core.sdk.config import RuntimeConfig
     from aisim_core.sdk.errors import PerfDataNotAvailableError
     from aisim_core.sdk.rust_engine_step import _engine_handle_cache_clear
@@ -1348,7 +1756,7 @@ def test_session_cache_preserves_fpm_identity(kimi_fpm_profile):
 
     def prefill(model_config):
         model = models.get_model(kimi_fpm_profile.model, model_config, BACKEND)
-        return InferenceSession(model, database, get_backend(BACKEND)).run_static_latency_only(runtime, "static_ctx")
+        return get_backend(BACKEND).run_static_latency_only(model, database, runtime, "static_ctx")
 
     _engine_handle_cache_clear()
     try:
@@ -1701,7 +2109,7 @@ def schema8_fpm_config(external_fpm_config, tmp_path, request):
 
 @pytest.fixture
 def schema8_fpm_database(schema8_fpm_config):
-    from aisim.sdk.perf_database import get_systems_paths, set_systems_paths
+    from aisim_core.sdk.perf_database import get_systems_paths, set_systems_paths
 
     config, systems_root = schema8_fpm_config
     # SDK and legacy CLI sessions discover the same pair through PerfDatabase.
@@ -1725,11 +2133,9 @@ def schema8_fpm_database(schema8_fpm_config):
     ids=["powered", "unpowered-prefill", "unpowered-decode"],
 )
 def test_schema8_fpm_static_summary_energy(schema8_fpm_database, context_energy, generation_energy):
-    from aisim.sdk.inference_session import InferenceSession
-
     model = models.get_model("Qwen/Qwen3-0.6B", _model_config(forward_model="fpm"), BACKEND)
-    summary = InferenceSession(model, schema8_fpm_database, get_backend(BACKEND)).run_static(
-        sdk_config.RuntimeConfig(batch_size=1, isl=512, osl=2), mode="static"
+    summary = get_backend(BACKEND).run_static(
+        model, schema8_fpm_database, sdk_config.RuntimeConfig(batch_size=1, isl=512, osl=2), "static"
     )
     # Synthetic 22/6 ms anchors at 500 W yield 11000/3000 W*ms. Missing
     # selected power keeps the latency and operation key, with zero energy.
@@ -1762,32 +2168,15 @@ def test_schema8_fpm_static_summary_energy(schema8_fpm_database, context_energy,
     ids=["powered", "unpowered-prefill", "unpowered-decode", "sufficient-coverage"],
 )
 def test_schema8_fpm_sdk_agg_power(schema8_fpm_database, osl, energy_wms, coverage):
-    from aisim.sdk.inference_session import InferenceSession
-    from aisim.sdk.task_v2 import Task
-
     model = models.get_model("Qwen/Qwen3-0.6B", _model_config(forward_model="fpm"), BACKEND)
-    summary = InferenceSession(model, schema8_fpm_database, get_backend(BACKEND)).run_agg(
-        sdk_config.RuntimeConfig(batch_size=1, isl=512, osl=osl), ctx_tokens=512
+    summary = get_backend(BACKEND).run_agg(
+        model, schema8_fpm_database, sdk_config.RuntimeConfig(batch_size=1, isl=512, osl=osl), ctx_tokens=512
     )
     # The 22 ms prefill and (osl - 1) 6 ms decode passes cost 500 W
     # where powered. The constant-latency fixture has no marginal decode time.
     expected = energy_wms / (22 + (osl - 1) * 6) if coverage >= 0.9 else None
     assert summary.get_result_dict()["power_w"] == (expected if expected is None else pytest.approx(expected))
     assert summary.get_power_data_coverage() == pytest.approx(coverage)
-    task = Task(
-        model_path=model.model_path,
-        system_name=SYSTEM,
-        backend_name=BACKEND,
-        backend_version=VERSION,
-        forward_model="fpm",
-        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
-        kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
-        isl=512,
-        osl=osl,
-    )
-    result = task.run_single_agg(tp=1, batch_size=1, ctx_tokens=512)
-    assert result["power_w"] == (expected if expected is None else pytest.approx(expected))
-    assert result["power_coverage"] == pytest.approx(coverage)
 
 
 @pytest.mark.parametrize(
@@ -1800,11 +2189,6 @@ def test_schema8_fpm_sdk_agg_power(schema8_fpm_database, osl, energy_wms, covera
         ("prefill", "agg", 2, None, 6 / 28),
         ("decode", "agg", 2, None, 22 / 28),
         (None, "agg", 64, 500.0, 1.0),
-        (None, "disagg", 2, 500.0, 1.0),
-        # Legacy disagg scales prefill by 1.1 and decode by 1.08 before
-        # weighting coverage. The correction scales energy with latency.
-        ("prefill", "disagg", 2, None, (6 * 1.08) / (22 * 1.1 + 6 * 1.08)),
-        ("decode", "disagg", 2, None, (22 * 1.1) / (22 * 1.1 + 6 * 1.08)),
     ],
     indirect=["schema8_fpm_config"],
     ids=[
@@ -1815,43 +2199,33 @@ def test_schema8_fpm_sdk_agg_power(schema8_fpm_database, osl, energy_wms, covera
         "agg-unpowered-prefill",
         "agg-unpowered-decode",
         "agg-sufficient-coverage",
-        "disagg-powered",
-        "disagg-unpowered-prefill",
-        "disagg-unpowered-decode",
     ],
 )
 def test_schema8_fpm_legacy_estimate_power(schema8_fpm_database, mode, osl, power_w, coverage):
-    from aisim.legacy_cli.api import cli_estimate
+    from .estimate_support import core_worker
 
-    result = cli_estimate(
-        model_path="Qwen/Qwen3-0.6B",
-        system_name=SYSTEM,
-        backend_name=BACKEND,
-        backend_version=VERSION,
+    # The worker is configured by name, so the pair is found through the systems roots of the fixture.
+    model, database, backend = core_worker(
+        "Qwen/Qwen3-0.6B",
+        SYSTEM,
+        BACKEND,
+        VERSION,
         forward_model="fpm",
         gemm_quant_mode="bfloat16",
         kvcache_quant_mode="bfloat16",
-        isl=512,
-        osl=osl,
-        batch_size=1,
-        mode=mode,
-        prefill_batch_size=1,
-        prefill_num_workers=1,
-        decode_batch_size=1,
-        decode_num_workers=1,
     )
-    assert result.mode == mode
-    assert result.power_coverage == pytest.approx(coverage)
-    assert result.raw["power_coverage"] == pytest.approx(coverage)
-    assert result.get()["power_coverage"] == pytest.approx(coverage)
-    if power_w is None:
-        assert result.power_w is None
-        assert result.raw["power_w"] is None
-        assert result.get()["power_w"] is None
+    runtime = sdk_config.RuntimeConfig(batch_size=1, isl=512, osl=osl)
+    if mode == "static":
+        summary = backend.run_static(model, database, runtime, mode)
     else:
-        assert result.power_w == pytest.approx(power_w)
-        assert result.raw["power_w"] == pytest.approx(power_w)
-        assert result.get()["power_w"] == pytest.approx(power_w)
+        summary = backend.run_agg(model, database, runtime, ctx_tokens=512)
+    assert summary.get_power_data_coverage() == pytest.approx(coverage)
+    assert bool(summary.has_sufficient_power_data()) is (power_w is not None)
+    published = summary.get_result_dict()["power_w"]
+    if power_w is None:
+        assert published is None
+    else:
+        assert published == pytest.approx(power_w)
 
 
 def test_powered_fpm_pair_publishes_replay_and_prediction_power(schema8_fpm_config, tmp_path, capsys):
@@ -2147,27 +2521,20 @@ def _qwen_fpm(**overrides):
 
 
 def _run_static(model, database, mode="static", **runtime):
-    from aisim.sdk.config import RuntimeConfig
-    from aisim.sdk.inference_session import InferenceSession
+    from aisim_core.sdk.config import RuntimeConfig
 
     rc = RuntimeConfig(**{"batch_size": 2, "beam_width": 1, "isl": 512, "osl": 2, **runtime})
-    return InferenceSession(model, database, get_backend(BACKEND)).run_static(runtime_config=rc, mode=mode)
+    return get_backend(BACKEND).run_static(model, database, rc, mode)
 
 
-def _run_disagg(database, model_config):
-    from aisim.sdk.config import RuntimeConfig
-    from aisim.sdk.inference_session import DisaggInferenceSession
-
-    backend = get_backend(BACKEND)
-    return DisaggInferenceSession(database, backend, database, backend).run_disagg(
-        "Qwen/Qwen3-0.6B",
-        RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=2),
-        model_config(),
-        2,
-        1,
-        model_config(),
-        2,
-        1,
+def _run_disagg_workers(database, model_config, *, osl=2):
+    """The two workers of one disaggregated point: the prefill and the decode static estimates."""
+    model_path = "Qwen/Qwen3-0.6B"
+    prefill = models.get_model(model_path, model_config(), BACKEND, database=database)
+    decode = models.get_model(model_path, model_config(), BACKEND, database=database)
+    return (
+        _run_static(prefill, database, "static_ctx", osl=osl),
+        _run_static(decode, database, "static_gen", osl=osl),
     )
 
 
@@ -2175,8 +2542,6 @@ class TestFPMPowerPublication:
     """Public SDK watts for FPM models are published only where V1 supports them."""
 
     def test_aggregate_cache_separates_op_level_and_fpm_models(self, fpm_power_root):
-        from aisim.sdk.predict import predict_agg_worker
-
         fpm_model = _qwen_fpm()
         op_model = models.get_model("Qwen/Qwen3-0.6B", _model_config(), BACKEND)
         database = fpm_power_root(fpm_model, _full_power, rows=_agg_rows(fpm_model))
@@ -2184,9 +2549,7 @@ class TestFPMPowerPublication:
         runtime = sdk_config.RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=512)
 
         def run(model):
-            return predict_agg_worker(
-                model=model, backend=backend, database=database, runtime_config=runtime, ctx_tokens=512
-            )
+            return backend.run_agg(model, database, runtime, ctx_tokens=512)
 
         op_summary = run(op_model)
         assert op_summary.get_result_dict()["power_w"] > 0
@@ -2206,42 +2569,46 @@ class TestFPMPowerPublication:
             model, None, rows=_agg_rows(model) if mode == "agg" else None, schema_version=schema_version
         )
         if mode == "agg":
-            from aisim.sdk.config import RuntimeConfig
-            from aisim.sdk.inference_session import InferenceSession
+            from aisim_core.sdk.config import RuntimeConfig
 
-            summary = InferenceSession(model, database, get_backend(BACKEND)).run_agg(
-                RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=512), ctx_tokens=512
+            summary = get_backend(BACKEND).run_agg(
+                model, database, RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=512), ctx_tokens=512
             )
             assert summary.get_result_dict()["power_w"] is None
             groups = summary.get_aggregate_energy_breakdown().values()
             assert sum(group.latency_ms for group in groups) > 0.0
             assert sum(group.energy_wms for group in groups) == 0.0
+            summaries = [summary]
         elif mode == "static":
-            summary = _run_static(model, database)
+            summaries = [_run_static(model, database)]
         else:
-            summary = _run_disagg(database, lambda: _model_config(forward_model="fpm"))
-        assert summary.get_summary_df()["power_w"].iloc[0] is None
-        assert summary.get_e2e_power_avg() is None
-        if mode != "agg":
-            assert summary.get_context_power_avg() is None
-            assert summary.get_generation_power_avg() is None
-        assert summary.get_power_data_coverage() == 0.0
+            # Each worker of a disaggregated point migrates like a static run.
+            summaries = _run_disagg_workers(database, lambda: _model_config(forward_model="fpm"))
+        for summary in summaries:
+            assert summary.get_summary_df()["power_w"].iloc[0] is None
+            assert summary.get_e2e_power_avg() is None
+            if mode != "agg":
+                assert summary.get_context_power_avg() is None
+                assert summary.get_generation_power_avg() is None
+            assert summary.get_power_data_coverage() == 0.0
 
     @pytest.mark.parametrize("mode", ["agg", "disagg"])
     def test_op_level_e2e_accessor_migration(self, fpm_power_root, mode):
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import InferenceSession
+        from aisim_core.sdk.config import RuntimeConfig
 
         database = fpm_power_root(_qwen_fpm(), _full_power)
         if mode == "agg":
             model = models.get_model("Qwen/Qwen3-0.6B", _model_config(), BACKEND)
-            summary = InferenceSession(model, database, get_backend(BACKEND)).run_agg(
-                RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=2), ctx_tokens=512
-            )
+            summaries = [
+                get_backend(BACKEND).run_agg(
+                    model, database, RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=2), ctx_tokens=512
+                )
+            ]
         else:
-            summary = _run_disagg(database, _model_config)
-        assert summary.get_e2e_power_avg() > 0.0
-        assert summary.get_e2e_power_avg() == pytest.approx(summary.get_summary_df()["power_w"].iloc[0], abs=1e-3)
+            summaries = _run_disagg_workers(database, _model_config)
+        for summary in summaries:
+            assert summary.get_e2e_power_avg() > 0.0
+            assert summary.get_e2e_power_avg() == pytest.approx(summary.get_summary_df()["power_w"].iloc[0], abs=1e-3)
 
     def test_fully_powered_static_run_keeps_numeric_watts(self, fpm_power_root):
         model = _qwen_fpm()
@@ -2291,27 +2658,22 @@ class TestFPMPowerPublication:
         assert summary.get_context_power_avg() is not None
         assert summary.get_generation_power_avg() is not None
 
-    def test_disagg_power_is_none_when_either_worker_is_withheld(self, fpm_power_root):
+    def test_disagg_workers_withhold_power_independently(self, fpm_power_root):
         model = _qwen_fpm()
 
         def plain():
             return _model_config(forward_model="fpm")
 
-        powered = _run_disagg(fpm_power_root(model, _full_power), plain)
-        # Disagg TTFT carries the autoscale correction; decode is one 6 ms step.
-        ttft = powered.get_summary_df()["ttft"].iloc[0]
-        expected = (ttft * 300.0 + 6.0 * 450.0) / (ttft + 6.0)
-        assert powered.get_summary_df()["power_w"].iloc[0] == pytest.approx(expected, abs=1e-3)
-        assert powered.get_e2e_power_avg() == powered.get_summary_df()["power_w"].iloc[0]
-        assert powered.get_context_power_avg() == pytest.approx(300.0)
-        assert powered.get_generation_power_avg() == pytest.approx(450.0)
+        prefill, decode = _run_disagg_workers(fpm_power_root(model, _full_power), plain)
+        assert prefill.get_context_power_avg() == pytest.approx(300.0)
+        assert decode.get_generation_power_avg() == pytest.approx(450.0)
         # Unpowered decode rows withhold the decode worker only.
-        withheld = _run_disagg(fpm_power_root(model, _unpowered_decode), plain)
-        assert withheld.get_summary_df()["power_w"].iloc[0] is None
-        assert withheld.get_e2e_power_avg() is None
-        assert withheld.get_context_power_avg() == pytest.approx(300.0)
-        assert withheld.get_generation_power_avg() is None
-        assert withheld.get_summary_df()["ttft"].iloc[0] == powered.get_summary_df()["ttft"].iloc[0]
+        withheld_prefill, withheld_decode = _run_disagg_workers(fpm_power_root(model, _unpowered_decode), plain)
+        assert withheld_decode.get_summary_df()["power_w"].iloc[0] is None
+        assert withheld_decode.get_e2e_power_avg() is None
+        assert withheld_prefill.get_context_power_avg() == pytest.approx(300.0)
+        assert withheld_decode.get_generation_power_avg() is None
+        assert withheld_prefill.get_summary_df()["ttft"].iloc[0] == prefill.get_summary_df()["ttft"].iloc[0]
 
     @pytest.mark.parametrize("mode", ["static", "disagg"])
     def test_draft_scheme_withholds_every_power_output(self, fpm_power_root, mode):
@@ -2332,19 +2694,20 @@ class TestFPMPowerPublication:
         rows[1]["batch_size"] = 8
         database = fpm_power_root(model, _full_power, rows=rows)
         if mode == "static":
-            summary = _run_static(model, database)
-            _assert_power_withheld(summary)
+            prefill = decode = _run_static(model, database)
+            _assert_power_withheld(prefill)
         else:
             with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
-                summary = _run_disagg(database, draft_config)
-            assert summary.get_summary_df()["power_w"].iloc[0] is None
-            assert summary.get_e2e_power_avg() is None
-            assert summary.get_context_power_avg() is None
-            assert summary.get_generation_power_avg() is None
+                prefill, decode = _run_disagg_workers(database, draft_config)
+            for summary in (prefill, decode):
+                assert summary.get_summary_df()["power_w"].iloc[0] is None
+                assert summary.get_e2e_power_avg() is None
+                assert summary.get_context_power_avg() is None
+                assert summary.get_generation_power_avg() is None
         # Coverage passes 0.9, so the draft-scheme rule alone withholds the
         # watts; op-level draft energy survives next to the FPM target energy.
-        assert summary.has_sufficient_power_data()
-        energy = {**summary.get_context_energy_wms_dict(), **summary.get_generation_energy_wms_dict()}
+        assert prefill.has_sufficient_power_data() and decode.has_sufficient_power_data()
+        energy = {**prefill.get_context_energy_wms_dict(), **decode.get_generation_energy_wms_dict()}
         assert any(name.startswith("draft_") and value > 0 for name, value in energy.items())
         assert energy["fpm_forward_prefill"] == pytest.approx(40.0 * 300.0)
         assert energy["fpm_forward_decode"] == pytest.approx(6.0 * 450.0)
@@ -2366,16 +2729,14 @@ class TestFPMPowerPublication:
         assert summary.get_power_data_coverage() > 0.9
 
     def test_aggregate_run_gates_watts_on_coverage(self, fpm_power_root):
-        from aisim.legacy_cli.estimate_detail_report import _format_aggregate_energy_section
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import InferenceSession
+        from aisim_core.sdk.config import RuntimeConfig
 
         model = _qwen_fpm()
 
         def run(power_w, osl):
             database = fpm_power_root(model, power_w, rows=_agg_rows(model))
             rc = RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=osl)
-            return InferenceSession(model, database, get_backend(BACKEND)).run_agg(rc, ctx_tokens=512)
+            return get_backend(BACKEND).run_agg(model, database, rc, ctx_tokens=512)
 
         # With both input queries powered, mixed and pure decode steps
         # contribute energy. Published watts use all active latency.
@@ -2387,10 +2748,11 @@ class TestFPMPowerPublication:
         assert expected > 0
         assert result["power_w"] == pytest.approx(expected)
         assert summary.get_e2e_power_avg() == pytest.approx(expected)
-        # Both groups have measured energy.
-        detail = "\n".join(_format_aggregate_energy_section(summary, bar_width=20, top_n=3))
-        assert "Decode-only steps energy" in detail and "coverage = 100.0%" in detail
-        assert "Mixed steps energy" in detail and "avg P = unavailable" not in detail
+        # Both groups have measured energy, over all of their latency.
+        for name in ("mix_step", "genonly_step"):
+            group = summary.get_aggregate_energy_breakdown()[name]
+            assert group.latency_ms > 0 and group.energy_wms > 0
+            assert group.covered_latency_ms == pytest.approx(group.latency_ms)
         latency_only = run(None, osl=512).get_result_dict()
         assert (result["ttft"], result["tpot"]) == (latency_only["ttft"], latency_only["tpot"])
 
@@ -2402,8 +2764,7 @@ class TestFPMPowerPublication:
         assert short.get_power_data_coverage() > 0.0
 
     def test_chunked_aggregate_counts_only_powered_prefill_chunks(self, fpm_power_root):
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import InferenceSession
+        from aisim_core.sdk.config import RuntimeConfig
         from aisim_core.sdk.step_estimate import MixedStepInput
 
         model = _qwen_fpm()
@@ -2420,104 +2781,26 @@ class TestFPMPowerPublication:
 
         database = fpm_power_root(model, power, rows=rows)
         runtime = RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=2)
-        session = InferenceSession(model, database, get_backend(BACKEND))
-        step = session.run_mixed(runtime, MixedStepInput(256, 1))
+        backend = get_backend(BACKEND)
+        step = backend.run_mixed(model, database, runtime, MixedStepInput(256, 1))
         assert step.latency_ms == pytest.approx(10.5)
         assert step.energy_wms == pytest.approx(2500.0)
         assert step.covered_latency_ms == pytest.approx(5.0)
 
-        summary = session.run_agg(runtime, ctx_tokens=256)
+        summary = backend.run_agg(model, database, runtime, ctx_tokens=256)
         assert summary.get_power_data_coverage() == pytest.approx(5.0 / 10.5)
         assert summary.get_result_dict()["power_w"] is None
 
-    @pytest.mark.parametrize("forward_model", ["fpm", "op_level"])
-    def test_epd_disagg_estimate_withholds_watts(self, fpm_power_root, cli_parser, monkeypatch, capfd, forward_model):
-        import aisim.legacy_cli.main as cli_main
-        from aisim.sdk.task_v2 import Task
-
+    def test_epd_language_worker_withholds_watts(self, fpm_power_root):
+        # Decision P3: an EPD row would mix op-level encoder watts with FPM
+        # watts, so a language worker publishes none, although its true
+        # coverage passes the 0.9 gate. It keeps its FPM energy internally.
         database, model = _epd_database(fpm_power_root)
-        monkeypatch.setattr(Task, "_load_database", lambda self, *_args: database)
-        monkeypatch.setattr(cli_main.perf_database, "set_systems_paths", lambda _paths: None)
-        rows = []
-        run_single_disagg = Task.run_single_disagg
-
-        def capture(self, **kwargs):
-            rows.append(run_single_disagg(self, **kwargs))
-            return rows[-1]
-
-        monkeypatch.setattr(Task, "run_single_disagg", capture)
-        args = cli_parser.parse_args(
-            ["estimate", "--model-path", _EPD_MODEL, "--system", SYSTEM, "--backend", BACKEND]
-            + ["--backend-version", _POWER_VERSION, "--forward-model", forward_model, "--estimate-mode", "disagg"]
-            + ["--enable-epd", "--image-height", "448", "--image-width", "448", "--isl", "512", "--osl", "2"]
-            + ["--prefill-batch-size", "2", "--decode-batch-size", "2", "--encoder-tp", "1"]
-            + ["--prefill-num-workers", "1", "--decode-num-workers", "1"]
-        )
-        cli_main.main(args)
-        (row,) = rows
-        assert row["encoder_latency"] > 0
-        if forward_model == "op_level":
-            # Scope guard: the SDK row keeps op-level EPD's raw blended watts
-            # (the CLI's 0.9 gate alone decides what it prints).
-            assert row["power_w"] > 0
-            return
-        # Decision P3: the row would mix op-level encoder watts with FPM
-        # watts, so it publishes none, although its true coverage (kept on
-        # the row) passes the CLI's 0.9 gate.
-        assert row["power_w"] is None
-        assert row["power_coverage"] > 0.9
-        assert "power_w          unavailable" in capfd.readouterr().out
-        # Each language worker keeps its FPM energy and coverage internally.
         summary = _run_static(model, database, **_EPD_IMAGE)
         _assert_power_withheld(summary)
         assert summary.has_sufficient_power_data()
         assert summary.get_context_energy_wms_dict()["fpm_forward_prefill"] == pytest.approx(40.0 * 300.0)
         assert summary.get_generation_energy_wms_dict()["fpm_forward_decode"] == pytest.approx(6.0 * 450.0)
-
-    @pytest.mark.parametrize("full_encoder_coverage", [False, True], ids=["encoder_as_measured", "encoder_covered"])
-    def test_epd_disagg_sweep_withholds_watts(self, fpm_power_root, monkeypatch, full_encoder_coverage):
-        from aisim.sdk import sweep
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.sweep import sweep_disagg
-        from aisim_core.sdk.backends.base_backend import BaseBackend
-
-        if full_encoder_coverage:
-            # Sweep rows carry no coverage field: the overlay blends the
-            # encoder watts only for a fully covered encoder (and writes the
-            # 0.0 sentinel otherwise), so pin both branches.
-            candidates = sweep._get_encoder_worker_candidates
-            monkeypatch.setattr(
-                sweep,
-                "_get_encoder_worker_candidates",
-                lambda **kwargs: [dict(worker, power_coverage=1.0) for worker in candidates(**kwargs)],
-            )
-        database, _model = _epd_database(fpm_power_root)
-        runtime = RuntimeConfig(isl=512, osl=2, ttft=1e6, tpot=1e6, **_EPD_IMAGE)
-        parallel = [(1, 1, 1, 1, 1, 1)]
-        rows = sweep_disagg(
-            model_path=_EPD_MODEL,
-            runtime_config=runtime,
-            prefill_database=database,
-            prefill_backend_name=BACKEND,
-            prefill_model_config=_model_config(forward_model="fpm"),
-            prefill_parallel_config_list=parallel,
-            prefill_latency_correction=1.0,
-            decode_database=database,
-            decode_backend_name=BACKEND,
-            decode_model_config=_model_config(forward_model="fpm"),
-            decode_parallel_config_list=parallel,
-            decode_latency_correction=1.0,
-            prefill_max_num_tokens=2 * BaseBackend.effective_prefill_isl(_EPD_MODEL, runtime),
-            decode_max_num_tokens=2,
-            prefill_num_worker_list=[1],
-            decode_num_worker_list=[1],
-            enable_epd=True,
-            encoder_tp_list=[1],
-            encoder_batch_list=[1],
-        )
-        assert len(rows) > 0
-        assert (rows["(e)workers"] > 0).all()
-        assert rows["power_w"].isna().all()
 
 
 _EPD_MODEL = "Qwen/Qwen3-VL-2B-Instruct"
@@ -2526,8 +2809,8 @@ _EPD_IMAGE = {"image_height": 448, "image_width": 448, "num_images_per_request":
 
 def _epd_database(fpm_power_root):
     """A v8 pair (300 W prefill, 450 W decode) over the EPD language-only identity."""
-    from aisim.sdk.config import RuntimeConfig
     from aisim_core.sdk.backends.base_backend import BaseBackend
+    from aisim_core.sdk.config import RuntimeConfig
 
     model = models.get_model(_EPD_MODEL, _model_config(forward_model="fpm", language_only=True), BACKEND)
     assert not model.encoder_ops
@@ -2619,45 +2902,33 @@ class TestFPMStaticPowerCoverage:
         assert (summary.get_result_dict()["power_w"] is None) is (watts is None)
 
     def test_static_coverage_includes_the_unpowered_decode_share(self, fpm_power_root):
-        from aisim.legacy_cli.api import _apply_power_coverage_gate
-
         steps = [(513, 6.0, None), (545, 6.0, 450.0)]
         summary = self._run(fpm_power_root, steps, osl=65, mode="static")
         # 40 ms powered prefill, 192 ms unpowered and 192 ms powered decode.
         assert summary.get_power_data_coverage() == pytest.approx((40.0 + 192.0) / (40.0 + 384.0))
         _assert_power_withheld(summary)
-        assert _apply_power_coverage_gate(summary, summary.get_result_dict())["power_w"] is None
+        assert not summary.has_sufficient_power_data()
 
-    def test_disagg_coverage_includes_the_unpowered_decode_share(self, fpm_power_root):
-        from aisim.legacy_cli.api import _apply_power_coverage_gate
-        from aisim.sdk.config import RuntimeConfig
-        from aisim.sdk.inference_session import DisaggInferenceSession
-
+    def test_disagg_workers_keep_the_unpowered_decode_share(self, fpm_power_root):
         model = _qwen_fpm()
         rows, watts = _trajectory_rows(model, [(513, 6.0, None), (545, 6.0, 450.0)])
         database = fpm_power_root(
             model, lambda row: watts[row["workload_kind"], row["total_kv_read_tokens"]], rows=rows
         )
-        backend = get_backend(BACKEND)
-        disagg = DisaggInferenceSession(database, backend, database, backend).run_disagg(
-            "Qwen/Qwen3-0.6B",
-            RuntimeConfig(batch_size=2, beam_width=1, isl=512, osl=65),
-            _model_config(forward_model="fpm"),
-            2,
-            1,
-            _model_config(forward_model="fpm"),
-            2,
-            1,
+        prefill_summary, decode_summary = _run_disagg_workers(
+            database, lambda: _model_config(forward_model="fpm"), osl=65
         )
-        assert disagg.get_summary_df()["power_w"].iloc[0] is None
-        assert disagg.get_context_power_avg() == pytest.approx(300.0)
-        assert disagg.get_generation_power_avg() is None
-        # The combined summary keeps the decode worker's per-query coverage:
-        # the whole (corrected) prefill and half of the decode trajectory.
-        prefill = disagg.get_context_latency_dict()["fpm_forward_prefill"]
-        decode = disagg.get_generation_latency_dict()["fpm_forward_decode"]
-        assert disagg.get_power_data_coverage() == pytest.approx((prefill + decode / 2) / (prefill + decode))
-        assert _apply_power_coverage_gate(disagg, disagg.get_result_dict())["power_w"] is None
+        assert decode_summary.get_summary_df()["power_w"].iloc[0] is None
+        assert prefill_summary.get_context_power_avg() == pytest.approx(300.0)
+        assert decode_summary.get_generation_power_avg() is None
+        # The decode worker keeps its per-query coverage: with the whole
+        # prefill, half of the decode trajectory has power.
+        prefill = prefill_summary.get_context_latency_dict()["fpm_forward_prefill"]
+        decode = decode_summary.get_generation_latency_dict()["fpm_forward_decode"]
+        covered = prefill_summary.get_context_covered_latency_ms() + decode_summary.get_generation_covered_latency_ms()
+        assert covered / (prefill + decode) == pytest.approx((prefill + decode / 2) / (prefill + decode))
+        assert decode_summary.get_result_dict()["power_w"] is None
+        assert not decode_summary.has_sufficient_power_data()
 
 
 def _agg_rows(model) -> list[dict]:

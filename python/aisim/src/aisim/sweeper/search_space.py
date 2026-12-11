@@ -17,12 +17,16 @@ runner are dropped from the backend knob.
 
 from __future__ import annotations
 
+import math
 import warnings
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from functools import cache
 from heapq import merge
 from typing import Any
 
+from aisim.config.engine import PREFILL_INTERVAL_FIELDS
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 
 from .afd_parallel import (
@@ -36,6 +40,7 @@ from .afd_parallel import (
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SmartSearchConfig
 from .kv_estimate import NoPerfDatabase, resolve_backend_version
 from .model_hw import (
+    FixedCapacityResolver,
     NoViableParallelConfig,
     _profile_parallel_configs,
     parallel_configs_for,
@@ -71,6 +76,39 @@ _ROLE_OPTIONAL_ENGINE = ("block_size", "gpu_memory_utilization", "chunked_prefil
 
 
 @dataclass(frozen=True)
+class IntegerRangeUnion:
+    """Sorted disjoint intervals of feasible integer settings, stored without expanding them."""
+
+    intervals: tuple[range, ...]
+
+    def __len__(self) -> int:
+        return sum(len(interval) for interval in self.intervals)
+
+    def __getitem__(self, index: int) -> int:
+        if index < 0:
+            index += len(self)
+        for interval in self.intervals:
+            if 0 <= index < len(interval):
+                return interval[index]
+            index -= len(interval)
+        raise IndexError(index)
+
+    def index_at_fraction(self, fraction: float, logarithmic: bool) -> int:
+        if not logarithmic:
+            return min(int(fraction * len(self)), len(self) - 1)
+        # Each integer n occupies [n, n + 1) on the log axis; gaps occupy no mass.
+        weights = [math.log1p(len(interval) / interval.start) for interval in self.intervals]
+        position = fraction * sum(weights)
+        index = 0
+        for interval, weight in zip(self.intervals, weights, strict=True):
+            if position < weight:
+                return index + min(len(interval) - 1, int(interval.start * math.expm1(position)))
+            position -= weight
+            index += len(interval)
+        return index - 1
+
+
+@dataclass(frozen=True)
 class ConditionalDimensionSpace:
     """Namespaced selector and its conditionally active child dimensions."""
 
@@ -99,7 +137,7 @@ class BranchSpace:
     # Continuous workload dimensions. Currently only Pareto ``kv_load_ratio`` uses
     # this; list-valued component knobs remain discrete choices above.
     float_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
-    integer_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
+    integer_ranges: dict[str, tuple[int, int] | IntegerRangeUnion] = field(default_factory=dict)
     log_float_ranges: frozenset[str] = frozenset()
     log_integer_ranges: frozenset[str] = frozenset()
     log_discrete_choices: frozenset[str] = frozenset()
@@ -108,8 +146,17 @@ class BranchSpace:
     parallel_independent_log_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
     parallel_custom_choices: dict[str, tuple[ReplicaParallelConfig, ...]] = field(default_factory=dict)
     conditional_dimensions: tuple[ConditionalDimensionSpace, ...] = ()
+    # Each set of FPM topologies has one joint scheduler envelope.
+    scheduler_domains: tuple[tuple[tuple[_ParallelConfig, ...], dict[str, range | tuple]], ...] = ()
     domain_provenance: dict[str, Any] = field(default_factory=dict)
     prefer_smallest: bool = False
+    prefill_interval_choices: dict[str, list[int]] = field(default_factory=dict)
+
+    @property
+    def parallel_pinned(self) -> bool:
+        return len(self.parallel_configs) == 1 and not (
+            self.parallel_independent_choices or self.parallel_independent_log_ranges
+        )
 
 
 def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
@@ -131,6 +178,39 @@ def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
         **role_values("prefill_", config.prefill),
         **role_values("decode_", config.decode),
     }
+
+
+def prefill_interval_arms(branch: BranchSpace) -> Iterator[tuple[tuple[str, int | None], BranchSpace]]:
+    """Visit each requested interval on its eligible topologies and keep DP1 in its own study."""
+    for backend in branch.knob_choices["backend"]:
+        interval = PREFILL_INTERVAL_FIELDS.get(backend)
+        groups = {}
+        for config in branch.parallel_configs:
+            if backend in branch.supported_backends[config]:
+                active = interval if config.shape.dp > 1 and interval in branch.prefill_interval_choices else None
+                groups.setdefault(active, []).append(config)
+        for active, configs in groups.items():
+            choices = {**branch.knob_choices, "backend": [backend]}
+            # Independent parallelism samples these leaves before matching a topology.
+            leaves = [_parallel_leaf_values(cfg) for cfg in configs] if branch.parallel_independent_choices else []
+            domains = {
+                name: tuple(sorted({leaf[name] for leaf in leaves})) for name in branch.parallel_independent_choices
+            }
+            bounds = {name: (min(domains[name]), max(domains[name])) for name in branch.parallel_independent_log_ranges}
+            arm = replace(
+                branch,
+                parallel_configs=tuple(configs),
+                supported_backends={config: frozenset({backend}) for config in configs},
+                knob_choices=choices,
+                parallel_independent_choices=domains,
+                parallel_independent_log_ranges=bounds,
+                prefill_interval_choices={},
+            )
+            if active is None:
+                yield (backend, None), arm
+            else:
+                for value in branch.prefill_interval_choices[active]:
+                    yield (backend, value), replace(arm, knob_choices={**choices, active: [value]})
 
 
 def matches_parallel_domains(config: _ParallelConfig, choices, log_ranges) -> bool:
@@ -171,7 +251,7 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
             search_space.model_name,
             search_space.hardware_sku_for(role),
             backend=backend,
-            **_estimator_root_kwargs(search_space, role),
+            **_estimator_root_kwargs(search_space, role, backend),
         )
         shapes = [
             shape
@@ -236,13 +316,58 @@ def _parse_parallel_entry(entry: dict[str, Any], deployment_mode: str):
     )
 
 
-def _fpm_parallel_configs(search_space, deployment_mode: str):
+def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_grouped_role=None):
     """Apply declared topology domains before grouped compatibility or resource checks."""
+    from aisim.config.engine import GroupedTransferEvidenceError, GroupedTransferUnsupported, KvTransferConfig
     from aisim.fpm_profile import load_fpm_profile
 
     profile = load_fpm_profile(search_space.fpm_profile)
+    raw_pinned = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
+    custom = search_space.parallel_custom_configs_by_mode.get(deployment_mode, {})
+    domains = search_space.parallel_independent_by_mode.get(deployment_mode, {})
+    bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
+    role_choices = {role: {_replica_from_dict(entry) for entry in entries} for role, entries in custom.items()}
+    mixed_modes = len(set(search_space.deployment_mode)) > 1
+    skip_transfer_errors = ()
+    if not (raw_pinned or custom):
+        if mixed_modes:
+            skip_transfer_errors = (GroupedTransferUnsupported,)
+        elif not (search_space.prefill_enable_prefix_caching or search_space.decode_enable_prefix_caching):
+            skip_transfer_errors = (GroupedTransferEvidenceError,)
+
+    def replica_counts(role, shape, maximum, pinned):
+        prefix = "" if role == "agg" else f"{role}_"
+        role_domains = {k.removeprefix(prefix): v for k, v in domains.items() if k.startswith(prefix)}
+        role_bounds = {k.removeprefix(prefix): v for k, v in bounds.items() if k.startswith(prefix)}
+        counts = role_domains.pop("replicas", None)
+        if "replicas" in role_bounds:
+            # The search compiler stores a placeholder choice alongside a log range.
+            counts = None
+        lower, upper = role_bounds.pop("replicas", (1, maximum))
+        if not matches_parallel_domains(ReplicaParallelConfig(shape, 1), role_domains, role_bounds):
+            return ()
+        lower, upper = max(1, lower), min(maximum, upper)
+        if pinned is not None:
+            allowed = (
+                lower <= pinned <= upper
+                and (counts is None or pinned in counts)
+                and (role not in role_choices or ReplicaParallelConfig(shape, pinned) in role_choices[role])
+            )
+            return (pinned,) if allowed else ()
+        if role in role_choices:
+            choices = {r.replicas for r in role_choices[role] if r.shape == shape}
+            if counts is not None:
+                choices.intersection_update(counts)
+        elif counts is not None:
+            choices = set(counts)
+        else:
+            return range(lower, upper + 1)
+        return sorted(n for n in choices if lower <= n <= upper)
+
     configs = _profile_parallel_configs(
         profile,
+        prefix_caching=(search_space.prefill_enable_prefix_caching, search_space.decode_enable_prefix_caching),
+        max_batched_tokens_for=lambda role: _role_runtime(search_space, "vllm", role)[0],
         hardware_sku=search_space.hardware_sku_for("agg" if deployment_mode == "agg" else "prefill"),
         decode_hardware_sku=(search_space.hardware_sku_for("decode") if deployment_mode == "disagg" else None),
         backend="vllm",
@@ -250,26 +375,28 @@ def _fpm_parallel_configs(search_space, deployment_mode: str):
         gpu_budget=search_space.gpu_budget,
         min_gpu_budget=search_space.min_gpu_budget,
         deployment_mode=deployment_mode,
+        candidate_configs=[_parse_parallel_entry(entry, deployment_mode) for entry in raw_pinned]
+        if raw_pinned
+        else None,
+        require_pinned_pairs=bool(raw_pinned),
+        skip_transfer_errors=skip_transfer_errors,
+        filter_warm_aggregate=(
+            deployment_mode == "agg"
+            and search_space.agg_enable_prefix_caching
+            and mixed_modes
+            and not (raw_pinned or custom)
+        ),
+        validate_grouped_role=validate_grouped_role,
+        # SearchSpace validates every in-domain pair before warm filtering. Its later enumeration reuses that check.
+        validate_transfer=validate_grouped_role is not None,
+        kv_transfer=(
+            KvTransferConfig.model_construct(bytes_per_token=search_space.kv_transfer_bytes_per_token)
+            if search_space.kv_transfer_bytes_per_token is not None
+            else None
+        ),
+        replica_counts=replica_counts if custom or domains or bounds else None,
     )
-    raw_pinned = search_space.parallel_configs_by_mode.get(deployment_mode, search_space.parallel_configs)
-    if raw_pinned:
-        pinned = {_parse_parallel_entry(entry, deployment_mode) for entry in raw_pinned}
-        configs = [config for config in configs if config in pinned]
-    for role, entries in search_space.parallel_custom_configs_by_mode.get(deployment_mode, {}).items():
-        choices = {_replica_from_dict(entry) for entry in entries}
-        configs = [config for config in configs if _parallel_role(config, role) in choices]
-    domains = search_space.parallel_independent_by_mode.get(deployment_mode, {})
-    bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
-    return [
-        config
-        for config in configs
-        if all(
-            bounds[name][0] <= value <= bounds[name][1]
-            if name in bounds
-            else domains.get(name) is None or value in domains[name]
-            for name, value in _parallel_leaf_values(config).items()
-        )
-    ]
+    return configs
 
 
 def branch_knob_choices(search_space, deployment_mode: str) -> dict[str, list[Any]]:
@@ -281,6 +408,8 @@ def branch_knob_choices(search_space, deployment_mode: str) -> dict[str, list[An
         if ("aggregated" if name.startswith("agg_") else name.split("_", 1)[0]) not in search_space.afd_roles
     )
     choices = {name: list(getattr(search_space, name)) for name in names}
+    if search_space.speculation is not None and search_space.speculation.kind == "mtp":
+        choices["mtp_depth"] = list(search_space.speculation.depth.choices)
     if deployment_mode == "agg":
         roles = ("agg",)
     elif deployment_mode == "disagg":
@@ -330,11 +459,25 @@ def _engine_memory_kwargs(search_space):
     }
 
 
-def _estimator_root_kwargs(search_space, role):
+def _estimator_root_kwargs(search_space, role, backend):
     paths = search_space.systems_paths_for(role)
     from .forward_pass_estimator import resolve_systems_paths
 
-    return {"systems_paths": list(resolve_systems_paths(paths))}
+    controls = search_space.role_estimator_controls.get(role, {})
+    dataset_config = {
+        "model": search_space.model_name,
+        "system": search_space.hardware_sku_for(role),
+        "backend": backend,
+        "backend_version": search_space.requested_backend_version(backend),
+        "estimation_mode": controls.get("estimation_mode", search_space.estimation_mode),
+        "estimator_config": controls.get("estimator_config", search_space.estimator_config),
+    }
+    # Dataset selection must honor the shared-layer choice a saved snapshot pins for construction.
+    snapshot = search_space.state_snapshot_role(role)
+    pinned = snapshot.estimator_controls() if snapshot is not None else {}
+    if "enable_shared_layer" in pinned:
+        dataset_config["enable_shared_layer"] = pinned["enable_shared_layer"]
+    return {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
 
 
 def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, float, int | None]:
@@ -383,13 +526,14 @@ def _heterogeneous_disagg_configs(
     backend: str,
     max_seq_len: int | None,
     candidate_configs: list[DisaggParallelConfig] | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[DisaggParallelConfig]:
     """Enumerate each P/D role against its own hardware, then apply the shared budget."""
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
     backend_version = search_space.requested_backend_version(backend)
     if backend_version is None:
         role_versions = {
-            role: resolve_backend_version(hardware, backend, **_estimator_root_kwargs(search_space, role))
+            role: resolve_backend_version(hardware, backend, **_estimator_root_kwargs(search_space, role, backend))
             for role, hardware in role_hardware.items()
         }
         if len(set(role_versions.values())) != 1:
@@ -409,6 +553,7 @@ def _heterogeneous_disagg_configs(
                 gpu_budget=search_space.gpu_budget,
                 deployment_mode="agg",
                 worker_type=role,
+                **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
                 backend_version=backend_version,
                 min_gpu_budget=None,
@@ -420,8 +565,16 @@ def _heterogeneous_disagg_configs(
                     else None
                 ),
                 **_engine_memory_kwargs(search_space),
-                **_estimator_root_kwargs(search_space, role),
-                **({"fpm_profile": search_space.fpm_profile} if search_space.fpm_profile is not None else {}),
+                **_estimator_root_kwargs(search_space, role, backend),
+                **(
+                    {
+                        "fpm_profile": search_space.fpm_profile,
+                        "prefill_enable_prefix_caching": search_space.prefill_enable_prefix_caching,
+                        "decode_enable_prefix_caching": search_space.decode_enable_prefix_caching,
+                    }
+                    if search_space.fpm_profile is not None
+                    else {}
+                ),
                 **(
                     {"candidate_configs": list(dict.fromkeys(getattr(config, role) for config in candidate_configs))}
                     if candidate_configs is not None
@@ -432,15 +585,23 @@ def _heterogeneous_disagg_configs(
             raise type(exc)(f"{role} hardware_sku={hardware!r}: {exc}") from exc
         per_role[role] = configs
 
-    configs = [
-        DisaggParallelConfig(prefill=prefill, decode=decode)
-        for prefill in per_role["prefill"]
-        for decode in per_role["decode"]
-        if prefill.total_gpus + decode.total_gpus <= search_space.gpu_budget
-        and (
-            search_space.min_gpu_budget is None or prefill.total_gpus + decode.total_gpus >= search_space.min_gpu_budget
-        )
-    ]
+    minimum = search_space.min_gpu_budget or 0
+    if candidate_configs is not None:
+        prefill, decode = set(per_role["prefill"]), set(per_role["decode"])
+        configs = [
+            config
+            for config in candidate_configs
+            if config.prefill in prefill
+            and config.decode in decode
+            and minimum <= config.total_gpus <= search_space.gpu_budget
+        ]
+    else:
+        configs = [
+            DisaggParallelConfig(prefill=prefill, decode=decode)
+            for prefill in per_role["prefill"]
+            for decode in per_role["decode"]
+            if minimum <= prefill.total_gpus + decode.total_gpus <= search_space.gpu_budget
+        ]
     if not configs:
         raise NoViableParallelConfig(
             f"heterogeneous P/D roles have no legal pair within gpu_budget={search_space.gpu_budget}"
@@ -448,7 +609,188 @@ def _heterogeneous_disagg_configs(
     return configs
 
 
-def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len, candidate_configs):
+MAX_DISCRETE_SCHEDULER_VALUES = 64
+
+
+def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRangeUnion:
+    """Combine allowed ranges in physical value order, keeping large contiguous spans compact."""
+    merged = []
+    for interval in sorted(set(ranges), key=lambda item: (item.start, item.stop)):
+        if merged and interval.start <= merged[-1].stop:
+            merged[-1] = range(merged[-1].start, max(merged[-1].stop, interval.stop))
+        else:
+            merged.append(interval)
+    if len(merged) == 1:
+        return (merged[0].start, merged[0][-1])
+    return IntegerRangeUnion(tuple(merged))
+
+
+def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
+    """Intersect each selected deployment's measured scheduler settings or declared limits with the search domain."""
+    from aisim.fpm_profile import load_fpm_profile
+
+    if space.fpm_profile is None or not candidates:
+        return [(space, candidates, {})]
+    profile = load_fpm_profile(space.fpm_profile)
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+
+    @cache
+    def limits(role, shape):
+        deployment = profile.select(
+            model=space.model_name,
+            worker_type="aggregated" if role == "agg" else role,
+            system=space.hardware_sku_for(role),
+            backend="vllm",
+            backend_version=space.requested_backend_version("vllm"),
+            tp_size=shape.tp,
+            pp_size=shape.pp,
+            attention_dp_size=shape.dp,
+            moe_tp_size=shape.moe_tp,
+            moe_ep_size=shape.moe_ep,
+        )
+        resources = deployment.resources
+        measured = resources.runtime_memory is not None
+        context = (
+            (None if role == "agg" else getattr(space, f"{role}_context_length"))
+            or max_seq_len
+            or profile.context_length
+        )
+        if measured and context > resources.runtime_memory.max_model_len:
+            return (
+                f"{role} context_length exceeds runtime memory max_model_len={resources.runtime_memory.max_model_len}"
+            )
+        token_limit = resources.max_num_tokens
+        memory_name = f"{role}_gpu_memory_utilization"
+        capacity_fraction = None
+        if not measured and resources.cache_layout == "grouped":
+            memory = getattr(space, memory_name)
+            values = memory if isinstance(memory, list) else [memory]
+            capacity_fraction = (
+                space.engine_float_ranges[memory_name][1]
+                if memory_name in space.engine_float_ranges
+                else max(0.9 if value is None else value for value in values)
+            )
+        if capacity_fraction is not None and any(group.sliding_window is not None for group in resources.cache_groups):
+            # The declared window startup footprint grows monotonically with the prefill chunk.
+            # Limit this shape's scheduler domain before larger choices can discard a viable topology.
+            from .kv_estimate import grouped_request_fits
+
+            name = f"{role}_max_num_batched_tokens"
+            if bounds := space.engine_integer_log_ranges.get(name):
+                options = range(bounds[0], min(bounds[1], token_limit) + 1)
+            else:
+                options = tuple(sorted({n for n in getattr(space, name) if n <= token_limit}))
+            if len(options) > 1:
+                _, batch, _, _ = _role_runtime(space, "vllm", role)
+
+                def exceeds(n):
+                    return not grouped_request_fits(
+                        shape,
+                        model_name=profile.model,
+                        hardware_sku=space.hardware_sku_for(role),
+                        backend="vllm",
+                        backend_version=deployment.backend_version,
+                        fpm_profile=space.fpm_profile,
+                        worker_type=deployment.worker_type or ("aggregated" if role == "agg" else role),
+                        context_length=context,
+                        max_num_tokens=n,
+                        max_batch_size=min(batch, resources.max_batch_size),
+                        memory_fraction=capacity_fraction,
+                        **_estimator_root_kwargs(space, role, "vllm"),
+                        **_engine_memory_kwargs(space),
+                    )
+
+                if exceeds(options[-1]):
+                    count = bisect_left(options, True, key=exceeds)
+                    token_limit = options[count - 1] if count else 0
+
+        scheduler = tuple(
+            (name, range(limit if measured else 1, limit + 1), measured)
+            for name, limit in (
+                (f"{role}_max_num_batched_tokens", token_limit),
+                (f"{role}_max_num_seqs", resources.max_batch_size),
+            )
+        )
+
+        if capacity_fraction is not None:
+            return (*scheduler, (memory_name, capacity_fraction, False))
+        if not measured:
+            return scheduler
+        return (*scheduler, (memory_name, resources.runtime_memory.gpu_memory_utilization, True))
+
+    groups = {}
+    mismatch = None
+    pinned_pairs = space.parallel_configs_by_mode.get(mode, space.parallel_configs)
+    pinned_roles = space.parallel_custom_configs_by_mode.get(mode, {})
+    for candidate in candidates:
+        role_limits = [limits(role, _parallel_role(candidate, role).shape) for role in roles]
+        excluded = False
+        for role, reason in zip(roles, role_limits, strict=True):
+            if isinstance(reason, str):
+                if pinned_pairs or role in pinned_roles:
+                    raise NoViableParallelConfig(reason)
+                mismatch = reason
+                excluded = True
+        if excluded:
+            continue
+        settings = tuple(item for items in role_limits for item in items)
+        groups.setdefault(settings, []).append(candidate)
+    result = []
+    for settings, topologies in groups.items():
+        updates = {}
+        ranges = dict(space.engine_integer_log_ranges)
+        allowed = {}
+        for name, envelope, measured in settings:
+            if name.endswith("_gpu_memory_utilization"):
+                if not measured:
+                    # Topology enumeration asks whether any allowed memory fraction can fit the chunk.
+                    # Each concrete candidate later checks its own capacity.
+                    updates[name] = envelope
+                    continue
+                choices = getattr(space, name)
+                if bounds := space.engine_float_ranges.get(name):
+                    present = bounds[0] <= envelope <= bounds[1]
+                else:
+                    values = choices if isinstance(choices, list) else [choices]
+                    present = envelope in [0.9 if n is None else n for n in values]
+                if not present:
+                    mismatch = f"runtime memory requires the exact recorded {name}={envelope} in the search domain"
+                    break
+                updates[name] = envelope
+                allowed[name] = (envelope,)
+                continue
+            if name in ranges:
+                low, high = ranges[name]
+                options = range(max(low, envelope.start), min(high + 1, envelope.stop))
+                if options:
+                    ranges[name] = [options.start, options[-1]]
+                    updates[name] = [options.start]
+            else:
+                options = tuple(sorted({n for n in getattr(space, name) if n in envelope}))
+                updates[name] = list(options)
+            if not options:
+                if envelope.stop == 1 and not measured:
+                    mismatch = f"no {name} choice fits the grouped cache budget at the selected context"
+                    break
+                limit = envelope.stop - 1
+                requirement = (
+                    "runtime memory requires the exact recorded" if measured else "resource envelope permits at most"
+                )
+                mismatch = f"{requirement} {name}={limit} in the search domain"
+                break
+            allowed[name] = options
+        else:
+            result.append(
+                (space.model_copy(update={**updates, "engine_integer_log_ranges": ranges}), topologies, allowed)
+            )
+    if not result:
+        raise NoViableParallelConfig(mismatch)
+    return result
+
+
+def _legal_parallel_configs(
+    search_space, deployment_mode, backend, max_seq_len, candidate_configs, fixed_capacity_resolver=None
+):
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
@@ -458,6 +800,7 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
             backend=backend,
             max_seq_len=max_seq_len,
             candidate_configs=candidate_configs,
+            fixed_capacity_resolver=fixed_capacity_resolver,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
     return parallel_configs_for(
@@ -471,9 +814,18 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
+        **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
         **_engine_memory_kwargs(search_space),
-        **_estimator_root_kwargs(search_space, role),
-        **({"fpm_profile": search_space.fpm_profile} if search_space.fpm_profile is not None else {}),
+        **_estimator_root_kwargs(search_space, role, backend),
+        **(
+            {
+                "fpm_profile": search_space.fpm_profile,
+                "prefill_enable_prefix_caching": search_space.prefill_enable_prefix_caching,
+                "decode_enable_prefix_caching": search_space.decode_enable_prefix_caching,
+            }
+            if search_space.fpm_profile is not None
+            else {}
+        ),
         **({"candidate_configs": candidate_configs} if candidate_configs is not None else {}),
     )
 
@@ -617,7 +969,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 if legacy_role != "agg"
                 else None,
                 **_engine_memory_kwargs(ss),
-                **_estimator_root_kwargs(ss, legacy_role),
+                **_estimator_root_kwargs(ss, legacy_role, backend),
                 **({"candidate_configs": pinned} if pinned else {}),
             )
             if pinned:
@@ -712,6 +1064,7 @@ def enumerate_branches(
     *,
     max_seq_len: int | None = None,
     runner_capabilities: RunnerCapabilities | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[BranchSpace]:
     """One :class:`BranchSpace` per ``deployment_mode``. Within each, ``backend`` is a
     searched knob: the parallel-config domain is the **union** of every configured
@@ -721,10 +1074,12 @@ def enumerate_branches(
     for which *no* backend is viable is skipped with a warning (so a viable mode still
     runs); only if **no** mode is viable does it raise :class:`NoViableParallelConfig`. A
     *pinned* config that is legal for no backend is a hard error (fail fast — the pin is
-    wrong). ``max_seq_len`` is forwarded to :func:`parallel_configs_for` (``None`` -> the
-    model's max context length).
+    wrong). Each P/D role uses its role-specific context length, then ``max_seq_len``,
+    then the shared search-space context length. If all three are absent, the selected
+    profile or model supplies its maximum context length.
     """
     ss = config.search_space
+    shared_context = max_seq_len if max_seq_len is not None else ss.context_length
     branches: list[BranchSpace] = []
     skipped: list[str] = []  # modes dropped because no backend was viable
     skip_warnings: list[str] = []
@@ -774,19 +1129,61 @@ def enumerate_branches(
         # each backend contributes its full enumerated menu.
         raw_pinned = ss.parallel_configs_by_mode.get(deployment_mode, ss.parallel_configs)
         pinned = [_parse_parallel_entry(e, deployment_mode) for e in raw_pinned] if raw_pinned else None
-        for candidate in pinned or ():
-            if candidate.total_gpus > ss.gpu_budget:
+        if pinned is not None and deployment_mode == "disagg" and deployment_mode in ss.flat_parallel_modes:
+            # Disaggregated recommend presets are authored per role and lowered as
+            # their Cartesian product; filter out cross-role pairs outside the GPU
+            # budget and fail only when no pair fits.
+            in_max_budget = [c for c in pinned if c.total_gpus <= ss.gpu_budget]
+            if not in_max_budget:
+                candidate = min(pinned, key=lambda c: c.total_gpus)
                 raise NoViableParallelConfig(
                     f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} exceeds "
                     f"gpu_budget={ss.gpu_budget} (optimization.constraints.max_candidate_gpus in recommend); "
                     "remove this preset or increase the GPU budget"
                 )
+            if ss.min_gpu_budget is not None:
+                in_budget = [c for c in in_max_budget if c.total_gpus >= ss.min_gpu_budget]
+                if not in_budget:
+                    candidate = max(in_max_budget, key=lambda c: c.total_gpus)
+                    raise NoViableParallelConfig(
+                        f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} is below "
+                        f"min_gpu_budget={ss.min_gpu_budget} "
+                        "(optimization.constraints.min_candidate_gpus in recommend); "
+                        "adjust this preset or lower min_candidate_gpus"
+                    )
+                pinned = in_budget
+            else:
+                pinned = in_max_budget
+        else:
+            for candidate in pinned or ():
+                if candidate.total_gpus > ss.gpu_budget:
+                    raise NoViableParallelConfig(
+                        f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} exceeds "
+                        f"gpu_budget={ss.gpu_budget} (optimization.constraints.max_candidate_gpus in recommend); "
+                        "remove this preset or increase the GPU budget"
+                    )
         raw_custom = ss.parallel_custom_configs_by_mode.get(deployment_mode, {})
         custom_by_role = {
             role: tuple(_replica_from_dict(entry) for entry in entries) for role, entries in raw_custom.items()
         }
-        profile_configs = _fpm_parallel_configs(ss, deployment_mode) if ss.fpm_profile is not None else None
+        try:
+            profile_configs = _fpm_parallel_configs(ss, deployment_mode) if ss.fpm_profile is not None else None
+        except NoViableParallelConfig as exc:
+            # No prefill deployment of the profile can hand off to a decode deployment.
+            if len(deployment_modes) == 1 or pinned is not None or custom_by_role:
+                raise NoViableParallelConfig(f"deployment_mode={deployment_mode!r}: {exc}") from exc
+            skip_warnings.append(f"smart-sweep: deployment_mode={deployment_mode!r} skipped — {exc}")
+            skipped.append(deployment_mode)
+            continue
         candidate_configs = profile_configs if profile_configs is not None else pinned
+        try:
+            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs, shared_context)
+        except NoViableParallelConfig as error:
+            if len(deployment_modes) == 1 or pinned is not None or custom_by_role:
+                raise
+            skip_warnings.append(f"smart-sweep: deployment_mode={deployment_mode!r} skipped — {error}")
+            skipped.append(deployment_mode)
+            continue
 
         def matches_custom(config: _ParallelConfig) -> bool:
             return all(_parallel_role(config, role) in choices for role, choices in custom_by_role.items())
@@ -798,10 +1195,16 @@ def enumerate_branches(
                 backend, deployment_mode
             ):
                 continue
-            try:
-                legal = _legal_parallel_configs(ss, deployment_mode, backend, max_seq_len, candidate_configs)
-            except (NoPerfDatabase, NoViableParallelConfig):
-                continue  # backend unusable for this mode -> drop it from the search
+            legal = []
+            for domain, topologies, _ in scheduler_domains:
+                try:
+                    legal.extend(
+                        _legal_parallel_configs(
+                            domain, deployment_mode, backend, shared_context, topologies, fixed_capacity_resolver
+                        )
+                    )
+                except (NoPerfDatabase, NoViableParallelConfig):
+                    continue
             legal = [
                 cfg for cfg in legal if _runner_supports_parallel_config(runner_capabilities, deployment_mode, cfg)
             ]
@@ -817,7 +1220,7 @@ def enumerate_branches(
                 )
             ]
             legal_set = set(legal)
-            for cfg in pinned if pinned is not None else legal:
+            for cfg in candidate_configs if candidate_configs is not None else legal:
                 if cfg in legal_set:
                     support.setdefault(cfg, set()).add(backend)
 
@@ -834,7 +1237,9 @@ def enumerate_branches(
                         if not candidates:
                             continue
                         probe_space = ss.model_copy(update={"gpu_budget": max(c.total_gpus for c in candidates)})
-                        legal = _legal_parallel_configs(probe_space, deployment_mode, backend, max_seq_len, candidates)
+                        legal = _legal_parallel_configs(
+                            probe_space, deployment_mode, backend, shared_context, candidates, fixed_capacity_resolver
+                        )
                     except (NoPerfDatabase, NoViableParallelConfig):
                         continue
                     over_budget.extend(
@@ -902,7 +1307,7 @@ def enumerate_branches(
             # the constant path so every decoded selection carries the requested ratio.
             knob_choices["kv_load_ratio"] = [float(config.workload.kv_load_ratio)]
         log_float_ranges: set[str] = set()
-        integer_ranges: dict[str, tuple[int, int]] = {}
+        integer_ranges: dict[str, tuple[int, int] | IntegerRangeUnion] = {}
         log_integer_ranges: set[str] = set()
         log_discrete_choices = {name for name in ss.engine_log_discrete if name in knob_choices}
         active_roles = {"agg"} if deployment_mode == "agg" else {"prefill", "decode"}
@@ -912,12 +1317,35 @@ def enumerate_branches(
             float_ranges[name] = (float(bounds[0]), float(bounds[1]))
             if name in ss.engine_log_ranges:
                 log_float_ranges.add(name)
+        by_topology = [
+            (tuple(c for c in topologies if c in support), allowed)
+            for _, topologies, allowed in scheduler_domains
+            if topologies and any(c in support for c in topologies)
+        ]
+        supported_domains = [allowed for _, allowed in by_topology]
+        for name, choices in knob_choices.items():
+            if (
+                supported_domains
+                and all(name in domain for domain in supported_domains)
+                and name not in ss.engine_integer_log_ranges
+            ):
+                knob_choices[name] = [n for n in choices if any(n in domain[name] for domain in supported_domains)]
+        for name in tuple(float_ranges):
+            if supported_domains and all(name in domain for domain in supported_domains):
+                knob_choices[name] = sorted({value for domain in supported_domains for value in domain[name]})
+                float_ranges.pop(name)
+                log_float_ranges.discard(name)
         for name, bounds in ss.engine_integer_log_ranges.items():
             if name.split("_", 1)[0] not in active_roles:
                 continue
             knob_choices.pop(name, None)
-            integer_ranges[name] = (int(bounds[0]), int(bounds[1]))
-            log_integer_ranges.add(name)
+            sampled = [domain[name] for domain in supported_domains if name in domain]
+            if sampled and all(len(values) == 1 for values in sampled):
+                knob_choices[name] = sorted({values[0] for values in sampled})
+                log_discrete_choices.add(name)
+            else:
+                integer_ranges[name] = _union_scheduler_ranges(sampled) if sampled else (int(bounds[0]), int(bounds[1]))
+                log_integer_ranges.add(name)
         if config.workload.load_choices is not None:
             knob_choices["traffic_load"] = list(config.workload.load_choices)
         elif config.workload.load_range is not None:
@@ -927,6 +1355,12 @@ def enumerate_branches(
             )
             if config.workload.load_log_scale:
                 log_float_ranges.add("traffic_load")
+        interval_choices = {}
+        if deployment_mode == "agg" and ss.agg_prefill_intervals is not None:
+            for backend, field_name in PREFILL_INTERVAL_FIELDS.items():
+                domain = getattr(ss.agg_prefill_intervals, field_name)
+                if domain is not None and any(cfg.shape.dp > 1 and backend in bs for cfg, bs in support.items()):
+                    interval_choices[field_name] = [domain] if isinstance(domain, int) else domain.choices
         branches.append(
             # Omitted ranges are derived from the legal pool; requested leaf
             # domains have already been intersected with joint feasibility.
@@ -941,6 +1375,7 @@ def enumerate_branches(
                 log_float_ranges=frozenset(log_float_ranges),
                 log_integer_ranges=frozenset(log_integer_ranges),
                 log_discrete_choices=frozenset(log_discrete_choices),
+                scheduler_domains=tuple(by_topology) if len(by_topology) > 1 else (),
                 flat_parallel_choices=deployment_mode in ss.flat_parallel_modes,
                 parallel_independent_choices={
                     name: tuple(
@@ -957,6 +1392,7 @@ def enumerate_branches(
                     for name, bounds in ss.parallel_independent_log_ranges_by_mode.get(deployment_mode, {}).items()
                 },
                 parallel_custom_choices=custom_by_role,
+                prefill_interval_choices=interval_choices,
             )
         )
 
@@ -969,6 +1405,7 @@ def enumerate_branches(
             f"no deployment_mode has a viable parallel config (skipped {skipped}); check "
             f"backends / model / hardware / gpu_budget={ss.gpu_budget}"
             + (f"; {runner_incompatibility_details}" if runner_incompatibility_details else "")
+            + "".join(f"\n{message}" for message in skip_warnings)
         )
     for message in skip_warnings:
         warnings.warn(message, stacklevel=2)

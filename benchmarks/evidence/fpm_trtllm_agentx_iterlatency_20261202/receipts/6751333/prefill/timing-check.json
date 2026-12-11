@@ -1,0 +1,17 @@
+{
+  "role": "prefill",
+  "engine_rows": 170,
+  "engine_idle": 1,
+  "trace_idle": 95,
+  "matched_busy": 169,
+  "matched_prefill": 169,
+  "matched_prefill_with_prior_context": 144,
+  "label_vs_gpu_forward": {
+    "passes_compared": 169,
+    "label_seconds": 28.569715,
+    "gpu_forward_seconds": 19.61399,
+    "passes_with_label_over_twice_gpu_forward": 8,
+    "largest_extra_ms": 3584.603,
+    "largest_extra_iter": 0
+  }
+}

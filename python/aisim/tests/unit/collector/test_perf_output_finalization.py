@@ -810,19 +810,21 @@ def test_moe_eligibility_is_metadata_when_merging_measurements(tmp_path):
 @pytest.mark.parametrize("existing_annotated", [False, True])
 def test_moe_eligibility_survives_merges_with_legacy_schemas(tmp_path, existing_annotated):
     perf = tmp_path / "moe_perf.txt"
+    native = "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph"
     if existing_annotated:
         perf.write_text("kernel_source,shape,latency,default_eligible\nexact,s1,1.0,false\nexact,s2,2.0,false\n")
     else:
-        perf.write_text("kernel_source,shape,latency\nexact,s1,1.0\nexact,s2,2.0\n")
+        perf.write_text(f"kernel_source,shape,latency\nexact,s1,1.0\nexact,s2,2.0\n{native},s4,5.0\n")
     [parquet] = finalize_perf_files([perf])
     if existing_annotated:
-        perf.write_text("kernel_source,shape,latency\nexact,s1,3.0\nexact,s3,4.0\n")
+        perf.write_text(f"kernel_source,shape,latency\nexact,s1,3.0\nexact,s3,4.0\n{native},s4,5.0\n")
     else:
         perf.write_text("kernel_source,shape,latency,default_eligible\nexact,s1,3.0,false\nexact,s3,4.0,true\n")
     finalize_perf_files([perf])
 
     rows = {row["shape"]: row for row in pq.read_table(parquet).to_pylist()}
-    assert set(rows) == {"s1", "s2", "s3"}
+    assert set(rows) == {"s1", "s2", "s3", "s4"}
+    assert rows["s4"]["default_eligible"] is False
     assert rows["s1"]["latency"] == 3.0
     assert rows["s1"]["default_eligible"] is False
     assert rows["s2"]["latency"] == 2.0

@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 from copy import deepcopy
 from pathlib import Path
 
+import psutil
 import pytest
 from pydantic import ValidationError
 
@@ -208,6 +210,82 @@ def test_prediction_materializes_rank_local_capacity_without_a_model(profile, ti
     reserved_args["timing_model"]["config"]["cuda_graph_reserved_bytes"] = 1024**3
     reserved = materialize_aic_num_gpu_blocks(reserved_args)
     assert reserved["num_gpu_blocks"] < lowered["num_gpu_blocks"]
+
+
+@pytest.mark.parametrize(
+    ("profile_dtype", "override", "expected"),
+    [("fp8", None, "uint8"), ("bfloat16", None, "bfloat16"), ("fp8", "bfloat16", "bfloat16")],
+)
+def test_kv_connector_launch_uses_selected_profile_precision(profile, tmp_path, profile_dtype, override, expected):
+    from aisim.kv_connector.launch import Workers
+    from aisim_core.sdk.fpm_profile import _quantization_from_engine_config
+
+    # A BF16 checkpoint must not override the selected deployment's FP8 KV identity.
+    checkpoint = Path(profile["model"]) / "config.json"
+    checkpoint.write_text(json.dumps({"architectures": [profile["architecture"]], "torch_dtype": "bfloat16"}))
+    profile["deployments"][0]["kv_cache_dtype"] = "bfloat16"  # another topology, not the selected deployment
+    profile["deployments"][1]["kv_cache_dtype"] = profile_dtype
+    engine = _engine(profile)
+    engine["workers"]["aggregated"] = _worker(dep=True)
+    engine["kv_connector"] = {
+        "launch": {
+            "out_dir": str(tmp_path / "workers"),
+            "engine": "fake",
+            "args": ["--kv-dtype", override] if override else [],
+        }
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    # The native timing/memory bridge resolves exactly this role, hardware and topology.
+    modes = _quantization_from_engine_config(
+        json.dumps(
+            {
+                "model_name": profile["model"],
+                "system_name": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp_size": 1,
+                "pp_size": 1,
+                "attention_dp_size": 2,
+                "moe_tp_size": 1,
+                "moe_ep_size": 2,
+                "extra": {"fpm_profile": profile, "worker_type": "aggregated"},
+            }
+        )
+    )
+    assert modes["kvcache_quant_mode"] == profile_dtype
+    workers = Workers(config)
+    try:
+        workers.start()
+        for rank in range(2):
+            command = psutil.Process(workers._processes[rank].pid).cmdline()
+            # argparse uses the last occurrence, preserving explicit launch.args overrides.
+            dtypes = [command[i + 1] for i, arg in enumerate(command) if arg == "--kv-dtype"]
+            assert dtypes[-1] == expected
+            assert dtypes[0] == ("uint8" if profile_dtype == "fp8" else "bfloat16")
+            endpoint = workers.config.engine.kv_connector.endpoint.format(worker=0, dp_rank=rank)
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(10)
+                client.connect(endpoint)
+                with client.makefile("rwb") as stream:
+                    for request in (
+                        {
+                            "op": "hello",
+                            "v": 1,
+                            "dp_rank": rank,
+                            "block_size": int(command[command.index("--block-size") + 1]),
+                        },
+                        {"op": "close", "finished": []},
+                    ):
+                        stream.write(json.dumps(request).encode() + b"\n")
+                        stream.flush()
+                        assert json.loads(stream.readline())["ok"]
+        workers.finished = True
+    finally:
+        workers.stop()
+    assert all(process.returncode == 0 for process in workers._processes)
+    for rank in range(2):
+        stats = json.loads((tmp_path / "workers" / f"0-{rank}" / "stats.json").read_text())
+        assert "error" not in stats
 
 
 @pytest.mark.parametrize(

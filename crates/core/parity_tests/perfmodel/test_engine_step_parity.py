@@ -6,7 +6,7 @@
 """Smoke parity checks for the Rust engine step versus the frozen reference.
 
 Each test compares the LIVE Rust value for the surface under test
-(static_ctx + static_gen, the agg/disagg pipelines through `cli_estimate`,
+(static_ctx + static_gen, the agg/disagg pipelines through the core backends,
 the mix-step composition) against a FROZEN golden fixture. The goldens were
 captured from the Python engine step while that path was still alive
 (dedup-plan Gate 2); with the Python step removed, they are the permanent
@@ -24,14 +24,23 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from aisim.legacy_cli.api import cli_estimate
-from aisim.sdk import common, config, errors, perf_database, rust_engine_step
-from aisim.sdk.backends.factory import get_backend
-from aisim.sdk.models import get_model
-from aisim.sdk.operations import util_empirical
+from aisim_core.sdk import common, config, errors, perf_database, rust_engine_step
+from aisim_core.sdk.backends.factory import get_backend
+from aisim_core.sdk.config_builders import build_model_config
+from aisim_core.sdk.models import (
+    check_is_moe,
+    get_model,
+    resolve_context_fmha_by_data,
+    resolve_dsv4_moe_arch,
+    resolve_nvfp4_for_system,
+)
+from aisim_core.sdk.models.helpers import resolve_sglang_mla_compute, resolve_trtllm_mla_compute
+from aisim_core.sdk.operations import util_empirical
 
 pytestmark = pytest.mark.integration
 
@@ -57,6 +66,8 @@ class EngineStepParityCase:
     cp_size: int = 1
     agg_batch_size: int = 2
     agg_ctx_tokens: int | None = None
+    # The disagg driver prices per-worker batches only. Worker counts are
+    # historical capture metadata; throughput scaling is not covered here.
     disagg_prefill_batch_size: int = 1
     disagg_prefill_num_workers: int = 1
     disagg_decode_batch_size: int = 4
@@ -98,6 +109,25 @@ class EngineStepParityCase:
 # mechanic (prefix, CP, MTP, the energy surface). Running the same op
 # graph on another system is NOT coverage — data-grid diversity is the
 # support matrix's job. When adding a case, name the unique thing it pins.
+MTP_TARGET_CASES = [
+    # The mixed-step helper passes nextn through ModelConfig. CLI smoke helpers
+    # do not forward it, so they cannot anchor this MTP-specific composition.
+    pytest.param(
+        EngineStepParityCase(
+            model_path="nvidia/GLM-5.3-NVFP4",
+            system_name="b300_sxm",
+            backend_name="sglang",
+            backend_version="0.5.21",
+            moe_tp_size=8,
+            moe_ep_size=1,
+            isl=8192,
+            nextn=3,
+        ),
+        id="glm53-b300-sglang-0521-mtp3-dense-prefix",
+    ),
+]
+
+
 SMOKE_CASES = [
     # Original 3 smoke cases (Phase 3).
     pytest.param(
@@ -133,7 +163,7 @@ SMOKE_CASES = [
     ),
     # Phase 4 D1: dense (Llama-family) coverage on b200_sxm/vllm (current slot).
     # The smoke MoE defaults (`moe_ep_size=8`) are unused by the dense path
-    # but pass through `cli_estimate` without harm.
+    # but pass through the estimate drivers without harm.
     pytest.param(
         EngineStepParityCase(model_path="Qwen/Qwen3-32B"),
         id="qwen3-32b-b200-vllm-isl1024-osl2",
@@ -561,8 +591,7 @@ SMOKE_CASES = [
     ),
     # The bf16 checkpoint needs two TP16 pipeline stages to satisfy the
     # weight-memory bound. This is the second measured vLLM MoE lane and uses
-    # the same all-TP MoE topology with non-trivial disaggregated worker
-    # and decode-batch settings.
+    # the same all-TP MoE topology with a larger disaggregated decode batch.
     pytest.param(
         EngineStepParityCase(
             model_path="Qwen/Qwen3.8-2.4T-A95B",
@@ -615,7 +644,7 @@ POWER_CASES = [
 
 # Error-symmetry contract: when Python raises one of these, Rust is
 # expected to raise (Python's `PerfDataNotAvailableError` and friends
-# travel through `cli_estimate` as `ValueError` / `RuntimeError`
+# travel through the estimate drivers as `ValueError` / `RuntimeError`
 # subclasses; the Rust FFI maps `AicError::PerfDatabase`/`Io` to the same
 # `PerfDataNotAvailableError` and `AicError::EmpiricalNotImplemented` to
 # `EmpiricalNotImplementedError` — see `TestRustTypedErrorsAcrossFfi` —
@@ -652,7 +681,7 @@ class _ErrorSentinel:
 
 class _MemoizedCall:
     """Memoize a zero-arg thunk *including* a raised exception, so several
-    metric extractions can share one ``cli_estimate`` result while each
+    metric extractions can share one estimate result while each
     metric's ``_safe_value`` still observes the same error kind."""
 
     __slots__ = ("_done", "_exc", "_thunk", "_value")
@@ -696,38 +725,198 @@ def _safe_value(thunk) -> float | _ErrorSentinel:
         return _ErrorSentinel(exc)
 
 
+# --------------------------------------------------------------------------- #
+# Estimate drivers for the static / agg / disagg surfaces. Their frozen records
+# were captured through the legacy `cli_estimate` entry point. The drivers
+# below hand the same inputs to the core entry points that call reached
+# (`build_model_config` and the `models` resolvers, `get_database_view`,
+# `get_model`, `BaseBackend.run_static` / `run_agg`), so the goldens stay the
+# oracle with no legacy CLI in the loop. What that entry point added on top of
+# the core is part of the frozen surface definition and is written out here:
+# static phases retain numeric latencies even when their summaries flag a
+# capacity OOM; agg and disagg instead record `RuntimeError` for OOM. The GLM-5
+# B200 case at ISL 16384 pins this distinction across all three surfaces. A
+# disagg record is the two static phases composed with the constants below.
+# --------------------------------------------------------------------------- #
+
+# Disagg surface definition, frozen with the goldens: the per-phase latency
+# correction scales of a single-point disagg estimate, and the TTFT correction
+# its rate-matching row applies to the prefill phase.
+DISAGG_PREFILL_LATENCY_CORRECTION_SCALE = 1.1
+DISAGG_DECODE_LATENCY_CORRECTION_SCALE = 1.08
+DISAGG_TTFT_CORRECTION_FACTOR = 1.8
+
+
+def _estimate_database(case: EngineStepParityCase):
+    """Mode/policy-configured query view for the estimate drivers.
+
+    Unlike `_case_database` it keeps the queryable-slot gate: a frozen data
+    coordinate outside the slots loads only inside the case's
+    `_unlisted_version_scope`.
+    """
+    database = perf_database.get_database_view(
+        case.system_name,
+        case.backend_name,
+        case.backend_version,
+        # Non-SILICON modes tolerate missing tables at load (the empirical
+        # layer covers the gaps at query time).
+        allow_missing_data=case.database_mode != "SILICON",
+        database_mode=case.database_mode,
+        transfer_policy=case.transfer_policy,
+    )
+    if database is None:
+        raise ValueError(
+            f"failed to load perf database for {case.system_name}/{case.backend_name}/{case.backend_version}"
+        )
+    return database
+
+
+def _estimate_model(case: EngineStepParityCase, role: str):
+    """Model and database view for one estimate role.
+
+    ``role`` names the worker being priced: ``static_ctx`` / ``static_gen``
+    (the static surface), ``agg``, or the disagg ``prefill`` / ``decode``
+    worker. The `ModelConfig` is resolved in the order the frozen records
+    were captured with, before `get_model` builds the ops.
+
+    Static, agg, and disagg retain the captured ``nextn=0`` setting even
+    when ``case.nextn`` is nonzero. The Kimi-K3 ``nextn7`` case exercises
+    speculative decoding only on the mixed surface.
+    """
+    model_config = build_model_config(
+        tp_size=case.tp_size,
+        pp_size=case.pp_size,
+        attention_dp_size=case.attention_dp_size,
+        moe_tp_size=case.moe_tp_size,
+        moe_ep_size=case.moe_ep_size,
+        moe_quant_mode=case.moe_quant_mode,
+        attention_backend=case.attention_backend,
+    )
+    is_moe = check_is_moe(case.model_path)
+    if is_moe:
+        # Width contract tp * dp == moe_tp * moe_ep (these surfaces have no cp knob).
+        model_config.resolve_moe_parallelism()
+    database = _estimate_database(case)
+    # The capture path recorded the system's node width on multi-GPU EP
+    # configs for static and disagg (not agg). EP inside one node stays on
+    # the fused MoE path, the only one these drivers price.
+    if is_moe and role != "agg" and model_config.moe_ep_size > 1:
+        gpus_per_node = int(database.system_spec["node"]["num_gpus_per_node"])
+        if model_config.moe_ep_size > gpus_per_node:
+            # A harness limitation must not become a pinnable engine error.
+            pytest.fail(
+                f"moe_ep_size={model_config.moe_ep_size} spans nodes ({gpus_per_node} GPUs per node): cross-node "
+                "EP needs a large-EP graph (`moe_comm_backend`), which the estimate drivers do not resolve",
+                pytrace=False,
+            )
+        model_config.num_gpus_per_node = gpus_per_node
+    # Context-attention roles resolve FMHA against the perf data; the
+    # generation-only roles keep the checkpoint inference.
+    resolve_context_fmha_by_data(
+        model_config,
+        case.model_path,
+        database,
+        case.backend_name,
+        is_context_role=role in ("static_ctx", "agg", "prefill"),
+    )
+    resolve_dsv4_moe_arch(model_config, case.model_path, system_name=case.system_name, backend_name=case.backend_name)
+    resolve_nvfp4_for_system(model_config, case.system_name, case.model_path, backend_name=case.backend_name)
+    if role == "prefill":
+        # The disagg prefill worker resolves its MLA compute precision once
+        # more, after the data-driven FMHA choice.
+        resolve_sglang_mla_compute(
+            model_config, case.model_path, case.backend_name, database.version, database.system_spec
+        )
+        resolve_trtllm_mla_compute(model_config, case.model_path, case.backend_name, database.system_spec)
+    return get_model(case.model_path, model_config, case.backend_name, database=database), database
+
+
+def _estimate_runtime_config(case: EngineStepParityCase, *, batch_size: int, osl: int | None = None):
+    return config.RuntimeConfig(
+        batch_size=batch_size,
+        isl=case.isl,
+        osl=case.osl if osl is None else osl,
+        prefix=case.prefix,
+        # The compiled engine is the only step executor; pinned so an ambient
+        # env override can never flip the harness off it.
+        engine_step_backend="rust",
+    )
+
+
+def _static_summary(case: EngineStepParityCase, mode: str, *, osl: int | None = None):
+    """`run_static` summary for ``static_ctx`` / ``static_gen`` at the case shape."""
+    model, database = _estimate_model(case, mode)
+    backend = get_backend(case.backend_name, case.system_name, system_spec=database.system_spec)
+    runtime_config = _estimate_runtime_config(case, batch_size=case.batch_size, osl=osl)
+    return backend.run_static(model, database, runtime_config, mode, stride=1)
+
+
+def _agg_result(case: EngineStepParityCase) -> dict:
+    """`run_agg` result row at the case's agg batch / context-token budget."""
+    model, database = _estimate_model(case, "agg")
+    backend = get_backend(case.backend_name, case.system_name, system_spec=database.system_spec)
+    summary = backend.run_agg(
+        model,
+        database,
+        _estimate_runtime_config(case, batch_size=case.agg_batch_size),
+        ctx_tokens=case.agg_ctx_tokens or case.isl,
+        # No speculative progress (nextn=0), stated explicitly as at capture.
+        decode_tokens_per_iteration=1.0,
+    )
+    if summary.check_oom():
+        raise RuntimeError(f"OOM: {case.model_path} does not fit in GPU memory on {case.system_name}")
+    return summary.get_result_dict()
+
+
+def _disagg_result(case: EngineStepParityCase) -> dict:
+    """Single-point disagg estimate: prefill `static_ctx` + decode `static_gen`.
+
+    TTFT is the prefill worker's, TPOT the decode worker's, both at the
+    summary's 3-decimal resolution; worker counts only scale throughput, so
+    they do not enter these metrics.
+    """
+    prefill_model, prefill_database = _estimate_model(case, "prefill")
+    decode_model, decode_database = _estimate_model(case, "decode")
+    # Frozen on the default backend class (no system-specific variant).
+    backend = get_backend(case.backend_name)
+    prefill = backend.run_static(
+        prefill_model,
+        prefill_database,
+        _estimate_runtime_config(case, batch_size=case.disagg_prefill_batch_size),
+        "static_ctx",
+        stride=32,
+        latency_correction_scale=DISAGG_PREFILL_LATENCY_CORRECTION_SCALE,
+    )
+    decode = backend.run_static(
+        decode_model,
+        decode_database,
+        _estimate_runtime_config(case, batch_size=case.disagg_decode_batch_size),
+        "static_gen",
+        stride=32,
+        latency_correction_scale=DISAGG_DECODE_LATENCY_CORRECTION_SCALE,
+    )
+    # A KV-cache budget miss disqualifies the pair like a capacity OOM.
+    if prefill.check_oom() or decode.check_oom() or prefill.check_kv_cache_oom() or decode.check_kv_cache_oom():
+        raise RuntimeError(f"OOM: {case.model_path} does not fit in GPU memory on {case.system_name}")
+    prefill_row = prefill.get_summary_df().iloc[0]
+    decode_row = decode.get_summary_df().iloc[0]
+    ttft = prefill_row["ttft"] * DISAGG_TTFT_CORRECTION_FACTOR
+    tpot = decode_row["tpot"]
+    request_latency = ttft + tpot * max(prefill_row["osl"] - 1, 0)
+    # The disagg row is published at the same 3-decimal resolution.
+    ttft, tpot, request_latency = np.array([ttft, tpot, request_latency], dtype=np.float64).round(3)
+    return {"ttft": ttft, "tpot": tpot, "request_latency": request_latency}
+
+
 def _static_metrics(
     case: EngineStepParityCase,
     *,
     osl: int | None = None,
 ) -> dict[str, float | _ErrorSentinel]:
-    kwargs = {
-        "model_path": case.model_path,
-        "system_name": case.system_name,
-        "backend_name": case.backend_name,
-        "backend_version": case.backend_version,
-        "batch_size": case.batch_size,
-        "isl": case.isl,
-        "osl": case.osl if osl is None else osl,
-        "prefix": case.prefix,
-        "tp_size": case.tp_size,
-        "pp_size": case.pp_size,
-        "attention_dp_size": case.attention_dp_size,
-        "moe_tp_size": case.moe_tp_size,
-        "moe_ep_size": case.moe_ep_size,
-        "stride": 1,
-        # The compiled engine is the only step executor; pinned so an ambient
-        # env override can never flip the harness off it.
-        "engine_step_backend": "rust",
-        "database_mode": case.database_mode,
-        "transfer_policy": case.transfer_policy,
-        "moe_quant_mode": case.moe_quant_mode,
-        "attention_backend": case.attention_backend,
-    }
-    ctx_result = _MemoizedCall(lambda: _quiet_call(cli_estimate, mode="static_ctx", **kwargs))
-    gen_result = _MemoizedCall(lambda: _quiet_call(cli_estimate, mode="static_gen", **kwargs))
-    context_ms = _safe_value(lambda: ctx_result().summary.get_summary_df().iloc[0]["context_latency"])
-    generation_ms = _safe_value(lambda: gen_result().summary.get_summary_df().iloc[0]["generation_latency"])
+    ctx_summary = _MemoizedCall(lambda: _quiet_call(_static_summary, case, "static_ctx", osl=osl))
+    gen_summary = _MemoizedCall(lambda: _quiet_call(_static_summary, case, "static_gen", osl=osl))
+    context_ms = _safe_value(lambda: ctx_summary().get_summary_df().iloc[0]["context_latency"])
+    generation_ms = _safe_value(lambda: gen_summary().get_summary_df().iloc[0]["generation_latency"])
     if isinstance(context_ms, _ErrorSentinel) or isinstance(generation_ms, _ErrorSentinel):
         total: float | _ErrorSentinel = context_ms if isinstance(context_ms, _ErrorSentinel) else generation_ms
     else:
@@ -740,102 +929,38 @@ def _static_metrics(
     if case.compare_energy:
         # Power-carrying identities only: the phase energy sums (W*ms, the
         # per-op values the FFI folds into the summary dicts) and the summary
-        # power averages, from the same memoized cli_estimate results.
-        metrics["ctx_energy_wms"] = _safe_value(
-            lambda: sum(ctx_result().summary.get_context_energy_wms_dict().values())
-        )
-        metrics["gen_energy_wms"] = _safe_value(
-            lambda: sum(gen_result().summary.get_generation_energy_wms_dict().values())
-        )
-        metrics["ctx_power_w"] = _safe_value(lambda: ctx_result().summary.get_context_power_avg())
-        metrics["gen_power_w"] = _safe_value(lambda: gen_result().summary.get_generation_power_avg())
+        # power averages, from the same memoized static summaries.
+        metrics["ctx_energy_wms"] = _safe_value(lambda: sum(ctx_summary().get_context_energy_wms_dict().values()))
+        metrics["gen_energy_wms"] = _safe_value(lambda: sum(gen_summary().get_generation_energy_wms_dict().values()))
+        metrics["ctx_power_w"] = _safe_value(lambda: ctx_summary().get_context_power_avg())
+        metrics["gen_power_w"] = _safe_value(lambda: gen_summary().get_generation_power_avg())
     return metrics
 
 
-def _agg_metrics(case: EngineStepParityCase) -> dict[str, float | _ErrorSentinel]:
-    def call():
-        return _quiet_call(
-            cli_estimate,
-            mode="agg",
-            model_path=case.model_path,
-            system_name=case.system_name,
-            backend_name=case.backend_name,
-            backend_version=case.backend_version,
-            batch_size=case.agg_batch_size,
-            ctx_tokens=case.agg_ctx_tokens or case.isl,
-            isl=case.isl,
-            osl=case.osl,
-            prefix=case.prefix,
-            tp_size=case.tp_size,
-            pp_size=case.pp_size,
-            attention_dp_size=case.attention_dp_size,
-            moe_tp_size=case.moe_tp_size,
-            moe_ep_size=case.moe_ep_size,
-            engine_step_backend="rust",
-            database_mode=case.database_mode,
-            transfer_policy=case.transfer_policy,
-            moe_quant_mode=case.moe_quant_mode,
-            attention_backend=case.attention_backend,
-        )
+def _pipeline_metrics(estimate, case: EngineStepParityCase) -> dict[str, float | _ErrorSentinel]:
+    """TTFT / TPOT / request latency of an agg or disagg estimate.
 
-    # Errors propagate from a single call site — capture once, surface
-    # the same sentinel for every metric.
-    err: _ErrorSentinel | None = None
+    Errors propagate from a single call site — capture once, surface the
+    same sentinel for every metric.
+    """
     try:
-        result = call()
+        result = _quiet_call(estimate, case)
     except Exception as exc:
         err = _ErrorSentinel(exc)
-        result = None
-    if err is not None:
         return {"ttft_ms": err, "tpot_ms": err, "request_latency_ms": err}
     return {
-        "ttft_ms": float(result.ttft),
-        "tpot_ms": float(result.tpot),
-        "request_latency_ms": float(result.request_latency),
+        "ttft_ms": float(result["ttft"]),
+        "tpot_ms": float(result["tpot"]),
+        "request_latency_ms": float(result["request_latency"]),
     }
+
+
+def _agg_metrics(case: EngineStepParityCase) -> dict[str, float | _ErrorSentinel]:
+    return _pipeline_metrics(_agg_result, case)
 
 
 def _disagg_metrics(case: EngineStepParityCase) -> dict[str, float | _ErrorSentinel]:
-    def call():
-        return _quiet_call(
-            cli_estimate,
-            mode="disagg",
-            model_path=case.model_path,
-            system_name=case.system_name,
-            backend_name=case.backend_name,
-            backend_version=case.backend_version,
-            isl=case.isl,
-            osl=case.osl,
-            prefix=case.prefix,
-            tp_size=case.tp_size,
-            pp_size=case.pp_size,
-            attention_dp_size=case.attention_dp_size,
-            moe_tp_size=case.moe_tp_size,
-            moe_ep_size=case.moe_ep_size,
-            prefill_batch_size=case.disagg_prefill_batch_size,
-            prefill_num_workers=case.disagg_prefill_num_workers,
-            decode_batch_size=case.disagg_decode_batch_size,
-            decode_num_workers=case.disagg_decode_num_workers,
-            engine_step_backend="rust",
-            database_mode=case.database_mode,
-            transfer_policy=case.transfer_policy,
-            moe_quant_mode=case.moe_quant_mode,
-            attention_backend=case.attention_backend,
-        )
-
-    err: _ErrorSentinel | None = None
-    try:
-        result = call()
-    except Exception as exc:
-        err = _ErrorSentinel(exc)
-        result = None
-    if err is not None:
-        return {"ttft_ms": err, "tpot_ms": err, "request_latency_ms": err}
-    return {
-        "ttft_ms": float(result.ttft),
-        "tpot_ms": float(result.tpot),
-        "request_latency_ms": float(result.request_latency),
-    }
+    return _pipeline_metrics(_disagg_result, case)
 
 
 def _mix_step_shape(case: EngineStepParityCase) -> dict:
@@ -857,7 +982,7 @@ def _mix_step_shape(case: EngineStepParityCase) -> dict:
 def _case_database(case: EngineStepParityCase):
     """Perf database for a case: the plain cached database for SILICON
     defaults, or a mode/policy-configured query view for HYBRID/EMPIRICAL
-    cases (mirrors what `cli_estimate` builds internally)."""
+    cases (the view `_estimate_database` builds, minus the version gate)."""
     if case.database_mode == "SILICON" and case.transfer_policy is None:
         return _quiet_call(
             perf_database.get_database,
@@ -872,8 +997,8 @@ def _case_database(case: EngineStepParityCase):
         case.system_name,
         case.backend_name,
         case.backend_version,
-        # Mirror `cli_estimate`: non-SILICON modes tolerate missing tables at
-        # load (the empirical layer covers the gaps at query time).
+        # Non-SILICON modes tolerate missing tables at load (the empirical
+        # layer covers the gaps at query time).
         allow_missing_data=case.database_mode != "SILICON",
         database_mode=case.database_mode,
         transfer_policy=case.transfer_policy,
@@ -899,8 +1024,8 @@ def _case_model_config(case: EngineStepParityCase) -> config.ModelConfig:
 def _cp_static_ctx_ms(case: EngineStepParityCase) -> float:
     """Context-phase static sum through the cp-aware model builder.
 
-    The "static" surface goes through `cli_estimate`, which has no cp knob —
-    a cp>1 case fails model validation there before any op runs. CP cases
+    The "static" surface has no cp knob (`_estimate_model` builds cp_size=1)
+    — a cp>1 case fails MoE width validation there before any op runs. CP cases
     anchor the context phase (the only phase the CP composition runs on)
     with the same `_case_model_config` construction the mixed surface uses.
     (The Python-side values were captured into the goldens before the Python
@@ -1243,7 +1368,7 @@ class TestRustEngineStepStaticParity:
 
 
 class TestRustEngineStepMixedStepParity:
-    @pytest.mark.parametrize("case", [*SMOKE_CASES, *POWER_CASES])
+    @pytest.mark.parametrize("case", [*SMOKE_CASES, *POWER_CASES, *MTP_TARGET_CASES])
     def test_smoke_parity(
         self,
         case: EngineStepParityCase,
@@ -1384,8 +1509,8 @@ class TestRustEngineStepCpStaticCtxParity:
     resolve through approved donors, the mHC ops divide by seq_split, and
     the static_ctx sums agree. The same case is ALSO exercised on the mixed
     surface (`TestRustEngineStepCpMixedStepParity` parametrizes
-    DSV4_CP_CASES) — this surface exists because `cli_estimate` has no cp
-    knob, so the plain "static" surface cannot express a cp>1 case.
+    DSV4_CP_CASES) — this surface exists because the plain "static" surface
+    has no cp knob and cannot express a cp>1 case.
     """
 
     @pytest.mark.parametrize("case", DSV4_CP_CASES)
@@ -1872,6 +1997,7 @@ class TestRustEngineStepSolMixedStepParity:
 # parametrizations.
 ENGINE_STEP_GOLDEN_MATRIX: tuple[tuple[list, tuple[str, ...]], ...] = (
     (SMOKE_CASES, ENGINE_STEP_SURFACES),
+    (MTP_TARGET_CASES, ("mixed",)),
     (POWER_CASES, ENGINE_STEP_SURFACES),
     (CP_CASES, ("mixed",)),
     (DSV4_CP_CASES, ("cp_static_ctx", "mixed")),
@@ -1907,6 +2033,30 @@ class TestGoldenComparisonGuards:
     tolerance and watching the comparison fail proves drift is detectable.
     The fixture on disk is never touched.
     """
+
+    @pytest.mark.parametrize("surface", ["static", "disagg"])
+    def test_cross_node_estimate_fails_instead_of_recording_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        surface: str,
+    ) -> None:
+        case = EngineStepParityCase(
+            model_path="deepseek-ai/DeepSeek-R1",
+            system_name="gb200",
+            backend_name="sglang",
+            tp_size=1,
+            attention_dp_size=32,
+            moe_ep_size=32,
+        )
+        # No timing rows are needed: reject this topology before building or
+        # pricing ops. GB200 has four GPUs per physical node.
+        database = SimpleNamespace(system_spec={"node": {"num_gpus_per_node": 4}})
+        monkeypatch.setattr(sys.modules[__name__], "_estimate_database", lambda _: database)
+
+        # The pin script uses this same entry point. An unsupported harness
+        # topology must escape its error sentinels, never become a golden.
+        with pytest.raises(pytest.fail.Exception, match="cross-node EP"):
+            _surface_metrics(case, surface)
 
     def test_golden_comparison_detects_drift(
         self,
@@ -1957,7 +2107,7 @@ class TestGoldenComparisonGuards:
 
 
 def _rust_static_breakdown(case: EngineStepParityCase):
-    """Drive the rust engine-step bridge directly (no cli_estimate error
+    """Drive the rust engine-step bridge directly (no estimate-driver error
     wrapping) so the exception object crossing the FFI is what the test sees."""
     database = _case_database(case)
     model = _quiet_call(get_model, case.model_path, _case_model_config(case), case.backend_name)
@@ -1979,7 +2129,7 @@ class TestRustTypedErrorsAcrossFfi:
     (`perf_database.has_perf_data_not_available_cause`, the support-matrix
     HYBRID-miss triage on `EmpiricalNotImplementedError`) could not recognize
     rust-path misses. The boundary now raises the canonical
-    `aisim.sdk.errors` classes for the typed variants."""
+    `aisim_core.sdk.errors` classes for the typed variants."""
 
     def test_silicon_data_gap_raises_typed_perf_data_miss(
         self,
@@ -2403,7 +2553,6 @@ class TestRustEngineStepFpmHybridParity:
     """Hybrid (fpm target + speculative scheme) parity pins."""
 
     def _build_ngram(self):
-        from aisim.sdk.config_builders import build_model_config
         from aisim_core.sdk.speculation import SpeculationConfig
 
         cfg = build_model_config(
@@ -2534,8 +2683,6 @@ class TestRustEngineStepFpmParity:
     """
 
     def _build(self):
-        from aisim.sdk.config_builders import build_model_config
-
         cfg = build_model_config(
             tp_size=2,
             pp_size=1,
@@ -2623,7 +2770,7 @@ class TestRustEngineStepFpmParity:
         _prepare_rust_core(monkeypatch)
         import json as _json
 
-        from aisim.sdk import engine as sdk_engine
+        from aisim_core.sdk import engine as sdk_engine
 
         model, _backend, database = self._build()
         spec = _json.loads(

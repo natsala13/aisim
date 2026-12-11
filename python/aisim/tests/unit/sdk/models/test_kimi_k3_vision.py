@@ -17,14 +17,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim.sdk import common, config
-from aisim.sdk.backends import base_backend as base_backend_module
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.backends.trtllm_backend import TRTLLMBackend
-from aisim.sdk.models import get_model
-from aisim.sdk.models.vit_ops import build_kimi_k3_encoder_ops
-from aisim.sdk.perf_database import get_database_view
-from aisim.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
+from aisim_core.sdk import common, config
+from aisim_core.sdk.backends import base_backend as base_backend_module
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.backends.trtllm_backend import TRTLLMBackend
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models.vit_ops import build_kimi_k3_encoder_ops
+from aisim_core.sdk.perf_database import get_database_view
+from aisim_core.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 
@@ -587,7 +587,7 @@ def test_checkpoint_processor_limits_reach_runtime(tmp_path, monkeypatch, remote
         }
     if remote:
         path = f"synthetic-kimi-k3/processor-{tmp_path.name}"
-        monkeypatch.setattr(utils_module, "_download_hf_config", lambda model_path: raw)
+        monkeypatch.setattr(utils_module, "_download_hf_config", lambda model_path, **kwargs: raw)
         monkeypatch.setattr(
             utils_module, "_download_hf_json", lambda model_path, filename, **kwargs: files.get(filename)
         )
@@ -695,7 +695,7 @@ def test_loaded_native_side_override_cannot_change_other_processor_default(
         files["video_preprocessor_config.json"] = video_processor
     if remote:
         path = f"synthetic-kimi/native-side-default-{tmp_path.name}"
-        monkeypatch.setattr(utils_module, "_download_hf_config", lambda model_path: raw)
+        monkeypatch.setattr(utils_module, "_download_hf_config", lambda model_path, **kwargs: raw)
         monkeypatch.setattr(
             utils_module, "_download_hf_json", lambda model_path, filename, **kwargs: files.get(filename)
         )

@@ -1630,6 +1630,12 @@ fn view_dsa_module(
             let gemm = row.str_owned(r.col("gemm_type")?)?;
             let kv_dtype = row.str_owned(r.col("kv_cache_dtype")?)?;
             let ks = row.str_optional(ctx.ks_col)?.unwrap_or("").to_string();
+            let buckets = crate::perf_database::dsa::dsa_kernel_source_buckets(
+                &ks, &kv_dtype, &arch, !context,
+            )?;
+            if buckets.is_empty() {
+                return Ok(());
+            }
             let leaf = classic_leaf(latency, power);
             if context {
                 let s = row.u32(r.col("isl")?)?;
@@ -1653,9 +1659,7 @@ fn view_dsa_module(
                 }
                 // int(step): negative values stayed negative prefix keys.
                 let prefix = step.map(|v| v as i64).unwrap_or(0);
-                for backend in
-                    crate::perf_database::dsa::dsa_kernel_source_buckets(&ks, &kv_dtype, &arch)?
-                {
+                for backend in buckets {
                     source_values.put(
                         vec![
                             fmha.clone(),
@@ -1673,9 +1677,7 @@ fn view_dsa_module(
                 }
             } else {
                 let s = row.u32(r.col("isl")?)? + row.u32(r.col("step")?)?;
-                for backend in
-                    crate::perf_database::dsa::dsa_kernel_source_buckets(&ks, &kv_dtype, &arch)?
-                {
+                for backend in buckets {
                     source_values.put(
                         vec![
                             kv_dtype.clone(),

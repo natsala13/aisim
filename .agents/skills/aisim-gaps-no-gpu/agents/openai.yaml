@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Gaps No GPU"
+  short_description: "Explain prediction gaps by analysis, no GPU time"
+  default_prompt: "Use $aisim-gaps-no-gpu to explain this AISim-versus-silicon gap from existing records and CPU replays, and report the likely causes with the one measurement that would settle each."
+
+policy:
+  allow_implicit_invocation: true

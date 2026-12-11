@@ -21,15 +21,20 @@ inputs is byte-for-byte stable up to Parquet writer determinism.
 Cell status:
 
 * ``have``    data (manifest) or eval evidence exists and its latest accuracy
-              record, if any, was made against the current system spec.
+              record, if any, was made against the current system spec. A record
+              the producer marked ``diagnostic`` (see ``aisim_core.data.eval.is_diagnostic``)
+              is counted in ``n_eval_records`` but is never the latest accuracy.
 * ``stale``   the latest accuracy record used a different ``spec_sha256`` than
               the system's current packaged spec (calibration changed since).
 * ``missing`` the cell is expected but has no data. Expected cells are every
               model x hardware x framework seen anywhere in the dataset, crossed
               with all known systems, for the fpm and e2e layers; the op layer is
               model-independent (``model`` is null) and expected per
-              hardware x framework. Callers can widen the universe through
-              ``expected_models`` / ``expected_frameworks``.
+              hardware x framework. A hardware registry entry may set
+              ``catalog_placeholder_layers`` to limit its expected cells to
+              those layers. Manifest and evaluation cells always appear.
+              Callers can widen the universe through ``expected_models`` /
+              ``expected_frameworks``.
 
 ``stale`` is deliberately narrow and offline-decidable. Unknown stays null:
 a cell with no recorded GPU time has ``gpu_seconds`` null, never zero.
@@ -49,8 +54,9 @@ import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field
 
 from aisim_core.data import CategoryIndex, DatasetIndex, Manifest, _verified_bytes, path_component
-from aisim_core.data.eval import EvalRecord, Layer, current_records, record_files
+from aisim_core.data.eval import EvalRecord, Layer, current_records, is_diagnostic, record_files
 from aisim_core.data.hygiene import bounded_json_bytes, json_sidecar_value
+from aisim_core.data.names import registry
 from aisim_core.data.parquet import read_parquet, write_parquet
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, packaged_system_specs, spec_file_sha256
 
@@ -111,7 +117,7 @@ class CatalogRowV1(_Row):
     n_configs: int = Field(ge=0)  # manifests in the category index
     n_evidence_gaps: int = Field(ge=0)  # summed manifest evidence gaps
     n_eval_records: int = Field(ge=0)  # current (non-superseded) eval records
-    acc_mape_pct: float | None = None  # last accuracy; null = never evaluated
+    acc_mape_pct: float | None = None  # last accuracy; null = never evaluated or only diagnostic records
     acc_coverage: float | None = None
     acc_n_scored: int | None = Field(default=None, ge=0)
     acc_tier: str | None = None
@@ -248,7 +254,9 @@ def _read_eval_cells(root: Path, cells: dict[tuple, _Cell]) -> None:
 
 
 def _latest_accuracy(records: list[EvalRecord]) -> EvalRecord | None:
-    scored = [r for r in records if r.results.mape_pct is not None and r.status == "complete"]
+    """The newest complete scored record, leaving out diagnostics (a calibration-seed or warm-up score is never the
+    cell's accuracy, however new); a cell whose only records are diagnostics has no accuracy."""
+    scored = [r for r in records if r.results.mape_pct is not None and r.status == "complete" and not is_diagnostic(r)]
     return max(scored, key=lambda r: (_instant(r.created_at), r.record_id), default=None)
 
 
@@ -303,6 +311,16 @@ def known_system_specs(systems_dir: str | Path = PACKAGED_SYSTEMS_DIR) -> dict[s
     return {name: spec_file_sha256(path) for name, path in packaged_system_specs(Path(systems_dir)).items()}
 
 
+def _placeholder_layers(hardware: str) -> tuple[Layer, ...]:
+    entry = registry()["kinds"]["hardware"]["entries"].get(hardware, {})
+    if "catalog_placeholder_layers" not in entry:
+        return LAYERS
+    value = entry["catalog_placeholder_layers"]
+    if not isinstance(value, list) or any(layer not in LAYERS for layer in value) or len(value) != len(set(value)):
+        raise ValueError(f"{hardware}: catalog_placeholder_layers must be a list of distinct catalog layers")
+    return tuple(layer for layer in LAYERS if layer in value)
+
+
 def build_catalog(
     dataset_root: str | Path,
     *,
@@ -336,15 +354,20 @@ def build_catalog(
     models = {k[1] for k in cells if k[1] is not None} | set(coverage.expected_models)
     frameworks = {k[3] for k in cells} | set(coverage.expected_frameworks)
     hardware = {k[2] for k in cells} | set(specs)
-    projected = len(hardware) * len(frameworks) * (1 + 2 * len(models))
+    placeholder_layers = {hw: _placeholder_layers(hw) for hw in hardware}
+    projected = len(frameworks) * sum(
+        1 if layer == "op" else len(models) for layers in placeholder_layers.values() for layer in layers
+    )
+    projected += sum(
+        layer not in placeholder_layers[hw] or (layer != "op" and model is None) for layer, model, hw, _ in cells
+    )
     if projected > MAX_CATALOG_ROWS:
         raise ValueError(f"projected catalog grid has {projected} rows; limit is {MAX_CATALOG_ROWS}")
     keys = set(cells)
-    for hw in hardware:
+    for hw, layers in placeholder_layers.items():
         for fw in frameworks:
-            keys.add(("op", None, hw, fw))
-            for model in models:
-                keys.update((layer, model, hw, fw) for layer in ("fpm", "e2e"))
+            for layer in layers:
+                keys.update((layer, model, hw, fw) for model in ((None,) if layer == "op" else models))
 
     rows = [_summarize(k, cells.get(k), specs) for k in keys]
     rows.sort(key=lambda r: (r.hardware, *_row_sort_key(r)))

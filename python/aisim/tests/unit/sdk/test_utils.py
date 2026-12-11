@@ -15,10 +15,10 @@ from unittest.mock import patch
 
 import pytest
 
-from aisim.sdk import common, config, utils
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.models import Gemma4MixModel, HybridMoEModel
-from aisim.sdk.utils import (
+from aisim_core.sdk import common, config, hf_model_files, utils
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.models import Gemma4MixModel, HybridMoEModel
+from aisim_core.sdk.utils import (
     _parse_hf_config_json,
     enumerate_parallel_config,
     enumerate_ttft_tpot_constraints,
@@ -33,19 +33,26 @@ pytestmark = pytest.mark.unit
     [(None, "main"), ("a" * 40, "a" * 40), ("release/v1", "release%2Fv1")],
 )
 def test_download_hf_config_json_revision(monkeypatch, revision, path_revision):
+    """``_download_hf_json`` resolves the revision once, then fetches the commit; both URLs carry the revision."""
     requests = []
     metadata = {"architectures": ["UnregisteredDecoderForCausalLM"]}
+    sha = "c" * 40
 
     def fetch(request, *, timeout):
         requests.append(request.full_url)
         assert timeout == 30
-        return io.BytesIO(json.dumps(metadata).encode())
+        body = {"sha": sha} if "/api/models/" in request.full_url else metadata
+        return io.BytesIO(json.dumps(body).encode())
 
-    monkeypatch.setattr(utils, "_get_hf_auth_headers", lambda: {})
-    monkeypatch.setattr(utils.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(hf_model_files.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: hf_model_files.UrllibTransport(headers=dict))
     kwargs = {} if revision is None else {"revision": revision}
     assert utils._download_hf_json("test/model", "config.json", **kwargs) == metadata
-    assert requests == [f"https://huggingface.co/test/model/raw/{path_revision}/config.json"]
+    commit = revision if revision and len(revision) == 40 else sha
+    expected = [f"https://huggingface.co/test/model/raw/{commit}/config.json"]
+    if commit == sha:
+        expected.insert(0, f"https://huggingface.co/api/models/test/model/revision/{path_revision}")
+    assert requests == expected
 
 
 @pytest.mark.parametrize("use_tilde", [False, True])
@@ -311,8 +318,8 @@ class TestParseHFConfig:
         assert extra_params.mamba_num_heads == 256
         assert extra_params.moe_shared_expert_intermediate_size == 10240
 
-        from aisim.sdk import models
-        from aisim.sdk.config import ModelConfig
+        from aisim_core.sdk import models
+        from aisim_core.sdk.config import ModelConfig
 
         (tmp_path / "config.json").write_text(json.dumps(config))
         model = models.get_model(str(tmp_path), ModelConfig(tp_size=1, moe_tp_size=1), "vllm")
@@ -595,6 +602,262 @@ class TestParseHFConfig:
         assert extra_params.linear_value_head_dim == 128
         assert extra_params.linear_conv_kernel_dim == 4
         assert extra_params.shared_expert_inter_size == 2048
+
+    @staticmethod
+    def _qwen38_flash_next_config(**text_overrides):
+        """Minimal Qwen3.8-Flash-Next config: 8 decoder layers (6 GDN + 2 QSA).
+
+        Geometry mirrors the released checkpoint
+        (``Qwen/Qwen3.8-Flash-Next@de4b8e4d``) but truncated to 8 layers so the
+        parser tests stay cheap. The bundled-config test below covers the real
+        48-layer geometry.
+        """
+        layer_types = ["linear_attention"] * 3 + ["full_attention"]
+        layer_types = layer_types * 2  # 8 layers: 6 GDN + 2 QSA
+        text_config = {
+            "num_hidden_layers": 8,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 2,
+            "hidden_size": 2560,
+            "head_dim": 256,
+            "moe_intermediate_size": 640,
+            "shared_expert_intermediate_size": 640,
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144,
+            "layer_types": layer_types,
+            "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "hc_count": 4,
+            "hc_lowrank": 320,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2560,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ngram_vocab_size_base": 20000000,
+            "split_ngram_parts": 128,
+            "mtp_num_hidden_layers": 1,
+            "output_gate_type": "sigmoid",
+        }
+        text_config.update(text_overrides)
+        return {
+            "architectures": ["Qwen4ExpForConditionalGeneration"],
+            "model_type": "qwen4_exp",
+            "image_token_id": 248056,
+            "video_token_id": 248057,
+            "vision_config": {
+                "depth": 27,
+                "hidden_size": 1152,
+                "num_heads": 16,
+                "intermediate_size": 4304,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+                "out_hidden_size": 2560,
+                "deepstack_visual_indexes": [],
+            },
+            "text_config": text_config,
+        }
+
+    def test_parse_qwen38_flash_next_config(self):
+        """Qwen3.8-Flash-Next parses into Qwen4ExpConfig with QSA and PLE fields."""
+        result = _parse_hf_config_json(self._qwen38_flash_next_config())
+
+        assert result["architecture"] == "Qwen4ExpForConditionalGeneration"
+        assert result["layers"] == 8
+        assert result["hidden_size"] == 2560
+        assert result["n"] == 24
+        assert result["n_kv"] == 2
+        assert result["d"] == 256
+        assert result["vocab"] == 248320
+        assert result["topk"] == 10
+        assert result["num_experts"] == 512
+        assert result["moe_inter_size"] == 640
+
+        extra_params = result["extra_params"]
+        assert isinstance(extra_params, common.Qwen4ExpConfig)
+        assert extra_params.layer_types.count("linear_attention") == 6
+        assert extra_params.layer_types.count("full_attention") == 2
+        assert extra_params.shared_expert_inter_size == 640
+        # QSA indexer: budget 2048 / compress ratio 4 == 512 selected blocks.
+        assert extra_params.indexer_budget == 2048
+        assert extra_params.indexer_compress_ratio == 4
+        assert extra_params.qsa_block_topk == 512
+        assert extra_params.indexer_n_heads == 4
+        assert extra_params.indexer_kv_heads == 1
+        assert extra_params.indexer_head_dim == 128
+        assert extra_params.hc_count == 4
+        assert extra_params.hc_lowrank == 320
+        assert extra_params.ple_embed_dim == 2560
+        assert extra_params.ple_conv_kernel_size == 4
+        assert extra_params.ngram_size == 3
+        assert extra_params.heads_per_ngram == 8
+        assert extra_params.ngram_vocab_size_base == 20000000
+        assert extra_params.split_ngram_parts == 128
+        assert extra_params.mtp_num_hidden_layers == 1
+        assert extra_params.image_token_id == 248056
+        assert extra_params.video_token_id == 248057
+        # The Qwen3.5 ViT contract carries over; Qwen3.8-Flash-Next ships no
+        # deepstack mergers, so there is exactly one PatchMerger instance.
+        assert extra_params.vision_config is not None
+        assert extra_params.vision_config.out_hidden_size == 2560
+        assert extra_params.vision_config.projector_dims == ((4608, 4608), (4608, 2560))
+        assert extra_params.vision_config.projector_n_instances == 1
+
+    @pytest.mark.parametrize(
+        "bundled_name",
+        [
+            "Qwen--Qwen3.8-Flash-Next_config.json",
+            "Qwen--Qwen3.8-Flash-Next-FP8_config.json",
+        ],
+    )
+    def test_parse_qwen38_flash_next_bundled_config(self, bundled_name):
+        """Both bundled checkpoints parse with the released 48-layer geometry."""
+        config_path = utils._get_model_config_path() / bundled_name
+        with open(config_path) as f:
+            config = json.load(f)
+
+        result = _parse_hf_config_json(config)
+
+        assert result["layers"] == 48
+        assert result["hidden_size"] == 2560
+        assert result["n"] == 24
+        assert result["n_kv"] == 2
+        assert result["d"] == 256
+        assert result["context"] == 262144
+        assert result["topk"] == 10
+        assert result["num_experts"] == 512
+        assert result["moe_inter_size"] == 640
+
+        extra_params = result["extra_params"]
+        assert isinstance(extra_params, common.Qwen4ExpConfig)
+        assert len(extra_params.layer_types) == 48
+        # full_attention_interval=4: 12 QSA layers out of 48.
+        assert extra_params.layer_types.count("full_attention") == 12
+        assert extra_params.layer_types.count("linear_attention") == 36
+        assert extra_params.qsa_block_topk == 512
+        assert extra_params.mtp_num_hidden_layers == 1
+        assert extra_params.shared_expert_inter_size == 640
+
+    def test_parse_qwen38_flash_next_ple_layer_ids_are_one_based(self):
+        """ple_layer_ids [2] means decoder layer index 1, not index 2.
+
+        The runtime tests ``(layer_id + 1) in ple_layer_ids`` and the checkpoint
+        stores the branch at ``model.language_model.layers.1.ple.*``. Getting
+        this wrong moves the PLE branch one layer down and misprices the model.
+        """
+        result = _parse_hf_config_json(self._qwen38_flash_next_config(ple_layer_ids=[2, 5]))
+
+        extra_params = result["extra_params"]
+        assert extra_params.ple_layer_ids == (2, 5)
+        assert extra_params.ple_layer_indices == (1, 4)
+
+    def test_parse_qwen38_flash_next_rejects_out_of_range_ple_layer_id(self):
+        for bad in ([0], [9], [-1]):
+            with pytest.raises(ValueError, match="ple_layer_ids are 1-based"):
+                _parse_hf_config_json(self._qwen38_flash_next_config(ple_layer_ids=bad))
+
+    def test_parse_qwen38_flash_next_rejects_duplicate_ple_layer_id(self):
+        """A repeated id is one runtime branch, not two.
+
+        The runtime tests ``(layer_id + 1) in ple_layer_ids``, so ``[2, 2]``
+        selects layer 2 once and allocates one n-gram table. Accepting the
+        duplicate built two PLE branches and counted two 51.2e9-parameter
+        tables in resident weights.
+        """
+        with pytest.raises(ValueError, match="must not repeat a layer"):
+            _parse_hf_config_json(self._qwen38_flash_next_config(ple_layer_ids=[2, 2]))
+
+    def test_parse_qwen38_flash_next_rejects_unsupported_block_topk(self):
+        """A ratio yielding a block top-k other than 512/2048 is a hard error."""
+        config = self._qwen38_flash_next_config(indexer_budget=1024, indexer_compress_ratio=4)
+        with pytest.raises(ValueError, match="must be 512 or 2048"):
+            _parse_hf_config_json(config)
+
+    def test_parse_qwen38_flash_next_rejects_indivisible_indexer_budget(self):
+        config = self._qwen38_flash_next_config(indexer_budget=2050, indexer_compress_ratio=4)
+        with pytest.raises(ValueError, match="positive multiple of"):
+            _parse_hf_config_json(config)
+
+    @pytest.mark.parametrize("field", ["hc_count", "hc_lowrank"])
+    def test_parse_qwen38_flash_next_rejects_missing_gated_residual(self, field):
+        config = self._qwen38_flash_next_config()
+        config["text_config"][field] = 0
+        with pytest.raises(ValueError, match="hc_count/hc_lowrank"):
+            _parse_hf_config_json(config)
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "ple_embed_dim",
+            "ple_conv_kernel_size",
+            "ngram_size",
+            "heads_per_ngram",
+            "ngram_vocab_size_base",
+            "split_ngram_parts",
+        ],
+    )
+    def test_parse_qwen38_flash_next_rejects_missing_ple_geometry(self, field):
+        """A zero-width PLE field is rejected instead of silently pricing no table.
+
+        With ``ple_embed_dim=0`` the n-gram ``Embedding`` and the two projection
+        GEMMs become zero-width: no error, no FLOPs, and 51.2e9 parameters
+        (12.8 GB/rank at TP8) vanish from the resident-weights inventory.
+        """
+        config = self._qwen38_flash_next_config()
+        config["text_config"][field] = 0
+        with pytest.raises(ValueError, match=f"missing or non-positive.*{field}"):
+            _parse_hf_config_json(config)
+
+    def test_parse_qwen38_flash_next_allows_absent_ple_when_no_layer_carries_it(self):
+        """No ``ple_layer_ids`` means no branch to size, so the fields may be absent."""
+        config = self._qwen38_flash_next_config(ple_layer_ids=[])
+        for field in ("ple_embed_dim", "ngram_vocab_size_base", "split_ngram_parts"):
+            config["text_config"].pop(field)
+
+        extra_params = _parse_hf_config_json(config)["extra_params"]
+
+        assert extra_params.ple_layer_ids == ()
+        assert extra_params.ple_layer_indices == ()
+        assert extra_params.ple_embed_dim == 0
+
+    def test_parse_qwen38_flash_next_rejects_unknown_output_gate_type(self):
+        config = self._qwen38_flash_next_config(output_gate_type="softmax")
+        with pytest.raises(ValueError, match="output_gate_type='sigmoid' only"):
+            _parse_hf_config_json(config)
+
+    def test_parse_qwen38_flash_next_rejects_unknown_layer_type(self):
+        layer_types = ["linear_attention"] * 7 + ["sliding_attention"]
+        config = self._qwen38_flash_next_config(layer_types=layer_types)
+        with pytest.raises(ValueError, match="layer_types must contain only"):
+            _parse_hf_config_json(config)
+
+    def test_parse_qwen38_flash_next_trims_layer_types_including_mtp(self):
+        """A future revision that concatenates MTP draft layer types is trimmed.
+
+        ``layer_types`` sizes the 48 decoder layers; the MTP draft stack is
+        described separately under ``mtp.layer_types``. If a checkpoint starts
+        emitting both in one list, the parser must drop the trailing draft
+        entries instead of rejecting the config.
+        """
+        layer_types = ["linear_attention"] * 3 + ["full_attention"]
+        layer_types = layer_types * 2  # 8 decoder layers
+        config = self._qwen38_flash_next_config(layer_types=layer_types + ["full_attention"])
+
+        result = _parse_hf_config_json(config)
+
+        assert result["layers"] == 8
+        assert len(result["extra_params"].layer_types) == 8
 
     def test_parse_llama4_scout_config(self):
         """Test Llama 4 Scout (VLM, step=1: all-MoE) → HybridMoEConfig with alternating attn pattern."""
@@ -1432,8 +1695,8 @@ class TestHybridMoEModelBuilder:
 class TestGetModelConfigFromHFID:
     """Test getting model config from HuggingFace ID."""
 
-    @patch("aisim.sdk.utils._download_hf_json")
-    @patch("aisim.sdk.utils._download_hf_config")
+    @patch("aisim_core.sdk.utils._download_hf_json")
+    @patch("aisim_core.sdk.utils._download_hf_config")
     def test_successful_download(self, mock_download, mock_download_quant):
         """Test successful download from HuggingFace."""
         mock_config = {
@@ -1455,7 +1718,54 @@ class TestGetModelConfigFromHFID:
         result = get_model_config_from_model_path(model_id)
 
         assert result["architecture"] == "LlamaForCausalLM"  # architecture
-        mock_download.assert_called_once_with(model_id)
+        files = mock_download_quant.call_args.kwargs["files"]
+        assert isinstance(files, hf_model_files.ModelFiles)  # one commit-scoped session for every read
+        mock_download.assert_called_once_with(model_id, files=files)
+        mock_download_quant.assert_called_once_with(model_id, "hf_quant_config.json", raise_on_404=False, files=files)
+
+
+class TestResolveNextnAuto:
+    """``nextn='auto'`` must read both native MTP draft-depth spellings."""
+
+    @staticmethod
+    def _resolve(raw_config, architecture="Qwen4ExpForConditionalGeneration"):
+        info = {"architecture": architecture, "raw_config": raw_config}
+        with patch("aisim_core.sdk.utils.get_model_config_from_model_path", return_value=info):
+            from aisim_core.sdk.config_builders import resolve_nextn_auto
+
+            return resolve_nextn_auto("acme/Fake-Model")
+
+    def test_reads_nested_mtp_num_hidden_layers(self):
+        """Qwen3.8-Flash-Next spells the draft depth ``mtp_num_hidden_layers``.
+
+        Reading only ``num_nextn_predict_layers`` would resolve to 0 and quietly
+        disable MTP for every checkpoint that uses the newer spelling.
+        """
+        raw = {"text_config": {"mtp_num_hidden_layers": 1}}
+        assert self._resolve(raw) == 1
+
+    def test_reads_legacy_num_nextn_predict_layers(self):
+        raw = {"text_config": {"num_nextn_predict_layers": 3}}
+        assert self._resolve(raw) == 3
+
+    def test_flat_config_without_multimodal_text_key(self):
+        raw = {"num_nextn_predict_layers": 2}
+        assert self._resolve(raw, architecture="LlamaForCausalLM") == 2
+
+    def test_absent_keys_mean_no_mtp(self):
+        raw = {"text_config": {}}
+        assert self._resolve(raw) == 0
+
+    def test_conflicting_spellings_raise(self):
+        raw = {"text_config": {"num_nextn_predict_layers": 1, "mtp_num_hidden_layers": 2}}
+        with pytest.raises(ValueError, match="Conflicting MTP draft depth"):
+            self._resolve(raw)
+
+    def test_empty_model_path_raises(self):
+        from aisim_core.sdk.config_builders import resolve_nextn_auto
+
+        with pytest.raises(ValueError, match="requires a model path"):
+            resolve_nextn_auto("")
 
 
 class TestSafeMkdir:
@@ -1463,7 +1773,7 @@ class TestSafeMkdir:
 
     def test_safe_mkdir_exists(self):
         """Test that safe_mkdir function exists and is importable."""
-        from aisim.sdk.utils import safe_mkdir
+        from aisim_core.sdk.utils import safe_mkdir
 
         assert callable(safe_mkdir)
 
@@ -1498,8 +1808,8 @@ class TestKVCacheQuantInference:
         [("NVFP4", "nvfp4", "nvfp4"), ("FP8", "fp8_static", "fp8"), (None, None, None)],
     )
     def test_explicit_none_is_distinct_from_missing_metadata(self, source, kv_algo, weight_algo, gemm, moe):
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         quant = {"quant_algo": weight_algo, "kv_cache_quant_algo": kv_algo}
         raw = {source: {"quantization": quant} if source == "hf_quant_config" else quant}
@@ -1526,8 +1836,8 @@ class TestKVCacheQuantInference:
         ],
     )
     def test_legacy_defaults_and_supported_algorithms_are_unchanged(self, weight_algo, kv_fields, normalized_kv):
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         raw = _attach_inferred_quant_fields({"quantization_config": {"quant_algo": weight_algo, **kv_fields}})
         modes = _infer_quant_modes_from_raw_config(raw)
@@ -1552,16 +1862,16 @@ class TestKVCacheQuantInference:
         ],
     )
     def test_modelopt_nvfp4_kv_declarations(self, kv_declaration):
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         quant = {"quant_method": "modelopt", "quant_algo": "NVFP4", **kv_declaration}
         raw = _attach_inferred_quant_fields({"quantization_config": quant})
         assert _infer_quant_modes_from_raw_config(raw)["kvcache_quant_mode"] is common.KVCacheQuantMode.nvfp4
 
     def test_modelopt_unknown_kv_scheme_string_fails(self):
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         quant = {"quant_method": "modelopt", "quant_algo": "NVFP4", "kv_cache_scheme": "NVFP4_AFFINE"}
         raw = _attach_inferred_quant_fields({"quantization_config": quant})
@@ -1571,8 +1881,8 @@ class TestKVCacheQuantInference:
     @pytest.mark.parametrize("kv_algo", ["not-an-algorithm", "null", ["none"], {"algorithm": "none"}, True])
     @pytest.mark.parametrize("source", ["quantization_config", "hf_quant_config"])
     def test_unknown_or_malformed_kv_algorithms_still_fail(self, kv_algo, source):
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         quant = {"quant_algo": "NVFP4", "kv_cache_quant_algo": kv_algo}
         raw = _attach_inferred_quant_fields({source: {"quantization": quant} if source == "hf_quant_config" else quant})
@@ -1583,8 +1893,8 @@ class TestKVCacheQuantInference:
     @pytest.mark.parametrize("weight_algo", [None, "NVFP4"])
     @pytest.mark.parametrize("kv_algo", [None, "none", "FP8", "bfloat16"])
     def test_deepseek_native_cache_requirement_is_preserved(self, architecture, weight_algo, kv_algo):
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         raw = _attach_inferred_quant_fields(
             {"quantization_config": {"quant_algo": weight_algo, "kv_cache_quant_algo": kv_algo}}
@@ -1619,36 +1929,36 @@ class TestParseCompressedTensorsQuant:
     # --- input guards ---
 
     def test_none_input(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         assert parse_compressed_tensors_quant(None) == (None, frozenset())
 
     def test_non_dict_input(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         assert parse_compressed_tensors_quant("not-a-dict") == (None, frozenset())
 
     def test_empty_config_groups(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         assert parse_compressed_tensors_quant({"config_groups": {}}) == (None, frozenset())
 
     # --- base_algo detection ---
 
     def test_int4_base_algo(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         algo, _ = parse_compressed_tensors_quant(self._make_quant_config(4, "int"))
         assert algo == "int4_wo"
 
     def test_int8_base_algo(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         algo, _ = parse_compressed_tensors_quant(self._make_quant_config(8, "int"))
         assert algo == "int8_wo"
 
     def test_fp8_base_algo(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         algo, _ = parse_compressed_tensors_quant(self._make_quant_config(8, "float"))
         assert algo == "fp8"
@@ -1662,7 +1972,7 @@ class TestParseCompressedTensorsQuant:
     )
     def test_block_fp8_base_algo(self, strategy, block_structure):
         """Either compressed-tensors block signal selects block-scaled FP8."""
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         cfg = self._make_quant_config(8, "float")
         cfg["config_groups"]["group_0"]["weights"].update(
@@ -1677,27 +1987,27 @@ class TestParseCompressedTensorsQuant:
     # --- ignored_categories detection ---
 
     def test_no_ignore_empty_set(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         _, ignored = parse_compressed_tensors_quant(self._make_quant_config(4, "int", ignore=[]))
         assert ignored == frozenset()
 
     def test_attention_pattern_detected(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         _, ignored = parse_compressed_tensors_quant(self._make_quant_config(4, "int", ignore=["re:.*self_attn.*"]))
         assert "attention" in ignored
 
     @pytest.mark.parametrize("pattern", [r"re:.*mlp\.experts\..*", r"re:.*routed_expert_.*"])
     def test_routing_experts_pattern_detected(self, pattern):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         _, ignored = parse_compressed_tensors_quant(self._make_quant_config(4, "int", ignore=[pattern]))
         assert "routing_experts" in ignored
 
     def test_shared_experts_pattern_detected_not_routing(self):
         """re:.*shared_experts.* must categorize as shared_experts, NOT routing_experts."""
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         _, ignored = parse_compressed_tensors_quant(self._make_quant_config(4, "int", ignore=["re:.*shared_experts.*"]))
         assert "shared_experts" in ignored
@@ -1714,9 +2024,9 @@ class TestParseCompressedTensorsQuant:
     )
     @pytest.mark.parametrize("architecture", ["KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"])
     def test_latent_moe_projection_exclusion_preserves_quantized_experts(self, projection, architecture):
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields, parse_compressed_tensors_quant
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields, parse_compressed_tensors_quant
 
         # Synthetic mixed-precision declaration: non-expert projections are
         # BF16, while the expert bank retains four-bit floating-point weights.
@@ -1730,7 +2040,7 @@ class TestParseCompressedTensorsQuant:
         assert modes["moe_quant_mode"] == common.MoEQuantMode.w4a16_mxfp4
 
     def test_dense_mlp_pattern_detected(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         _, ignored = parse_compressed_tensors_quant(
             self._make_quant_config(4, "int", ignore=["re:.*mlp\\.(gate|up|gate_up|down)_proj.*"])
@@ -1738,7 +2048,7 @@ class TestParseCompressedTensorsQuant:
         assert "dense_mlp" in ignored
 
     def test_lm_head_pattern_detected(self):
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         _, ignored = parse_compressed_tensors_quant(self._make_quant_config(4, "int", ignore=["lm_head"]))
         assert "lm_head" in ignored
@@ -1748,7 +2058,7 @@ class TestParseCompressedTensorsQuant:
     def test_kimi_k25_actual_config(self):
         """Kimi K2.5: attention + shared_experts + dense_mlp + lm_head all ignored.
         Only routing experts are quantized → those four categories in ignored set."""
-        from aisim.sdk.utils import parse_compressed_tensors_quant
+        from aisim_core.sdk.utils import parse_compressed_tensors_quant
 
         cfg = self._make_quant_config(
             4,
@@ -1769,8 +2079,8 @@ class TestParseCompressedTensorsQuant:
 
     def test_kimi_k25_maps_to_correct_sdk_modes(self):
         """Kimi K2.5 compressed-tensors config → gemm=bfloat16, moe=int4_wo."""
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
 
         raw_config = {
             "quant_algo": "compressed-tensors",
@@ -1791,8 +2101,8 @@ class TestParseCompressedTensorsQuant:
 
     def test_all_layers_quantized_maps_both_modes(self):
         """No ignore list → both gemm and moe overrides are set."""
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
 
         raw_config = {
             "quant_algo": "compressed-tensors",
@@ -1804,8 +2114,8 @@ class TestParseCompressedTensorsQuant:
 
     def test_redhat_dsv4_maps_block_fp8_attention_and_fp4_experts(self):
         """The real RedHatAI DSV4 quant layout maps attention and experts independently."""
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
 
         fp8_weights = {
             "num_bits": 8,
@@ -1843,9 +2153,9 @@ class TestParseCompressedTensorsQuant:
 
     def test_modelopt_mixed_precision_config_groups_map_sdk_modes(self):
         """ModelOpt MIXED_PRECISION config groups map FP8 dense layers and NVFP4 routed experts."""
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         raw_config = _attach_inferred_quant_fields(
             {
@@ -1891,9 +2201,9 @@ class TestParseCompressedTensorsQuant:
 
     def test_modelopt_mixed_precision_hf_quant_layers_map_sdk_modes(self):
         """Standalone hf_quant_config.json MIXED_PRECISION metadata no longer raises unsupported quant_algo."""
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         raw_config = _attach_inferred_quant_fields(
             {
@@ -1926,9 +2236,9 @@ class TestParseCompressedTensorsQuant:
         q/k/v/o + MSA index projections + dense MLP + shared expert = MXFP8,
         routed experts w1/w2/w3 = NVFP4 group_size 16, kv_cache_quant_algo null.
         """
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         prefix = "language_model.model.layers"
         raw_config = _attach_inferred_quant_fields(
@@ -1965,9 +2275,9 @@ class TestParseCompressedTensorsQuant:
 
     def test_modelopt_mixed_precision_mxfp8_config_group_not_misread_as_per_tensor_fp8(self):
         """A config_groups MXFP8 entry (8-bit float, group_size 32) maps to fp8_block, not fp8_static."""
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         raw_config = _attach_inferred_quant_fields(
             {
@@ -1989,9 +2299,9 @@ class TestParseCompressedTensorsQuant:
 
     def test_modelopt_mixed_precision_mxfp8_wins_over_per_tensor_fp8_for_gemms(self):
         """A checkpoint mixing MXFP8 and per-tensor FP8 dense layers keeps the block-scaled lane."""
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
-        from aisim.sdk.utils import _attach_inferred_quant_fields
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
         raw_config = _attach_inferred_quant_fields(
             {
@@ -2014,8 +2324,8 @@ class TestParseCompressedTensorsQuant:
         assert overrides["moe_quant_mode"] == common.MoEQuantMode.fp8_block
 
     def test_expert_dtype_fp4_is_deepseek_v4_specific(self):
-        from aisim.sdk import common
-        from aisim.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim_core.sdk import common
+        from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
 
         raw_config = {"expert_dtype": "fp4"}
 
@@ -2372,3 +2682,278 @@ def test_combined_ignore_patterns_preserve_expert_bank_exclusion(pattern):
     from aisim_core.sdk.utils import _categorize_ignore_pattern
 
     assert "routing_experts" in _categorize_ignore_pattern(pattern)
+
+
+@pytest.mark.parametrize(
+    "sidecar,bounds",
+    [
+        (None, (131072, 1048576)),
+        ({"min_pixels": 3136, "max_pixels": 1003520}, (3136, 1003520)),
+        ({"size": {"shortest_edge": 3136, "longest_edge": 1003520}}, (3136, 1003520)),
+    ],
+)
+def test_pinned_hub_processor_sidecar_and_inline_fallback(monkeypatch, sidecar, bounds):
+    from copy import deepcopy
+
+    from aisim_core.sdk import fpm_profile
+
+    model, revision = "test/pinned-qwen-vl", "c" * 40
+    raw = deepcopy(_QWEN3VL_HF_CONFIG)
+    raw["preprocessor_config"] = {"min_pixels": 131072, "max_pixels": 1048576}
+    reads = []
+
+    def download(hf_id, filename, *, revision, raise_on_404=True):
+        assert hf_id == model and revision == "c" * 40
+        reads.append(filename)
+        if filename == "config.json":
+            return deepcopy(raw)
+        if filename == "preprocessor_config.json":
+            assert not raise_on_404
+            return deepcopy(sidecar)  # None is the downloader's HTTP-404 result.
+        assert filename == "hf_quant_config.json"
+        return None
+
+    fpm_profile._load_pinned_checkpoint_config.cache_clear()
+    utils._load_model_config_from_model_path.cache_clear()
+    utils.get_model_config_from_model_path.cache_clear()
+    monkeypatch.setattr(utils, "_download_hf_json", download)
+    parsed = utils.get_model_config_from_model_path(model, model_revision=revision)
+    assert (parsed["extra_params"].min_pixels, parsed["extra_params"].max_pixels) == (
+        bounds[0],
+        bounds[1],
+    )
+    assert reads == ["config.json", "hf_quant_config.json", "preprocessor_config.json"]
+
+
+@pytest.mark.parametrize("sidecar", [{"shortest_edge": 3136}, {"shortest_edge": 3136, "longest_edge": 1003520}])
+def test_qwen_processor_sidecar_preserves_unspecified_inline_size_endpoint(tmp_path, sidecar):
+    raw = {**_QWEN3VL_HF_CONFIG, "preprocessor_config": {"size": {"shortest_edge": 131072, "longest_edge": 1048576}}}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps({"size": sidecar}))
+    parsed = get_model_config_from_model_path(str(tmp_path))["extra_params"]
+    assert (parsed.min_pixels, parsed.max_pixels) == (3136, sidecar.get("longest_edge", 1048576))
+
+
+def test_local_checkpoint_tilde_reads_config_and_processor(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps(_QWEN3VL_HF_CONFIG))
+    (checkpoint / "preprocessor_config.json").write_text(json.dumps({"min_pixels": 3136, "max_pixels": 1003520}))
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *_, **__: pytest.fail("local checkpoint used Hub"))
+    relative = utils.get_model_config_from_model_path("~/checkpoint", model_revision="a" * 40)
+    absolute = utils.get_model_config_from_model_path(str(checkpoint), model_revision="a" * 40)
+    assert relative == absolute
+    assert (relative["extra_params"].min_pixels, relative["extra_params"].max_pixels) == (3136, 1003520)
+
+
+@pytest.mark.parametrize("model_info", [False, True])
+def test_moving_hub_alias_resolves_before_metadata_caches(monkeypatch, model_info):
+    from copy import deepcopy
+
+    from aisim_core.sdk import fpm_profile
+    from aisim_core.sdk.models import helpers
+
+    commits = iter(["a" * 40, "b" * 40])
+
+    def resolve(model, revision):
+        return next(commits) if revision == "release-candidate" else revision
+
+    def download(model, filename, *, revision, **kwargs):
+        if filename != "config.json":
+            return None
+        raw = deepcopy(_QWEN3VL_HF_CONFIG)
+        raw["text_config"]["hidden_size"] = 4096 if revision == "a" * 40 else 8192
+        raw["vision_config"]["out_hidden_size"] = raw["text_config"]["hidden_size"]
+        return raw
+
+    monkeypatch.setattr(utils, "_revision_for_resolved_source", resolve)
+    monkeypatch.setattr(utils, "_download_hf_json", download)
+    utils.get_model_config_from_model_path.cache_clear()
+    utils._load_model_config_from_model_path.cache_clear()
+    helpers._get_model_info.cache_clear()
+    fpm_profile._load_pinned_checkpoint_config.cache_clear()
+    load = helpers._get_model_info if model_info else utils.get_model_config_from_model_path
+    first = load("test/moving-qwen", model_revision="release-candidate")
+    second = load("test/moving-qwen", model_revision="release-candidate")
+    pinned = load("test/moving-qwen", model_revision="a" * 40)
+    assert first["hidden_size"] == pinned["hidden_size"] == 4096
+    assert second["hidden_size"] == 8192
+
+
+@pytest.mark.parametrize("metadata", [[], [["sha", "a" * 40]], None, "revision", 5])
+def test_hub_revision_rejects_non_object_metadata(monkeypatch, metadata):
+    monkeypatch.setattr(utils.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(json.dumps(metadata).encode()))
+    with pytest.raises(utils.HuggingFaceDownloadError, match="immutable checkpoint revision"):
+        utils._resolve_hf_revision("synthetic/non-object-revision", "main")
+
+
+@pytest.mark.parametrize("payload", [[], [["architectures", ["LlamaForCausalLM"]]], None])
+def test_pinned_config_requires_json_object(monkeypatch, payload):
+    from aisim_core.sdk import fpm_profile
+
+    monkeypatch.setattr(fpm_profile, "_load_pinned_checkpoint_config", lambda *_: payload)
+    utils._load_model_config_from_model_path.cache_clear()
+    with pytest.raises(ValueError, match="config.json must be an object"):
+        utils.get_model_config_from_model_path("synthetic/non-object-config", model_revision="a" * 40)
+
+
+@pytest.mark.parametrize("model_info", [False, True])
+def test_local_to_hub_source_switch_does_not_reuse_cached_geometry(tmp_path, monkeypatch, model_info):
+    from copy import deepcopy
+
+    from aisim_core.sdk.models import helpers
+
+    monkeypatch.chdir(tmp_path)
+    checkpoint = tmp_path / "org/model"
+    checkpoint.mkdir(parents=True)
+    raw = deepcopy(_QWEN3VL_HF_CONFIG)
+    (checkpoint / "config.json").write_text(json.dumps(raw))
+    load = helpers._get_model_info if model_info else utils.get_model_config_from_model_path
+    before = load("org/model", model_revision="b" * 40)
+    (checkpoint / "config.json").unlink()
+    checkpoint.rmdir()
+    raw["text_config"]["num_hidden_layers"] += 7
+    monkeypatch.setattr(
+        utils, "_download_hf_json", lambda _, filename, **__: deepcopy(raw) if filename == "config.json" else None
+    )
+    after = load("org/model", model_revision="b" * 40)
+    assert after["layers"] == before["layers"] + 7
+
+
+def test_unpinned_model_info_keeps_selected_hub_geometry(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from aisim_core.sdk.models import helpers
+
+    monkeypatch.chdir(tmp_path)
+    model = "test/unpinned-source-race"
+    local = tmp_path / model
+    hub_layers = _QWEN3VL_HF_CONFIG["text_config"]["num_hidden_layers"]
+    local_config = deepcopy(_QWEN3VL_HF_CONFIG)
+    local_config["text_config"]["num_hidden_layers"] = hub_layers + 7
+
+    resolve_source = utils._resolved_model_source
+
+    def select_then_create_shadow(path):
+        source = resolve_source(path)
+        local.mkdir(parents=True)
+        (local / "config.json").write_text(json.dumps(local_config))
+        return source
+
+    monkeypatch.setattr(utils, "_download_hf_config", lambda *_args, **_kwargs: deepcopy(_QWEN3VL_HF_CONFIG))
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_resolved_model_source", select_then_create_shadow)
+        assert helpers._get_model_info(model)["layers"] == hub_layers
+    assert helpers._get_model_info(model)["layers"] == hub_layers + 7
+    (local / "config.json").unlink()
+    local.rmdir()
+    assert helpers._get_model_info(model)["layers"] == hub_layers
+
+
+def test_qwen_partial_sidecar_cannot_invert_pixel_budget(tmp_path):
+    raw = {**_QWEN3VL_HF_CONFIG, "preprocessor_config": {"size": {"shortest_edge": 131072, "longest_edge": 1048576}}}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps({"size": {"shortest_edge": 2097152}}))
+    with pytest.raises(ValueError, match="min_pixels <= max_pixels"):
+        get_model_config_from_model_path(str(tmp_path))
+
+
+@pytest.mark.parametrize("spelling", ["quant_algo", "quantization_algo"])
+@pytest.mark.parametrize("exclusions", [False, True])
+def test_modelopt_sidecar_algorithm_survives_framework_override(tmp_path, spelling, exclusions):
+    raw = dict(_QWEN3VL_HF_CONFIG)
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    quant = {spelling: "NVFP4"}
+    if exclusions:
+        quant["exclude_modules"] = ["lm_head"]
+    (tmp_path / "hf_quant_config.json").write_text(
+        json.dumps({"quantization": quant, "producer": {"name": "modelopt"}})
+    )
+    parsed = get_model_config_from_model_path(str(tmp_path))
+    assert parsed["raw_config"]["quant_algo"] == "nvfp4"
+    from aisim_core.sdk.models import _infer_quant_modes_from_raw_config
+
+    assert _infer_quant_modes_from_raw_config(parsed["raw_config"])["gemm_quant_mode"] == common.GEMMQuantMode.nvfp4
+    if exclusions:
+        assert parsed["raw_config"]["quantization_config"]["quant_method"] == "modelopt"
+
+
+@pytest.mark.parametrize("source", ["~/missing-checkpoint", "./missing-checkpoint", "../missing-checkpoint"])
+def test_missing_explicit_checkpoint_never_uses_hub(tmp_path, monkeypatch, source):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *a, **kw: pytest.fail("local path reached Hub"))
+    monkeypatch.setattr(utils, "_download_hf_config", lambda *a, **kw: pytest.fail("local path reached Hub"))
+    with pytest.raises(ValueError, match="config.json not found at"):
+        get_model_config_from_model_path(source, model_revision="a" * 40)
+
+
+def test_implicit_regular_file_does_not_shadow_a_hub_repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "org").mkdir()
+    (tmp_path / "org" / "model").write_text("file")
+    assert utils._resolved_model_source("org/model") == "org/model"
+    assert utils._resolved_model_source("./org/model") == str(tmp_path / "org" / "model")
+
+
+def test_pinned_processor_ignores_local_directory_created_during_download(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from aisim_core.sdk import fpm_profile
+
+    monkeypatch.chdir(tmp_path)
+    source = "synthetic/racing-qwen"
+    revision = "c" * 40
+    raw = deepcopy(_QWEN3VL_HF_CONFIG)
+
+    def load(model, commit):
+        assert (model, commit) == (source, revision)
+        directory = tmp_path / source
+        directory.mkdir(parents=True)
+        (directory / "preprocessor_config.json").write_text("[]")
+        return raw
+
+    monkeypatch.setattr(fpm_profile, "_load_pinned_checkpoint_config", load)
+
+    def download(model, filename, *, revision, raise_on_404):
+        assert (model, revision) == (source, "c" * 40)
+        if filename == "preprocessor_config.json":
+            return {"min_pixels": 3136, "max_pixels": 1003520}
+        assert filename == "hf_quant_config.json"
+        return None
+
+    monkeypatch.setattr(utils, "_download_hf_json", download)
+    parsed = utils.get_model_config_from_model_path(source, model_revision=revision)
+    assert (parsed["extra_params"].min_pixels, parsed["extra_params"].max_pixels) == (3136, 1003520)
+    parsed["raw_config"]["text_config"]["hidden_size"] = -1
+    assert raw["text_config"]["hidden_size"] == _QWEN3VL_HF_CONFIG["text_config"]["hidden_size"]
+    (tmp_path / source / "preprocessor_config.json").unlink()
+    (tmp_path / source).rmdir()
+    again = utils.get_model_config_from_model_path(source, model_revision=revision)
+    assert again["raw_config"]["text_config"]["hidden_size"] == again["hidden_size"]
+    assert again["hidden_size"] == raw["text_config"]["hidden_size"]
+
+
+@pytest.mark.parametrize("inline", [[], None, ""])
+def test_qwen_rejects_invalid_inline_processor(tmp_path, inline):
+    raw = {**_QWEN3VL_HF_CONFIG, "preprocessor_config": inline}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="preprocessor_config must be an object"):
+        utils.get_model_config_from_model_path(str(tmp_path))
+
+
+@pytest.mark.parametrize("producer", [None, {"name": "other"}])
+def test_quant_exclusions_require_modelopt_identity(producer):
+    sidecar = {"quantization": {"quant_algo": "NVFP4", "exclude_modules": ["*"]}, "producer": producer}
+    with pytest.raises(ValueError, match="producer.name=modelopt"):
+        utils._attach_hf_quant_config({"vision_config": {}}, sidecar)
+
+
+def test_kimi_image_processor_rejects_conflicting_explicit_side_limits():
+    with pytest.raises(ValueError, match="conflicting explicit image side limits"):
+        utils._kimi_processor_limits(
+            {"media_proc_cfg": {"patch_limit_on_one_side": 512}, "size": {"max_height": 16, "max_width": 16}},
+            {"patch_size": 14},
+        )

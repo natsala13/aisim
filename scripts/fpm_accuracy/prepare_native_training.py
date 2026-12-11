@@ -5,9 +5,11 @@
 
 Reads ROLE.selection.json and receipts/ROLE.capture.json under --run-dir. Each
 selection entry supplies path (relative to the run), sha256, first_line and
-last_line (inclusive, one range per file, in reviewed segment order). The capture
-report must be valid for this role. The user selects the workload population;
-this helper cannot identify smoke, warmup or drain from a busy record.
+last_line (inclusive), with files in reviewed segment order. A file may have
+several ranges, to leave out rows between them such as a client's warmup: list
+them one after another, in line order, without overlap. The capture report must
+be valid for this role. The user selects the workload population; this helper
+cannot identify smoke, warmup or drain from a busy record.
 
 Writes selected/ROLE.{train,test}.jsonl and receipts/ROLE.selection.json. Busy
 native lines remain byte-for-byte unchanged; idle rows are excluded. Training
@@ -158,11 +160,15 @@ def prepare(run, role, mode="train-test"):
                 digest not in offline["forbidden_hashes"] and path not in offline["forbidden_paths"],
                 "online feedback cannot reuse an offline capture source or train/test output",
             )
-        require(digest not in seen, "source repeated in selection; use one reviewed range per file")
-        seen.add(digest)
         first, last = entry["first_line"], entry["last_line"]
         require(type(first) is int and type(last) is int and 1 <= first <= last, "invalid inclusive line range")
-        sources.append((path, digest, first, last))
+        if sources and sources[-1][1] == digest:
+            require(first > sources[-1][2][-1][1], "ranges of one source must be in line order and must not overlap")
+            sources[-1][2].append((first, last))
+            continue
+        require(digest not in seen, "source repeated in selection; list the ranges of one file together")
+        seen.add(digest)
+        sources.append((path, digest, [(first, last)]))
 
     targets = {part: run / f"selected/{role}.{part}.jsonl" for part in (("online",) if online else ("train", "test"))}
     receipt_path = run / f"receipts/{role}{suffix}.selection.json"
@@ -174,11 +180,14 @@ def prepare(run, role, mode="train-test"):
     last_observed = offline["latest_observed"] if online else None
     with ExitStack() as stack:
         outputs = {part: stack.enter_context(Path(str(path) + ".partial").open("xb")) for part, path in targets.items()}
-        for path, digest, first, last in sources:
+        for path, digest, ranges in sources:
             opener = gzip.open if path.suffix == ".gz" else Path.open
-            number = 0
+            number, later = 0, iter(ranges)
+            first, last = next(later)
             with opener(path, "rb") as source:
                 for number, line in enumerate(source, 1):
+                    if number > last:
+                        first, last = next(later, (first, last))
                     if not first <= number <= last:
                         excluded["outside_selected_ranges"] += 1
                         continue
@@ -216,7 +225,7 @@ def prepare(run, role, mode="train-test"):
                     require(line.endswith(b"\n"), "expected complete native JSONL lines")
                     outputs[part].write(line)
                     totals[f"{part}:{kind}"] += 1
-            require(number >= last, "selected range extends beyond the source")
+            require(number >= ranges[-1][1], "selected range extends beyond the source")
             require(file_hash(path) == digest, "source changed during selection")
         require(
             all(output.tell() > 0 for output in outputs.values()),

@@ -194,7 +194,9 @@ def test_credentialed_jobs_declare_the_environment_and_check_out_main():
         document = load(name)
         for job_id in job_ids:
             job = document["jobs"][job_id]
-            assert job["environment"] == WHEEL_JOBS.get(job_id, ENVIRONMENT), job_id
+            environment = job["environment"]
+            name_expression = environment["name"] if isinstance(environment, dict) else environment
+            assert name_expression == WHEEL_JOBS.get(job_id, ENVIRONMENT), job_id
             trusted = [s for s in job["steps"] if s.get("with", {}).get("path") == "trusted"]
             assert len(trusted) == 1, job_id
             assert trusted[0]["with"] == {"ref": "main", "path": "trusted", "persist-credentials": "false"}

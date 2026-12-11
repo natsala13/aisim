@@ -23,6 +23,7 @@ from aisim_core.data.fpm_checks import check_fpm_dataset, check_fpm_entry, check
 from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
     NATIVE_REQUIRED_COLUMNS,
+    PREDICTION_ROLES,
     FpmContractError,
     FpmLibraryMetadata,
     FpmMeasurementManifest,
@@ -42,6 +43,7 @@ from aisim_core.data.schemas import SCHEMA_MODELS, check_snapshots, render_snaps
 from aisim_core.sdk import RustForwardPassPerfModel, engine, memory
 from aisim_core.sdk.fpm_profile import _require_forward_pass_profile_memory, load_fpm_profile
 from tests.unit.sdk.test_fpm_profile import (  # noqa: F401
+    PROFILE_REVISION,
     _fail_graph,
     _request,
     _write_external_profile_pair,
@@ -134,7 +136,7 @@ def profile(profile_dict, monkeypatch):  # noqa: F811
     return profile_dict
 
 
-def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=False, sidecar_extra=None):
+def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=False, sidecar_extra=None, version=6):
     """Write one published-shaped entry. Measurement files exist only on request, to prove they are never needed."""
     directory = root / ENTRY / "fpm"
     directory.mkdir(parents=True, exist_ok=True)
@@ -145,6 +147,21 @@ def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=F
     sidecar = json.loads(source.with_suffix(".metadata.json").read_text())
     source.with_suffix(".metadata.json").unlink()
     parquet = directory / "fpm_forward_perf.parquet"
+    if version == 7:
+        table = pq.read_table(parquet)
+        for name, value in {
+            "model_config_sha256": "",
+            "execution_profile": "full",
+            "engram_residency": "none",
+            "input_modality": "text",
+        }.items():
+            values = pa.array([value] * len(table))
+            if name in table.column_names:
+                table = table.set_column(table.column_names.index(name), name, values)
+            else:
+                table = table.append_column(name, values)
+        pq.write_table(table, parquet)
+    sidecar["schema_version"] = version
     sidecar["parquet_sha256"] = _sha(parquet.read_bytes())
     sidecar["configuration_selector"] = {"tp": 4, "pp": 1, "dp": 1, "moe_tp": 4, "moe_ep": 1, "cp": 1}
     if resources is not None:
@@ -157,7 +174,7 @@ def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=F
             f"{ENTRY}/fpm/fpm_forward_perf.parquet",
             "fpm-library",
             "parquet",
-            "aic_fpm_forward_perf/v6",
+            f"aic_fpm_forward_perf/v{version}",
             rows=sidecar["row_count"],
         ),
         _artifact(root, f"{ENTRY}/fpm/fpm_forward_perf.metadata.json", "fpm-library-metadata", "json", "unversioned"),
@@ -237,8 +254,9 @@ def load(root, config, tmp_path, **kwargs):
 # ------------------------------------------------------------------ loader on library + metadata only
 
 
-def test_loader_builds_a_model_from_library_and_metadata_only(root, profile, tmp_path):
-    make_entry(root, profile, resources=RESOURCES)  # no measurement or legacy file exists on disk
+@pytest.mark.parametrize("version", [6, 7])
+def test_loader_builds_a_model_from_library_and_metadata_only(root, profile, tmp_path, version):
+    make_entry(root, profile, resources=RESOURCES, version=version)  # no measurement or legacy file exists on disk
     assert not (root / ENTRY / "measurements/manifest.json").exists()
     data = load(root, user_config(profile), tmp_path)
     assert data.kind == "library" and data.resource_sources == ("metadata",)
@@ -580,7 +598,7 @@ def test_resources_without_profile_require_the_selected_topology(root, profile, 
         ("enable_wideep", False, True),
         ("enable_eplb", False, True),
         ("model_path", "MiniMaxAI/MiniMax-M2.7", "other/model"),
-        ("model_revision", "profile-test-fixture-v1", "other-revision"),
+        ("model_revision", PROFILE_REVISION, "b" * 40),
     ],
 )
 def test_resources_only_fill_profiles_matching_selector(root, profile, tmp_path, field, matching, different):
@@ -1201,11 +1219,340 @@ def test_library_schema_versions(tmp_path):
         return path
 
     assert read_library_metadata(sidecar(6))["schema_version"] == 6
-    for version in (7, 8):
+    version7 = sidecar(7)
+    document = json.loads(version7.read_text())
+    document.update(
+        coordinate_system="iteration_totals_balanced_v1",
+        measurement_policy="dynamo_native_single_sample_v1",
+        system="h200_sxm",
+        backend="vllm",
+        backend_version="1",
+    )
+    version7.write_text(json.dumps(document))
+    assert read_library_metadata(version7)["schema_version"] == 7
+    for version in (8, 9):
         with pytest.raises(FpmContractError, match=f"v{version} is not supported yet.*follow-up"):
             read_library_metadata(sidecar(version))
     with pytest.raises(FpmContractError, match="unsupported FPM library schema version 5"):
         read_library_metadata(sidecar(5))
+
+
+@pytest.mark.parametrize("missing", ["model_config_sha256", "execution_profile", "engram_residency", "input_modality"])
+def test_v7_library_requires_recorded_execution_columns(root, profile, missing):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, profile, version=7)
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    pq.write_table(pq.read_table(parquet).drop([missing]), parquet)
+    sidecar = parquet.with_suffix(".metadata.json")
+    metadata = json.loads(sidecar.read_text())
+    metadata["parquet_sha256"] = _sha(parquet.read_bytes())
+    sidecar.write_text(json.dumps(metadata))
+    _refresh_prediction_manifest(root)
+    findings = check_fpm_entry(root, MANIFEST)
+    assert any(f.code == "library-columns" and missing in f.message for f in findings)
+
+    manifest = json.loads((root / MANIFEST).read_bytes())
+    manifest["artifacts"] = [a for a in manifest["artifacts"] if a["role"] in {"fpm-library", "fpm-library-metadata"}]
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    published = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
+    assert any(f.code == "library-columns" and missing in f.message for f in published)
+
+
+@pytest.mark.parametrize("declared_version,sidecar_version", [(6, 6), (6, 7), (7, 6), (7, 7)])
+def test_library_schema_must_match_sidecar(root, profile, declared_version, sidecar_version):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, profile, version=7)
+    manifest_path = root / MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    manifest["artifacts"][0]["schema"] = f"aic_fpm_forward_perf/v{declared_version}"
+    manifest_path.write_text(json.dumps(manifest))
+    path = root / ENTRY / "fpm/fpm_forward_perf.metadata.json"
+    metadata = json.loads(path.read_text())
+    metadata["schema_version"] = sidecar_version
+    path.write_text(json.dumps(metadata))
+    _refresh_prediction_manifest(root)
+    manifest = json.loads(manifest_path.read_text())
+    manifest["artifacts"] = [artifact for artifact in manifest["artifacts"] if artifact["role"] in PREDICTION_ROLES]
+    manifest_path.write_text(json.dumps(manifest))
+    expected = [] if declared_version == sidecar_version else ["library-schema"]
+    assert [f.code for f in check_fpm_entry(root, MANIFEST)] == expected
+    assert [
+        f.code for f in check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
+    ] == expected
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_disclosure_scans_moved_fpm_bytes(root, profile, sensitive):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, profile, version=7)
+    table = pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet")
+    if sensitive:
+        # A footer-only value must be scanned from the verified physical file, even if a clean shadow exists.
+        table = table.replace_schema_metadata({b"diagnostic": b"/home/private/source"})
+        _republish_library(root, table)
+    manifest = json.loads((root / MANIFEST).read_text())
+    manifest["artifacts"] = [artifact for artifact in manifest["artifacts"] if artifact["role"] in PREDICTION_ROLES]
+    for artifact in manifest["artifacts"]:
+        artifact["path"] = artifact["path"].replace("data/fpm/", "data/", 1)
+    if sensitive:
+        shadow = root / manifest["artifacts"][0]["path"]
+        shadow.parent.mkdir(parents=True)
+        pq.write_table(table.replace_schema_metadata(None), shadow)
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    index = "data/fpm/index.json"
+    (root / index).write_text(
+        json.dumps({"schema_version": "aisim-category-index/v1", "category": "fpm", "entries": []})
+    )
+    catalog = root / "catalog/dataset.json"
+    catalog.parent.mkdir(exist_ok=True)
+    catalog.write_text(
+        json.dumps(
+            {
+                "schema_version": "aisim-dataset-index/v1",
+                "dataset_id": "org/test",
+                "categories": {
+                    "fpm": {
+                        "root": "data/fpm",
+                        "layout": "category",
+                        "index": _artifact(root, index, "category-index", "json", "aisim-category-index/v1"),
+                    }
+                },
+            }
+        )
+    )
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
+    if sensitive:
+        assert any(f.code == "local-path" and f.path == manifest["artifacts"][0]["path"] for f in findings)
+    else:
+        assert findings == []
+
+
+def test_disclosure_retains_pair_and_integrity_findings(root, profile):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, profile, version=7)
+    manifest = json.loads((root / MANIFEST).read_text())
+    manifest["artifacts"] = [a for a in manifest["artifacts"] if a["role"] in PREDICTION_ROLES]
+    manifest["configuration_id"] = "cfg-" + "0" * 64
+    manifest["artifacts"][0]["sha256"] = "0" * 64
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
+    assert sorted(f.code for f in findings) == ["configuration-identity", "hash-mismatch"]
+
+
+def test_native_stamp_exception_is_limited_to_the_prediction_table(root, profile):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, profile, version=7, with_measurements=True)
+    manifest = json.loads((root / MANIFEST).read_text())
+    manifest["artifacts"] = [a for a in manifest["artifacts"] if a["role"] in {*PREDICTION_ROLES, *EVALUATION_ROLES}]
+    measurement = next(a for a in manifest["artifacts"] if a["role"] == "measurement-data")
+    measurement["schema"] = manifest["artifacts"][0]["schema"]
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
+    assert any("schema" in f.message and measurement["path"].split("/")[-1] in f.message for f in findings)
+
+
+@pytest.mark.parametrize(
+    "variant,expected",
+    [
+        ("original", []),
+        ("changed", ["artifact-schema"]),
+        ("footer", ["local-path"]),
+        ("mismatched-pair", ["artifact-schema", "library-schema", "local-path"]),
+    ],
+)
+def test_unstamped_provenance_requires_the_verified_native_phase(root, profile, variant, expected):
+    from aisim_core.data.redaction import check_publishable
+
+    make_entry(root, profile, version=7)
+    if variant == "mismatched-pair":
+        _republish_library(root, schema_version=6, provenance_note="/home/private/host")
+    manifest = json.loads((root / MANIFEST).read_text())
+    manifest["artifacts"] = [a for a in manifest["artifacts"] if a["role"] in PREDICTION_ROLES]
+    library = manifest["artifacts"][0]
+    table = pq.read_table(root / library["path"], filters=[("workload_kind", "==", "prefill")])
+    if variant == "changed":
+        table = _with_column(table, "latency_ms", [17.5] * len(table)).select(table.column_names)
+    if variant == "footer":
+        table = table.replace_schema_metadata({b"diagnostic": b"/home/private/host"})
+    rel = f"{ENTRY}/fpm/provenance/sources/prefill/fpm_forward_perf.parquet"
+    (root / rel).parent.mkdir(parents=True)
+    pq.write_table(table, root / rel)
+    manifest["artifacts"].insert(
+        0, _artifact(root, rel, "measurement-provenance", "parquet", library["schema"], rows=len(table))
+    )
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    findings = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
+    assert {f.code for f in findings} == set(expected)
+
+
+def test_unreadable_execution_column_returns_one_finding(root, profile, monkeypatch):
+    make_entry(root, profile, version=7)
+    read = pq.ParquetFile.iter_batches
+
+    def unreadable_page(file, **kwargs):
+        if "model_config_sha256" in (kwargs.get("columns") or []):
+            raise OSError("unreadable model_config_sha256 page")
+        return read(file, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", unreadable_page)
+    findings = check_fpm_entry(root, MANIFEST)
+    assert [(f.code, f.message) for f in findings] == [
+        ("library-rows", "cannot scan the library rows: unreadable model_config_sha256 page")
+    ]
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_v7_native_median_rows_validate_stage_and_predict(root, profile_dict, tmp_path, backend, monkeypatch):  # noqa: F811
+    from tests.unit.sdk.test_fpm_forward import _median_metrics, _median_pair_request
+
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    config, _, source_metadata = _median_pair_request(tmp_path, backend, tp=4)
+    make_entry(root, profile_dict, version=7)
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    source = Path(config.estimator_config["fpm_interpolation"]["fpm_parquet_path"])
+    table = pq.read_table(source)
+    shutil.copyfile(source.with_suffix(".metadata.json"), parquet.with_suffix(".metadata.json"))
+    _republish_library(root, table)
+    manifest = json.loads((root / MANIFEST).read_text())
+    manifest["identity"].update(
+        hardware=config.system, model=config.model, framework=backend, framework_version=config.backend_version
+    )
+    identity = Identity.model_validate(manifest["identity"])
+    manifest["configuration_id"] = configuration_id("fpm", "execution-profile", identity)
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    assert check_fpm_entry(root, MANIFEST) == []
+    data = load(root, None, tmp_path, systems_paths=config.systems_paths)
+    try:
+        request = config.to_dict()
+        request["systems_paths"] = [str(data.systems_root)]
+        request["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"] = str(data._staged.parquet_path)
+        assert data._staged.metadata["measurement_policy"] == source_metadata["measurement_policy"]
+        model = RustForwardPassPerfModel.best_available(request)
+        try:
+            assert model.estimate_forward_pass_time_ms(_median_metrics("decode", 512)) == pytest.approx(7.125)
+        finally:
+            model.close()
+    finally:
+        data.close()
+    _republish_library(root, _with_column(table, "measurement_repeats", [3] * len(table)))
+    assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["library-measurement-policy"]
+    _republish_library(root, table, schema_version=6)
+    with pytest.raises(FpmContractError, match="measurement_policy"):
+        read_library_metadata(parquet.with_suffix(".metadata.json"))
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+def test_v7_cuda_timing_requires_its_matching_execution_and_sample_contract(root, profile, speculative, tmp_path):
+    from aisim_core.sdk.fpm_identity import speculative_execution_identity
+
+    make_entry(root, profile, resources={**RESOURCES, "runtime_memory": RUNTIME_MEMORY}, version=7)
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    table = pq.read_table(parquet)
+    policy = "vllm_native_fpm_model_step_cuda_v1" if speculative else "vllm_native_ar_model_step_cuda_v1"
+    descriptor = {
+        "kind": "speculative_round",
+        "method": "mtp",
+        "num_draft_tokens": 2,
+        "draft_model": "test/draft",
+        "draft_revision": "b" * 40,
+        "timing_scope": "model_step_cuda",
+    }
+    selector = speculative_execution_identity(profile["model_revision"], descriptor)[1]
+    for name, value in dict(
+        measurement_policy=policy,
+        timing_scope="model_step_cuda",
+        measurement_reduction="actual_upper_median",
+        source_sample_count=5,
+        execution_profile=selector if speculative else "full",
+    ).items():
+        table = _with_column(table, name, [value] * len(table))
+    _republish_library(root, table, measurement_policy=policy, timing_scope="model_step_cuda")
+    assert check_fpm_entry(root, MANIFEST) == []
+    if speculative:
+        profile["deployments"][0]["execution_profile"] = descriptor
+    config = user_config(profile)
+    config["nextn"] = descriptor["num_draft_tokens"] if speculative else 0
+    data = load(root, config, tmp_path)
+    try:
+        model = RustForwardPassPerfModel.best_available(data.config)
+        try:
+            decode = {"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 1}}
+            assert model.estimate_forward_pass_time_ms(decode) == pytest.approx(3.0)
+        finally:
+            model.close()
+    finally:
+        data.close()
+    for name, value in [("source_sample_count", 1), ("execution_profile", "full" if speculative else selector)]:
+        _republish_library(root, _with_column(table, name, [value] * len(table)))
+        assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["library-measurement-policy"]
+    if speculative:
+        for name, value in [
+            ("execution_profile", "speculative_round_invalid"),
+            ("execution_profile", selector.replace("{", "{ ", 1)),
+            ("execution_profile", selector.replace("mtp", "unknown")),
+            ("dp", 2),
+            ("pp", 2),
+            ("cp", 2),
+            ("dcp", 2),
+            ("tp", 0),
+            ("moe_ep", 2),
+            ("moe_tp", 2),
+            ("enable_wideep", True),
+            ("enable_eplb", True),
+            ("engram_residency", "resident"),
+            ("input_modality", "video"),
+        ]:
+            _republish_library(root, _with_column(table, name, [value] * len(table)))
+            assert "library-execution-identity" in {f.code for f in check_fpm_entry(root, MANIFEST)}, (name, value)
+            if value == "speculative_round_invalid" or (name, value) == ("dp", 2):
+                staged = load(root, config, tmp_path / name)
+                try:
+                    with pytest.raises((ValueError, RuntimeError), match="unsupported speculative_round|vLLM pure TP"):
+                        RustForwardPassPerfModel.best_available(staged.config)
+                finally:
+                    staged.close()
+        _republish_library(root, _with_column(table, "moe_tp", [1] * len(table)))
+        assert check_fpm_entry(root, MANIFEST) == []
+
+
+@pytest.mark.parametrize(
+    "phase,kv,seed,bound,allowed",
+    [
+        ("decode", 1, None, True, False),
+        ("decode", 1, "real_kv", True, True),
+        ("prefill", 1, None, True, False),
+        ("prefill", 1, "real_kv", True, True),
+        ("prefill", 0, None, True, True),
+        ("decode", 1, None, False, True),
+    ],
+)
+def test_v7_publication_seed_matches_native_admission(root, profile, tmp_path, phase, kv, seed, bound, allowed):
+    make_entry(root, profile, resources=RESOURCES, version=7)
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    table = pq.read_table(parquet).drop(["kv_seed_regime"])
+    if bound:
+        row = next(r for r in table.to_pylist() if r["workload_kind"] == phase)
+        row.update(model_config_sha256="e" * 64, total_kv_read_tokens=kv)
+        table = pa.concat_tables([table, pa.Table.from_pylist([row], schema=table.schema)])
+    if seed is not None:
+        table = _with_column(table, "kv_seed_regime", [seed] * len(table))
+    _republish_library(root, table, row_count=len(table))
+    assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ([] if allowed else ["library-kv-seed"])
+    data = load(root, user_config(profile), tmp_path)
+    try:
+        if allowed:
+            model = RustForwardPassPerfModel.best_available(data.config)
+            model.close()
+        else:
+            with pytest.raises((ValueError, RuntimeError), match="requires real_kv provenance"):
+                RustForwardPassPerfModel.best_available(data.config)
+    finally:
+        data.close()
 
 
 RECONSTRUCTED_ROW = {
@@ -1409,7 +1756,7 @@ def test_entry_checks_report_roles_hashes_and_sidecar_agreement(root, profile):
         "missing-role"
     }
     assert check(lambda d: d["artifacts"][0].update(sha256="0" * 64)) == {"hash-mismatch"}
-    assert check(lambda d: d["artifacts"][0].update(schema="aic_fpm_forward_perf/v7")) == {
+    assert check(lambda d: d["artifacts"][0].update(schema="aic_fpm_forward_perf/v8")) == {
         "library-schema",
         "hash-mismatch",  # an unstamped table is accepted only under the supported schema id
     }
@@ -1516,6 +1863,70 @@ def test_fpm_schema_snapshots_are_registered_and_current():
     schema = json.loads(render_snapshot("aic_fpm_forward_perf.metadata/v6"))
     assert "resources" in schema["properties"] and "resources" not in schema.get("required", [])
     assert schema["properties"]["schema_name"]["const"] == "aic_fpm_forward_perf"
+
+
+@pytest.mark.parametrize(
+    "policy,backend,evidence",
+    [
+        ("vllm_native_ar_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
+        ("vllm_native_fpm_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
+        ("vllm_native_fpm_prefix_seed_median_v1", "vllm", {"warmup_repeats": 5, "measurement_repeats": 10}),
+        ("sglang_native_fpm_radix_seed_median_v1", "sglang", {"warmup_repeats": 5, "measurement_repeats": 10}),
+        ("dynamo_native_single_sample_v1", "vllm", {}),
+        ("per_row_single_sample_or_median_of_3", "vllm", {}),
+        ("per_row_single_sample_or_full_grid_median_v1", "vllm", {}),
+    ],
+)
+def test_v7_sidecar_schema_requires_policy_evidence(root, profile, policy, backend, evidence):
+    from aisim_core.data.fpm_library import FpmLibraryMetadataV7
+
+    make_entry(root, profile, version=7)
+    sidecar = json.loads((root / ENTRY / "fpm/fpm_forward_perf.metadata.json").read_text())
+    sidecar.update(measurement_policy=policy, backend=backend, **evidence)
+    schema = Draft202012Validator(json.loads(render_snapshot("aic_fpm_forward_perf.metadata/v7")))
+    schema.validate(sidecar)
+    FpmLibraryMetadataV7.model_validate(sidecar)
+    for name in evidence:
+        for invalid in ({key: value for key, value in sidecar.items() if key != name}, {**sidecar, name: 3}):
+            assert not schema.is_valid(invalid)
+            with pytest.raises(ValueError):
+                FpmLibraryMetadataV7.model_validate(invalid)
+    if evidence:
+        assert not schema.is_valid({**sidecar, "backend": "other"})
+
+
+@pytest.mark.parametrize("version", [6, 7])
+def test_sidecar_requires_a_measurement_policy_since_v7(root, profile, version):
+    make_entry(root, profile, version=version)
+    path = root / ENTRY / "fpm/fpm_forward_perf.metadata.json"
+    metadata = json.loads(path.read_text())
+    schema = Draft202012Validator(json.loads(render_snapshot(f"aic_fpm_forward_perf.metadata/v{version}")))
+    schema.validate(metadata)
+    assert read_library_metadata(path)["measurement_policy"] == metadata.pop("measurement_policy")
+    path.write_text(json.dumps(metadata))
+    assert schema.is_valid(metadata) is (version == 6)
+    if version == 6:
+        assert "measurement_policy" not in read_library_metadata(path)
+    else:
+        with pytest.raises(FpmContractError, match="measurement_policy"):
+            read_library_metadata(path)
+
+
+@pytest.mark.parametrize("version", [6, 7])
+@pytest.mark.parametrize("phase,prefill", [("decode", 8), ("prefill", 0), ("other", 1)])
+def test_publication_rejects_coordinates_inconsistent_with_the_phase(root, profile, tmp_path, version, phase, prefill):
+    make_entry(root, profile, resources=RESOURCES, version=version)
+    table = pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet")
+    table = _with_column(table, "workload_kind", [phase] * len(table))
+    table = _with_column(table, "total_prefill_tokens", [prefill] * len(table))
+    _republish_library(root, table)
+    assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["library-coordinates"]
+    data = load(root, user_config(profile), tmp_path)
+    try:
+        with pytest.raises((ValueError, RuntimeError), match="carrying prefill|no prefill|unknown workload_kind"):
+            RustForwardPassPerfModel.best_available(data.config)
+    finally:
+        data.close()
 
 
 def test_sidecar_model_accepts_published_shapes_and_validates_resources():
@@ -1905,7 +2316,7 @@ def test_loader_checks_library_schema_even_with_matching_stamp(root, profile, tm
     ]
     path.write_text(json.dumps(document))
     if schema == "aic_fpm_forward_perf/v7":
-        with pytest.raises(ValueError, match="unsupported FPM library schema ID"):
+        with pytest.raises(ValueError, match="library schema differs from the sidecar"):
             load(root, user_config(profile), tmp_path)
         assert not (tmp_path / "staged").exists()
     else:
@@ -2110,8 +2521,9 @@ def test_stamp_exception_covers_only_the_supported_library_schema(tmp_path):
         )
 
     assert _verify(tmp_path, artifact("aic_fpm_forward_perf/v6")) == path
+    assert _verify(tmp_path, artifact("aic_fpm_forward_perf/v7")) == path
     with pytest.raises(ValueError, match="schema ID"):
-        _verify(tmp_path, artifact("aic_fpm_forward_perf/v7"))
+        _verify(tmp_path, artifact("aic_fpm_forward_perf/v8"))
 
 
 def test_topology_aliases_select_like_their_canonical_names():
@@ -2540,7 +2952,7 @@ def test_library_declaration_is_validated_before_the_format_branch(root, profile
     manifest = Manifest.model_validate_json((root / MANIFEST).read_bytes())
     library = next(a for a in manifest.artifacts if a.role == "fpm-library")
     assert _verify(root, library).is_file()
-    for update in ({"format": "json"}, {"rows": None}, {"artifact_schema": "aic_fpm_forward_perf/v7"}):
+    for update in ({"format": "json"}, {"rows": None}, {"artifact_schema": "aic_fpm_forward_perf/v8"}):
         with pytest.raises(ValueError, match="fpm-library|FPM library schema"):
             _verify(root, library.model_copy(update=update))
 

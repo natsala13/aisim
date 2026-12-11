@@ -194,7 +194,8 @@ The exporter, Pages validator, and browser restrict evaluated branch names to
 `main` or `release/[A-Za-z0-9][A-Za-z0-9._/-]*`, without a trailing slash, and
 commits to 40 lowercase hex characters. Nested release names such as
 `release/0.13.0/rc1` are allowed. Evaluated snapshots must include matching bundled AIC (legacy CLI) provenance;
-only historical snapshots may omit it. The browser checks catalog status and evaluated identity against the
+only historical snapshots may omit it. A wheel without the legacy CLI still records that source, without
+`cli_entry_point`. The browser checks catalog status and evaluated identity against the
 loaded summary before rendering. Contradictory evidence fails visibly rather
 than displaying another branch's results. A missing catalog permits direct
 source preview, whose label is derived from the loaded summary itself.
@@ -262,8 +263,11 @@ gh workflow run e2e-accuracy.yml --repo ai-dynamo/aisim --ref main \
 
 The SHA must belong to `main` or the selected `release/*` branch. Manual runs build
 one wheel from that revision. Reused nightly wheels require matching checksums
-and producer provenance. The main-branch campaign code checks both the installed
-legacy CLI and native runtime against that wheel. Historical release revisions
+and producer provenance. The main-branch campaign code checks the installed
+native runtime, and the legacy CLI when the wheel contains one, against that wheel.
+A wheel without the legacy CLI is evaluated by replay only; see
+[E2E accuracy campaigns](../../docs/ci/accuracy.md#e2e-accuracy-campaigns).
+Historical release revisions
 must support these public APIs and the manylinux builder; an incompatible revision
 fails without replacing its published evidence.
 
@@ -471,7 +475,11 @@ Its `runtime.cli_entry_point` is `"aisim.legacy_cli.entrypoint:main"` or
 matching `baseline_api` and `config_adapter`; the public `aic_source` retains
 `cli_entry_point`. Both the site builder and browser validate the supported
 entry points, and the provenance panel displays the recorded value. Historical
-summaries without this field remain readable. Its `status`
+summaries without this field remain readable. A producer whose wheel has no
+legacy CLI sets `baseline_api`, `config_adapter` and `cli_entry_point` to `null`
+and marks every row `aic_status: "unsupported"`; the builder then omits
+`cli_entry_point` from the public `aic_source` and rejects any other AIC row
+status. Its `status`
 is `"complete"`. The producer's `aic_commit_sha` identifies that AISim
 commit. Branch publication rejects a baseline from another repository or
 revision, an incomplete baseline, or inconsistent producer documents.
@@ -837,7 +845,8 @@ Raw traces, token arrays, local paths, and logs remain private. Only explicit
 numerical projections and approved source links enter the public payload.
 
 New `self_collected` publications require exactly the eight silicon feature rows
-from the [collection skill](../../.agents/skills/aisim-agentx-collect/SKILL.md).
+from the [AgentX collection guide](../../.agents/skills/aisim-onboard-validate/references/agentx-collect.md)
+of the `aisim-onboard-validate` skill.
 Configured states must be resolved, including evidenced `not_applicable` values;
 observed use may remain unknown. Enabled sub-block reuse requires positive
 `match_granularity_tokens` and `block_size`, hybrid caching requires `cache_types`,

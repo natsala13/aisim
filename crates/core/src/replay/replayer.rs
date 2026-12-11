@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cache-salt behavior adapted from SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// `trtllm_adp` adapts TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77
+// (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 //! Public replay facade over the mechanically moved topology runtimes.
 
@@ -13,10 +15,10 @@ use std::time::Instant;
 use anyhow::Result as AnyResult;
 use uuid::Uuid;
 
-use crate::engine::KvEvictionPolicy;
 use crate::engine::belady::BeladyOracle;
 #[cfg(test)]
 use crate::engine::belady::input_sequence_hashes;
+use crate::engine::{KvEvictionPolicy, NextnAcceptanceSampling};
 use crate::replay::OfflineDisaggReplayConfig;
 use crate::replay::agg::AggRuntimeImpl;
 use crate::replay::artifact::{
@@ -30,7 +32,7 @@ use crate::replay::components::{
 use crate::replay::core::round_robin::{AggregatedRoundRobinPlacement, PoolRoundRobinPlacement};
 use crate::replay::core::{NoEngineEvents, PlacementPolicy, ReplayWorkloadSource, WorkerTopology};
 use crate::replay::disagg::DisaggRuntimeImpl;
-use crate::replay::engine::{ReplayEngineConfig, ReplayEngineFactory};
+use crate::replay::engine::{ReplayEngineConfig, ReplayEngineFactory, ReplayRoleConfig};
 use crate::replay::error::{
     placement_boundary, runtime_error, scaling_boundary, telemetry_boundary,
 };
@@ -284,7 +286,8 @@ pub enum ReplayRuntimeInput {
 #[serde(default, deny_unknown_fields)]
 pub struct RoundRobinComposition {
     pub session_affinity: bool,
-    /// How the disaggregated decode pool picks a request's attention-DP rank.
+    /// How the aggregated pool, or the disaggregated decode pool, picks a
+    /// request's attention-DP rank.
     pub load_balance_method: LoadBalanceMethod,
 }
 
@@ -297,6 +300,10 @@ pub enum LoadBalanceMethod {
     RoundRobin,
     /// The rank holding the fewest placed prompt tokens.
     TotalTokens,
+    /// TensorRT-LLM's `DefaultADPRouter` on an aggregated worker: workers in
+    /// turn, then, within the worker, the attention-DP rank with the fewest
+    /// active prompt tokens among the ranks below the expected request count.
+    TrtllmAdp,
 }
 
 impl ReplayComposition for RoundRobinComposition {
@@ -318,6 +325,20 @@ impl ReplayComposition for RoundRobinComposition {
                 spec.adapters.scaling.provider
             )));
         }
+        if self.load_balance_method == LoadBalanceMethod::TrtllmAdp {
+            let aggregated_trtllm = matches!(spec.topology, ReplayTopology::Aggregated { .. })
+                && ReplayEngineConfig::parse(&spec.engine)?
+                    .role(WorkerStage::Aggregated)
+                    .rank
+                    .backend
+                    == crate::engine::Backend::Trtllm;
+            if !aggregated_trtllm {
+                return Err(ReplayError::InvalidSpec(
+                    "load_balance_method trtllm_adp is supported only for aggregated workers with backend=trtllm"
+                        .into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -326,12 +347,10 @@ impl ReplayComposition for RoundRobinComposition {
         dp_size: u32,
         topology: Vec<WorkerTopology>,
     ) -> AnyResult<Self::AggregatedPlacement> {
-        anyhow::ensure!(
-            self.load_balance_method == LoadBalanceMethod::RoundRobin,
-            "load_balance_method applies only to a disaggregated decode pool"
-        );
         Ok(AggregatedRoundRobinPlacement::new(dp_size, topology)
-            .with_session_affinity(self.session_affinity))
+            .with_session_affinity(self.session_affinity)
+            .with_token_balance(self.load_balance_method == LoadBalanceMethod::TotalTokens)
+            .with_trtllm_adp_balance(self.load_balance_method == LoadBalanceMethod::TrtllmAdp))
     }
 
     fn create_disaggregated_placements(
@@ -495,19 +514,28 @@ impl<C: ReplayComposition> Replayer<C> {
     }
 
     /// Add an unqueued CPU overhead before the engine sees each request:
-    /// `base_ms + per_input_token_ms * input_tokens`. It models work that does
-    /// not contend with tokenization (HTTP receive, first-chunk processing), so
-    /// it delays every request by the same amount whatever the load. Latency
-    /// metrics still start at arrival. Both costs zero, the default, adds
-    /// nothing. It composes with [`Self::with_tokenization`].
+    /// `base_ms + per_input_token_ms * input_tokens`.
     pub fn with_extra_cpu_overhead(
+        self,
+        base_ms: f64,
+        per_input_token_ms: f64,
+    ) -> ReplayResult<Self> {
+        self.with_extra_cpu_overhead_jitter(base_ms, per_input_token_ms, 0.0)
+    }
+
+    /// Add unqueued CPU overhead and a uniform per-request delay in
+    /// `[0, jitter_ms)`. Latency metrics start at arrival, and the delay
+    /// composes with [`Self::with_tokenization`].
+    pub fn with_extra_cpu_overhead_jitter(
         mut self,
         base_ms: f64,
         per_input_token_ms: f64,
+        jitter_ms: f64,
     ) -> ReplayResult<Self> {
         for (name, value) in [
             ("extra_cpu_overhead base_ms", base_ms),
             ("extra_cpu_overhead per_input_token_ms", per_input_token_ms),
+            ("extra_cpu_overhead jitter_ms", jitter_ms),
         ] {
             if !value.is_finite() || value < 0.0 {
                 return Err(ReplayError::InvalidSpec(format!(
@@ -518,6 +546,7 @@ impl<C: ReplayComposition> Replayer<C> {
         self.extra_cpu_overhead = Some(ExtraCpuOverhead {
             base_ms,
             per_input_token_ms,
+            jitter_ms,
         });
         Ok(self)
     }
@@ -628,6 +657,15 @@ impl<C: ReplayComposition> Replayer<C> {
         let wall_start = Instant::now();
         let engine_config = ReplayEngineConfig::parse(&self.spec.engine)?;
         engine_config.validate_topology(&self.spec.topology)?;
+        if should_warn_forced_attention_dp(
+            &self.spec.topology,
+            &engine_config,
+            self.extra_cpu_overhead,
+        ) {
+            tracing::warn!(
+                "TensorRT-LLM forced acceptance with attention DP and zero request-path jitter can keep ranks in lockstep. Set engine.extra_cpu_overhead.jitter_ms to the serving path's measured spread."
+            );
+        }
         let ranks = dp_rank_limits(&self.spec, &engine_config);
         validate_request_dp_ranks(&self.spec, ranks)?;
         if workload_source.is_some() {
@@ -972,6 +1010,26 @@ fn validate_request_dp_ranks(spec: &ReplaySpec, limits: DpRankLimits) -> ReplayR
             })?;
     }
     Ok(())
+}
+
+fn should_warn_forced_attention_dp(
+    topology: &ReplayTopology,
+    engine: &ReplayEngineConfig,
+    extra_cpu_overhead: Option<ExtraCpuOverhead>,
+) -> bool {
+    if extra_cpu_overhead.is_some_and(|extra| extra.jitter_ms > 0.0) {
+        return false;
+    }
+    let uses_forced = |role: Option<&ReplayRoleConfig>| {
+        let (dp, rank) = role.map_or((engine.dp_size, &engine.rank), |role| {
+            (role.dp_size, &role.rank)
+        });
+        dp > 1 && rank.nextn_acceptance_sampling == NextnAcceptanceSampling::TrtllmForced
+    };
+    match topology {
+        ReplayTopology::Aggregated { .. } => uses_forced(None),
+        ReplayTopology::Disaggregated { .. } => uses_forced(engine.decode.as_ref()),
+    }
 }
 
 fn dp_rank_limits(spec: &ReplaySpec, engine_config: &ReplayEngineConfig) -> DpRankLimits {
@@ -1522,6 +1580,75 @@ mod generated_replay_tests {
         .unwrap()
         .into_json_line()
         .unwrap()
+    }
+
+    #[test]
+    fn forced_attention_dp_warns_only_without_jitter() {
+        let topology = ReplayTopology::aggregated(1);
+        let mut engine = ReplayEngineConfig {
+            dp_size: 2,
+            ..Default::default()
+        };
+        assert!(!should_warn_forced_attention_dp(&topology, &engine, None));
+        engine.rank.nextn_acceptance_sampling = NextnAcceptanceSampling::TrtllmForced;
+        assert!(should_warn_forced_attention_dp(&topology, &engine, None));
+        let overhead = ExtraCpuOverhead {
+            base_ms: 1.0,
+            per_input_token_ms: 0.0,
+            jitter_ms: 0.0,
+        };
+        assert!(should_warn_forced_attention_dp(
+            &topology,
+            &engine,
+            Some(overhead)
+        ));
+        assert!(!should_warn_forced_attention_dp(
+            &topology,
+            &engine,
+            Some(ExtraCpuOverhead {
+                jitter_ms: 2.0,
+                ..overhead
+            }),
+        ));
+        engine.dp_size = 1;
+        assert!(!should_warn_forced_attention_dp(&topology, &engine, None));
+
+        let disagg = ReplayTopology::Disaggregated {
+            prefill: WorkerPoolSpec {
+                initial_workers: 1,
+                startup_delay_ms: 0.0,
+            },
+            decode: WorkerPoolSpec {
+                initial_workers: 1,
+                startup_delay_ms: 0.0,
+            },
+            handoff_latency_ms: 0.0,
+        };
+        let forced_role = |dp_size| ReplayRoleConfig {
+            dp_size,
+            rank: engine.rank.clone(),
+            ..Default::default()
+        };
+        let disagg_engine = ReplayEngineConfig {
+            prefill: Some(forced_role(2)),
+            decode: Some(forced_role(1)),
+            ..Default::default()
+        };
+        assert!(!should_warn_forced_attention_dp(
+            &disagg,
+            &disagg_engine,
+            None
+        ));
+        let disagg_decode_dp = ReplayEngineConfig {
+            prefill: Some(forced_role(1)),
+            decode: Some(forced_role(2)),
+            ..Default::default()
+        };
+        assert!(should_warn_forced_attention_dp(
+            &disagg,
+            &disagg_decode_dp,
+            None
+        ));
     }
 
     #[test]

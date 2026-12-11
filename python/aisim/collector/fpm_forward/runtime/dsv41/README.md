@@ -155,10 +155,9 @@ A native decode point with context<2 fails instead of being relabeled.
 The adapter's image-layout default lives in the staged `runtime-paths.json`.
 To use another verified composition, set `PYTHONPATH` through the existing
 `K8sConfig.extra_env` deployment input. The Collector prepends its staged adapter
-directory and writes the identical resolved path into `run.sh` and
-`collector-runtime-env.sh`; the latter also configures preflight in Slurm, where
-Kubernetes Pod environment injection is absent. Required source hashes still
-apply at the configured paths; changing a path does not bypass verification.
+directory to the supplied path. Kubernetes and Slurm deliver the resolved
+value to the worker over standard input for preflight and benchmark execution.
+The adapter verifies source hashes at the configured paths.
 
 `FPM_READINESS_TIMEOUT_SECONDS` uses the same `K8sConfig.extra_env` input, defaults
 to 900 seconds, and accepts integer budgets from 1 through 3600. This is the

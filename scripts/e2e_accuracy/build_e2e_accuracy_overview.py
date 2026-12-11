@@ -424,6 +424,11 @@ def _aic_source(
         raise SnapshotError("predictions, metadata, and coverage AIC provenance disagree")
     runtime = run.get("runtime")
     source = runtime.get("source_checkout") if isinstance(runtime, dict) else None
+    # A wheel without the legacy CLI states that with explicit nulls. A runtime
+    # that merely omits these fields did not identify its baseline and is rejected.
+    no_baseline = isinstance(runtime, dict) and all(
+        field in runtime and runtime[field] is None for field in ("baseline_api", "config_adapter", "cli_entry_point")
+    )
     if (
         not isinstance(source, dict)
         or source.get("repository")
@@ -433,13 +438,25 @@ def _aic_source(
         or not isinstance(source.get("commit_sha"), str)
         or not re.fullmatch(r"[0-9a-f]{40}", source["commit_sha"])
         or source["commit_sha"] != predictions.get("aic_commit_sha")
-        or runtime.get("cli_entry_point")
-        not in {"aisim.legacy_cli.entrypoint:main", "aisimulate.legacy_cli.entrypoint:main", "aiconfigurator.main:main"}
+        or (
+            not no_baseline
+            and runtime.get("cli_entry_point")
+            not in {
+                "aisim.legacy_cli.entrypoint:main",
+                "aisimulate.legacy_cli.entrypoint:main",
+                "aiconfigurator.main:main",
+            }
+        )
     ):
         raise SnapshotError("AIC baseline must use the legacy CLI bundled in a clean AISim checkout")
     if revision and any(source[key] != revision[key] for key in ("branch", "commit_sha")):
         raise SnapshotError("AIC baseline and AISim replay must evaluate the same branch and commit")
     result = {key: source[key] for key in ("repository", "branch", "commit_sha")}
+    if no_baseline:
+        if any(row.get("aic_status") != "unsupported" for row in predictions["rows"]):
+            raise SnapshotError("a wheel without the legacy CLI must record every AIC result as unsupported")
+        # The public source omits cli_entry_point; readers already accept that.
+        return result
     if "baseline_api" in runtime or "config_adapter" in runtime:
         expected = {
             "aiconfigurator.main:main": ("aiconfigurator.cli.api", "aiconfigurator.sdk.config_adapter"),

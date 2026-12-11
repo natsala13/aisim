@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Onboard: CPU Overhead Collection"
+  short_description: "Measure serving-host CPU overhead that replay prices"
+  default_prompt: "Use $aisim-onboard-cpu-overhead-collect to measure the serving host's tokenizer and request-path CPU overhead for this deployment through my named launcher, then validate the coefficients on replay within my authorization."
+
+policy:
+  allow_implicit_invocation: true

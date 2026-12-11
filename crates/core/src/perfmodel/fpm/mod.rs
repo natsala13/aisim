@@ -35,6 +35,7 @@ mod learned;
 mod learned_online;
 mod metrics;
 mod model;
+mod nixl;
 mod options;
 mod quality_gate;
 mod regression;
@@ -77,6 +78,9 @@ pub use model::{
     ForwardPassStoreNotReadyReason, ForwardPassStoreReadiness, ForwardPassWorkerType,
     StateSnapshotOptions,
 };
+#[cfg(feature = "python")]
+pub(crate) use nixl::parse_observation_json;
+pub(crate) use nixl::{NixlIdentity, canonical_cache_dtype};
 pub use options::{CorrectionMode, ForwardPassPerfOptions};
 pub use regression::ForwardPassSplineDiagnostics;
 pub use resources::{

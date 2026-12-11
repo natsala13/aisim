@@ -5,7 +5,7 @@
 //! No global namespace, wall clock, payload allocation, or hardware connection.
 
 use crate::engine::config::{G3OffloadConfig, G3Scope};
-use crate::engine::host_offload::HostBlockKey;
+use crate::engine::host_offload::{self, HostBlockKey};
 use crate::engine::offload_lru::Lru;
 pub(crate) use crate::engine::offload_transfer::Direction;
 use crate::engine::offload_transfer::{self, FairTransfers, Link};
@@ -14,7 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct G3IoStats {
@@ -71,10 +71,14 @@ struct Pool {
     /// Resident blocks, least recently probed or transferred first. A
     /// completed job's blocks become newest together, in key order.
     lru: Lru,
+    /// See [`G3Tier::probe_epoch`].
+    probe_epoch: u64,
 }
 
 struct Job {
     worker: usize,
+    /// The queue of its worker that receives the completion.
+    client: u32,
     direction: Direction,
     keys: Vec<HostBlockKey>,
     submitted: f64,
@@ -88,7 +92,15 @@ pub(crate) struct Completion {
     pub at_ms: f64,
 }
 
-pub(crate) type SharedG3Tier = Arc<Mutex<G3Tier>>;
+struct Worker {
+    /// The worker's own queue, for a submitter that names no client.
+    #[cfg_attr(not(test), allow(dead_code))]
+    client: u32,
+    /// Completions its clients have not collected.
+    uncollected: usize,
+}
+
+pub(crate) type SharedG3Tier = Arc<host_offload::Pool<G3Tier>>;
 
 pub(crate) struct G3Tier {
     config: G3OffloadConfig,
@@ -97,7 +109,11 @@ pub(crate) struct G3Tier {
     pools: BTreeMap<usize, Pool>,
     jobs: BTreeMap<u64, Job>,
     transfers: FairTransfers,
-    completed: BTreeMap<usize, Vec<Completion>>,
+    workers: BTreeMap<usize, Worker>,
+    /// Uncollected completions by the client that submitted the job. The
+    /// attention-DP ranks of a worker share its pool and links, and each
+    /// collects its own jobs from its own queue.
+    queues: Vec<Vec<Completion>>,
     last_job_id: u64,
     pub(crate) completion_epoch: u64,
     pub stats: G3Stats,
@@ -132,18 +148,23 @@ impl G3Tier {
                 "G3 transfer duration overflow"
             );
         }
-        Ok(Arc::new(Mutex::new(Self {
+        let mut tier = Self {
             config,
-            next_worker_id: workers,
+            next_worker_id: 0,
             block_bytes,
             pools: BTreeMap::new(),
             jobs: BTreeMap::new(),
             transfers: FairTransfers::default(),
-            completed: (0..workers).map(|worker| (worker, Vec::new())).collect(),
+            workers: BTreeMap::new(),
+            queues: Vec::new(),
             last_job_id: 0,
             completion_epoch: 0,
             stats: G3Stats::default(),
-        })))
+        };
+        for worker in 0..workers {
+            tier.register_worker(worker)?;
+        }
+        Ok(host_offload::Pool::new(tier))
     }
 
     pub(crate) fn current_time_ms(&self) -> f64 {
@@ -158,24 +179,36 @@ impl G3Tier {
         self.next_worker_id = worker
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("G3 worker ID overflow"))?;
-        self.completed.insert(worker, Vec::new());
+        let client = self.new_client();
+        let state = Worker {
+            client,
+            uncollected: 0,
+        };
+        self.workers.insert(worker, state);
         Ok(())
     }
 
+    /// A completion queue of its own for one submitter, such as one
+    /// attention-DP rank.
+    pub(crate) fn new_client(&mut self) -> u32 {
+        self.queues.push(Vec::new());
+        (self.queues.len() - 1) as u32
+    }
+
     pub(crate) fn has_work(&self, worker: usize) -> bool {
-        !self.completed[&worker].is_empty() || self.transfers.has_link_jobs(worker as u64)
+        self.workers[&worker].uncollected > 0 || self.transfers.has_link_jobs(worker as u64)
     }
 
     pub(crate) fn unregister_worker(&mut self, worker: usize) -> Result<()> {
         ensure!(
-            self.completed.contains_key(&worker),
+            self.workers.contains_key(&worker),
             "G3 worker is not registered"
         );
         ensure!(
             !self.has_work(worker),
             "cannot unregister G3 worker with pending I/O"
         );
-        self.completed.remove(&worker);
+        self.workers.remove(&worker);
         if self.config.scope == G3Scope::WorkerLocal {
             self.pools.remove(&worker);
         }
@@ -184,7 +217,7 @@ impl G3Tier {
 
     fn pool(&self, worker: usize) -> usize {
         assert!(
-            self.completed.contains_key(&worker),
+            self.workers.contains_key(&worker),
             "G3 worker is not registered"
         );
         match self.config.scope {
@@ -195,15 +228,32 @@ impl G3Tier {
 
     /// Read-only availability for a capacity check; does not touch LRU or stats.
     pub(crate) fn contains(&self, worker: usize, key: HostBlockKey) -> bool {
+        self.peek(worker, key) != Probe::Miss
+    }
+
+    /// What [`Self::probe`] would answer; does not touch LRU or stats.
+    pub(crate) fn peek(&self, worker: usize, key: HostBlockKey) -> Probe {
+        let pool = self.pools.get(&self.pool(worker));
+        match pool.and_then(|pool| pool.entries.get(&key)) {
+            None => Probe::Miss,
+            Some(entry) if entry.pending => Probe::Pending,
+            Some(_) => Probe::Resident,
+        }
+    }
+
+    /// Moves whenever a block of the worker's pool appears, disappears or
+    /// becomes resident, the only changes to a [`Self::probe`] answer, so
+    /// answers read at one epoch hold until it moves.
+    pub(crate) fn probe_epoch(&self, worker: usize) -> u64 {
         self.pools
             .get(&self.pool(worker))
-            .is_some_and(|pool| pool.entries.contains_key(&key))
+            .map_or(0, |pool| pool.probe_epoch)
     }
 
     pub(crate) fn probe(&mut self, worker: usize, key: HostBlockKey) -> Probe {
         let pool = self.pool(worker);
         self.stats.lookup_probes += 1;
-        let Some(Pool { entries, lru }) = self.pools.get_mut(&pool) else {
+        let Some(Pool { entries, lru, .. }) = self.pools.get_mut(&pool) else {
             return Probe::Miss;
         };
         match entries.get_mut(&key) {
@@ -220,9 +270,21 @@ impl G3Tier {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn submit(
         &mut self,
         worker: usize,
+        direction: Direction,
+        keys: &[HostBlockKey],
+        now: f64,
+    ) -> Option<u64> {
+        self.submit_as(worker, self.workers[&worker].client, direction, keys, now)
+    }
+
+    pub(crate) fn submit_as(
+        &mut self,
+        worker: usize,
+        client: u32,
         direction: Direction,
         keys: &[HostBlockKey],
         now: f64,
@@ -231,7 +293,11 @@ impl G3Tier {
         self.advance(now);
         let pool = self.pool(worker);
         let protected: FxHashSet<_> = keys.iter().copied().collect();
-        let Pool { entries, lru } = match direction {
+        let Pool {
+            entries,
+            lru,
+            probe_epoch,
+        } = match direction {
             Direction::Write => self.pools.entry(pool).or_default(),
             Direction::Read => self.pools.get_mut(&pool)?,
         };
@@ -276,6 +342,7 @@ impl G3Tier {
                 };
                 entries.insert(*key, entry);
             }
+            *probe_epoch += 1;
         } else {
             if keys
                 .iter()
@@ -324,6 +391,7 @@ impl G3Tier {
             id,
             Job {
                 worker,
+                client,
                 direction,
                 keys,
                 submitted: now,
@@ -343,11 +411,17 @@ impl G3Tier {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn next_deadline(&self, worker: usize) -> Option<f64> {
+        self.next_deadline_of(self.workers[&worker].client)
+    }
+
+    /// The next transfer event, or the client's earliest uncollected completion.
+    pub(crate) fn next_deadline_of(&self, client: u32) -> Option<f64> {
         self.transfers
             .next_event()
             .into_iter()
-            .chain(self.completed[&worker].iter().map(|done| done.at_ms))
+            .chain(self.queues[client as usize].iter().map(|done| done.at_ms))
             .min_by(f64::total_cmp)
     }
 
@@ -364,7 +438,12 @@ impl G3Tier {
     fn finish(&mut self, id: u64, job: Job, now: f64) {
         self.completion_epoch += 1;
         let pool = self.pool(job.worker);
-        let Pool { entries, lru } = self.pools.get_mut(&pool).expect("G3 pool");
+        let Pool {
+            entries,
+            lru,
+            probe_epoch,
+        } = self.pools.get_mut(&pool).expect("G3 pool");
+        *probe_epoch += u64::from(job.direction == Direction::Write);
         let mut cohort = job.keys.clone();
         cohort.sort_unstable();
         for key in cohort {
@@ -383,21 +462,30 @@ impl G3Tier {
         io.completed_jobs += 1;
         io.completed_bytes += bytes;
         io.transfer_ms += now - job.submitted;
-        self.completed
-            .get_mut(&job.worker)
-            .unwrap()
-            .push(Completion {
-                id,
-                direction: job.direction,
-                keys: job.keys,
-                at_ms: now,
-            });
+        self.workers.get_mut(&job.worker).unwrap().uncollected += 1;
+        self.queues[job.client as usize].push(Completion {
+            id,
+            direction: job.direction,
+            keys: job.keys,
+            at_ms: now,
+        });
     }
 
+    #[cfg(test)]
     pub(crate) fn take_completed(&mut self, worker: usize, now: f64) -> Vec<Completion> {
+        self.take_completed_of(worker, self.workers[&worker].client, now)
+    }
+
+    /// The client's due completions.
+    pub(crate) fn take_completed_of(
+        &mut self,
+        worker: usize,
+        client: u32,
+        now: f64,
+    ) -> Vec<Completion> {
         self.advance(now);
         let mut result = Vec::new();
-        self.completed.get_mut(&worker).unwrap().retain(|done| {
+        self.queues[client as usize].retain(|done| {
             if done.at_ms <= now {
                 result.push(done.clone());
                 false
@@ -405,6 +493,9 @@ impl G3Tier {
                 true
             }
         });
+        if !result.is_empty() {
+            self.workers.get_mut(&worker).unwrap().uncollected -= result.len();
+        }
         result
     }
 
@@ -414,7 +505,12 @@ impl G3Tier {
         if self.transfers.cancel(id) {
             let job = self.jobs.remove(&id).unwrap();
             let pool = self.pool(job.worker);
-            let entries = &mut self.pools.get_mut(&pool).unwrap().entries;
+            let Pool {
+                entries,
+                probe_epoch,
+                ..
+            } = self.pools.get_mut(&pool).unwrap();
+            *probe_epoch += u64::from(job.direction == Direction::Write);
             for key in &job.keys {
                 if job.direction == Direction::Write {
                     entries.remove(key);

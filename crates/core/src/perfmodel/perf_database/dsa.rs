@@ -293,26 +293,43 @@ const KIMI_K31_FLASHMLA_DIMS: DsaDims = DsaDims {
 /// for the serving rule, shared by the query loader and Python table view.
 /// Kimi K3.1 rows identify their physical cache layout independently of the
 /// executed kernel: dense TRT-LLM prefill can read a FlashMLA packed cache.
+/// Kimi prefill uses eager rows and decode uses CUDA Graph replay rows. A
+/// valid measurement for the other mode contributes no coordinates.
 /// Legacy BF16 rows back both buckets; legacy FP8 rows retain kernel keying.
 pub(crate) fn dsa_kernel_source_buckets(
     kernel_source: &str,
     kv_quant: &str,
     architecture: &str,
+    generation: bool,
 ) -> Result<&'static [&'static str], AicError> {
     if architecture == "KimiK31ForConditionalGeneration" {
-        let packed = kernel_source.contains("_kv_flashmla_packed");
-        let raw = kernel_source.contains("_kv_raw_fp8");
-        return match (kv_quant, packed, raw) {
-            ("fp8", true, false) if kernel_source.ends_with("_kv_flashmla_packed_eager") => {
-                Ok(&["flashmla_kv"])
+        let layout = kernel_source
+            .strip_suffix("_cuda_graph")
+            .or_else(|| kernel_source.strip_suffix("_eager"));
+        let buckets: &[&str] = match (kv_quant, layout) {
+            ("fp8", Some(ks))
+                if ks.ends_with("_kv_flashmla_packed") && !ks.contains("_kv_raw_fp8") =>
+            {
+                &["flashmla_kv"]
             }
-            ("fp8", false, true) if kernel_source.ends_with("_kv_raw_fp8_eager") => Ok(&["trtllm"]),
-            _ => Err(AicError::InvalidPerfData(format!(
-                "Kimi K3.1 DSA rows require FP8 KV and one explicit native cache-layout \
-                 kernel_source suffix (_kv_flashmla_packed_eager or _kv_raw_fp8_eager); \
+            ("fp8", Some(ks))
+                if ks.ends_with("_kv_raw_fp8") && !ks.contains("_kv_flashmla_packed") =>
+            {
+                &["trtllm"]
+            }
+            _ => {
+                return Err(AicError::InvalidPerfData(format!(
+                    "Kimi K3.1 DSA rows require FP8 KV, one explicit native cache layout \
+                 (_kv_flashmla_packed or _kv_raw_fp8) and an execution mode (_eager or _cuda_graph); \
                  got kv_cache_dtype={kv_quant:?}, kernel_source={kernel_source:?}"
-            ))),
+                )));
+            }
         };
+        return Ok(if kernel_source.ends_with("_cuda_graph") == generation {
+            buckets
+        } else {
+            &[]
+        });
     }
     if kv_quant == "bfloat16" {
         return Ok(&["trtllm", "flashmla_kv"]);
@@ -1363,7 +1380,15 @@ pub(crate) fn load_dsa_parquet(
             // Kimi's cache-layout marker takes precedence over the executed
             // kernel name; legacy architectures keep their established rules.
             let ks_name = row.str_optional(ks_col)?.unwrap_or("").to_string();
-            let buckets = dsa_kernel_source_buckets(&ks_name, &key.kv_quant, &key.architecture)?;
+            let buckets = dsa_kernel_source_buckets(
+                &ks_name,
+                &key.kv_quant,
+                &key.architecture,
+                collapse_isl_step_to_seq,
+            )?;
+            if buckets.is_empty() {
+                continue;
+            }
             let (step, isl) = if collapse_isl_step_to_seq {
                 // Generation: canonical coordinate is s = isl + step (see fn
                 // doc); same-`s` rows overwrite in file order below.
@@ -1651,26 +1676,52 @@ mod tests {
     fn kimi_k31_rows_use_cache_layout_before_executed_kernel() {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let architecture = "KimiK31ForConditionalGeneration";
-        let rows = [
+        // Same coordinates, different cache layouts and observed modes.
+        // Eager is last in the file so a mode-blind overwrite would pick it.
+        for (file, name) in [
+            ("dsa_context_module_perf.parquet", "dsa_context_module"),
             (
-                "dsa_context_module",
-                "sglang_dsa_dense_mha_trtllm_ragged_kv_flashmla_packed_eager",
-                "fp8",
-                1024,
-                7.0,
+                "dsa_generation_module_perf.parquet",
+                "dsa_generation_module",
             ),
-            (
-                "dsa_context_module",
-                "sglang_dsa_dense_mha_trtllm_ragged_kv_raw_fp8_eager",
-                "fp8",
-                1024,
-                3.0,
-            ),
-        ];
-        for file in [
-            "dsa_context_module_perf.parquet",
-            "dsa_generation_module_perf.parquet",
         ] {
+            let rows = [
+                (
+                    name,
+                    "sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_cuda_graph",
+                    "fp8",
+                    1024,
+                    2.0,
+                ),
+                (
+                    name,
+                    "sglang_dsa_indexer_trtllm_kv_raw_fp8_cuda_graph",
+                    "fp8",
+                    1024,
+                    1.5,
+                ),
+                (
+                    name,
+                    "sglang_dsa_dense_mha_trtllm_ragged_kv_flashmla_packed_eager",
+                    "fp8",
+                    1024,
+                    7.0,
+                ),
+                (
+                    name,
+                    "sglang_dsa_indexer_trtllm_kv_raw_fp8_eager",
+                    "fp8",
+                    1024,
+                    3.0,
+                ),
+                (
+                    name,
+                    "sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_eager",
+                    "fp8",
+                    4096,
+                    9.0,
+                ),
+            ];
             write_dsa_module_parquet_rows_for_arch(&tmp.path().join(file), &rows, architecture);
         }
         let table = DsaTable::new(tmp.path().to_path_buf());
@@ -1680,15 +1731,16 @@ mod tests {
             kv_quant: "fp8".into(),
             gemm_quant: "bfloat16".into(),
         };
-        for (backend, expected) in [("flashmla_kv", 7.0), ("trtllm", 3.0)] {
+        for (backend, eager_ms, graph_ms) in [("flashmla_kv", 7.0, 2.0), ("trtllm", 3.0, 1.5)] {
             let context = table
                 .context_raw_slice(&key, backend, false)
                 .expect("context slice");
             let generation = table
                 .generation_raw_slice(&key, backend, false)
                 .expect("decode slice");
-            assert_eq!(context[&128][&0][&1024][&1].latency, expected);
-            assert_eq!(generation[&128][&0][&1024][&1].latency, expected);
+            assert_eq!(context[&128][&0][&1024][&1].latency, eager_ms);
+            assert_eq!(generation[&128][&0][&1024][&1].latency, graph_ms);
+            assert!(!generation[&128][&0].contains_key(&4096));
         }
     }
 
@@ -1700,6 +1752,7 @@ mod tests {
                 "sglang_dsa_dense_mha_fa3_kv_flashmla_packed_eager",
                 "fp8",
                 "KimiK31ForConditionalGeneration",
+                false,
             )
             .expect("native Hopper FP8 cache layout"),
             &["flashmla_kv"]
@@ -1719,7 +1772,7 @@ mod tests {
             ),
         ] {
             assert!(matches!(
-                dsa_kernel_source_buckets(source, kv, architecture),
+                dsa_kernel_source_buckets(source, kv, architecture, true),
                 Err(AicError::InvalidPerfData(_))
             ));
         }
@@ -2267,7 +2320,7 @@ mod tests {
     /// PYTHONPATH=src python3 -c "
     /// import tempfile, os, types
     /// import pandas as pd
-    /// from aisim.sdk.operations.dsa import ContextDSAModule
+    /// from aisim_core.sdk.operations.dsa import ContextDSAModule
     /// tmp = tempfile.mkdtemp()
     /// data_dir = os.path.join(tmp, 'data', 'vllm', '1.0'); os.makedirs(data_dir)
     /// pd.DataFrame([
@@ -2543,8 +2596,8 @@ mod tests {
     /// ```text
     /// PYTHONPATH=src python3 -c "
     /// import pandas as pd, tempfile, os
-    /// from aisim.sdk.operations.dsa import load_context_dsa_module_data, _select_dsa_backend
-    /// from aisim.sdk import common
+    /// from aisim_core.sdk.operations.dsa import load_context_dsa_module_data, _select_dsa_backend
+    /// from aisim_core.sdk import common
     /// tmp = tempfile.mkdtemp(); f = os.path.join(tmp, 'dsa_context_module_perf.parquet')
     /// base = dict(architecture='DeepseekV32ForCausalLM', mla_dtype='bfloat16',
     ///             kv_cache_dtype='bfloat16', gemm_type='bfloat16',
@@ -2920,8 +2973,8 @@ mod tests {
     /// ```text
     /// PYTHONPATH=src python3 -c "
     /// import pandas as pd, tempfile, os
-    /// from aisim.sdk.operations.dsa import load_generation_dsa_module_data
-    /// from aisim.sdk import common
+    /// from aisim_core.sdk.operations.dsa import load_generation_dsa_module_data
+    /// from aisim_core.sdk import common
     /// tmp = tempfile.mkdtemp(); f = os.path.join(tmp, 'dsa_generation_module_perf.parquet')
     /// base = dict(architecture='DeepseekV32ForCausalLM', mla_dtype='bfloat16',
     ///             kv_cache_dtype='bfloat16', gemm_type='bfloat16', num_heads=128,

@@ -5,10 +5,8 @@ import shlex
 
 import pandas as pd
 import pytest
-from tools.support_matrix import generate_support_matrix
 from tools.support_matrix import support_matrix as support_matrix_module
 from tools.support_matrix.support_matrix import (
-    STATUS_FAIL,
     STATUS_PASS,
     EncoderCoverage,
     ModelMetadataError,
@@ -111,85 +109,6 @@ def test_run_single_test_can_return_row_replay_commands(monkeypatch):
             "--tpot 50.0 --top-n 1 --no-color --engine-step-backend rust"
         )
     }
-
-
-def test_generate_support_matrix_reports_empty_filter(monkeypatch, capsys):
-    class EmptySupportMatrix:
-        def __init__(self, **_kwargs):
-            pass
-
-        def generate_combinations(self):
-            return [("Qwen/Qwen3-32B", "h200_sxm", "trtllm", "1.3.0rc10")]
-
-        def test_support_matrix(self, **_kwargs):
-            raise AssertionError("empty filters should stop before matrix execution")
-
-    monkeypatch.setattr(generate_support_matrix, "SupportMatrix", EmptySupportMatrix)
-    monkeypatch.setattr(
-        "sys.argv",
-        ["generate_support_matrix.py", "--model", "missing/model", "--no-save"],
-    )
-
-    with pytest.raises(SystemExit) as exc:
-        generate_support_matrix.main()
-
-    assert exc.value.code == 2
-    assert "No support-matrix combinations matched the provided filters." in capsys.readouterr().err
-
-
-def test_generate_support_matrix_replay_asserts_status_and_error_prefix(monkeypatch, capsys):
-    class ReplaySupportMatrix:
-        def __init__(self, **_kwargs):
-            pass
-
-        def generate_combinations(self):
-            return [("Qwen/Qwen3.5-27B", "b200_sxm", "vllm", "0.24.0")]
-
-        def test_support_matrix(self, **_kwargs):
-            return [
-                (
-                    "Qwen/Qwen3.5-27B",
-                    "Qwen3_5ForConditionalGeneration",
-                    "b200_sxm",
-                    "vllm",
-                    "0.24.0",
-                    "agg",
-                    STATUS_FAIL,
-                    "ENCODER_UNSUPPORTED: no AIC encoder implementation",
-                    "replay",
-                    "",
-                    "",
-                    "",
-                    "",
-                )
-            ]
-
-    monkeypatch.setattr(generate_support_matrix, "SupportMatrix", ReplaySupportMatrix)
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "generate_support_matrix.py",
-            "--model",
-            "Qwen/Qwen3.5-27B",
-            "--system",
-            "b200_sxm",
-            "--backend",
-            "vllm",
-            "--backend-version",
-            "0.24.0",
-            "--mode",
-            "agg",
-            "--no-save",
-            "--expect-status",
-            STATUS_FAIL,
-            "--expect-error-prefix",
-            "ENCODER_UNSUPPORTED:",
-        ],
-    )
-
-    generate_support_matrix.main()
-
-    assert "Observed support-matrix result:" in capsys.readouterr().out
 
 
 def test_metadata_failure_aborts_sequential_retry(monkeypatch):

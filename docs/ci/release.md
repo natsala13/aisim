@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Release artifacts and qualification
 
-AISim 0.15.0 has one product version and exactly two release artifacts:
+AISim 0.16.0 has one product version and exactly two release artifacts:
 
 | Artifact | Build manifest | Public purpose |
 | --- | --- | --- |
@@ -15,14 +15,14 @@ AISim 0.15.0 has one product version and exactly two release artifacts:
 The external public-API test fixture is `publish = false` and excluded from the
 product workspace. Imported AIConfigurator source does not retain another buildable `aiconfigurator`,
 `aiconfigurator-core`, or Python `aisim-core` manifest. The canonical `aisim` and `aisim_core` namespaces and their `aisimulate` / `aisimulate_core` compatibility aliases live inside the `aisim` wheel.
-The legacy `aiconfigurator` executable uses `aisim.legacy_cli`; the old
+The wheel installs no `aiconfigurator` executable, and the old
 Python import namespaces are removed. See the [migration guide](../aic-backward-compatibility/migration.md#python-imports-and-resources).
 
 `scripts/release/build_release_artifacts.py` validates the manifest set before it
 builds and validates the output directory afterward. A release build fails if
 an additional wheel, source distribution, or crate appears.
 
-Both artifacts use version `0.15.0`. The wheel builds its native extension from
+Both artifacts use version `0.16.0`. The wheel builds its native extension from
 the same Rust source as the published crate; it does not install a second core
 distribution.
 
@@ -144,8 +144,8 @@ with different or unrecorded bytes fails; backport its provenance rather than
 silently skipping the check.
 
 Nightly builds stamp a dev suffix with `scripts/release/apply_dev_version.py` before
-building: the wheel becomes `0.15.0.devYYYYMMDD` (PEP 440) and the crate
-`0.15.0-dev.YYYYMMDD` (SemVer — cargo rejects the PEP 440 spelling, and the
+building: the wheel becomes `0.16.0.devYYYYMMDD` (PEP 440) and the crate
+`0.16.0-dev.YYYYMMDD` (SemVer — cargo rejects the PEP 440 spelling, and the
 dotted date is a numeric identifier so pre-release versions order
 numerically). The wheel form follows the ai-dynamo/dynamo nightly
 convention. The release script accepts only this suffix pair and still
@@ -201,7 +201,7 @@ Main branch nightly CI builds the approved release surface: one `aisim` wheel pe
 architecture and one `aisim-core` Rust source crate. A changes guard compares
 `main` with the last successful scheduled nightly. The build stamps a dev version using the original UTC run-creation date followed
 by its zero-padded ten-digit workflow run number, for example
-`0.15.0.dev202609170000001234`. Scheduled and manual runs have distinct versions;
+`0.16.0.dev202609170000001234`. Scheduled and manual runs have distinct versions;
 retries retain the same version, and later dates sort after earlier dates. Builds
 use pinned tooling and record checksums and provenance.
 
@@ -399,24 +399,12 @@ Set repository variable `WHEEL_STORAGE_URL` to `https://artifactory.nvidia.com/a
 
 Full CI selects the environment from the workflow ref: `main` and `release/*` use `automated-release`, while PR/source refs use `pr-wheel-staging`. Standalone FPE uses the same rule unless an explicit `pr_number` selects PR storage, including a manual dispatch from main. E2E accuracy previews use PR storage; published accuracy campaigns and their cross-run nightly downloads use official storage. The manifest records the producer's storage repository, and downloads reject a repository mismatch before making an authenticated request. The release-artifact contract now binds this ref-selected environment explicitly to download the application-test wheel.
 
-The separate Dynamo README job always binds `pr-wheel-staging`, including main
-and release refs, because the pinned RC bundle is a test dependency. Main seeds
-preview scope and verified PR heads use PR scope. Source, development, release,
-and macOS README jobs have no environment binding or storage secret references.
-The reusable README workflow declares and receives only the named
-`ARTIFACTORY_TOKEN`; its Dynamo job uses the selected environment's value and
-checks it before native compilation. These are job-binding changes; environment
-protection settings and credential grants are unchanged.
-
-Its reuse key binds the storage repository as well as build inputs. PR
-consumers can reuse trusted main RC builds with their existing test-storage
-credential; they never read the official release repository. Product/release
-artifacts retain the environment selection described above.
-
 Before enabling transfer jobs:
 
 - Use the existing `ARTIFACTORY_TOKEN` from each job's selected GitHub environment. PR jobs receive the `pr-wheel-staging` token and repository; post-merge/release jobs receive the separate `automated-release` token and repository. The selected token must support read plus deploy/write for uploads (including read-back) and read for downloads under that repository's applicable `pr/**`, `preview/**`, or official `ci-wheels/1330347449/**` namespace. No new secret names or delete/admin permission are required. Existing final-publication configuration remains unchanged.
 - Preserve branch admission: `automated-release` admits `main` and `release/*`; `pr-wheel-staging` admits trusted `pull-request/*` refs and the main/release refs used to launch manual PR comparisons. A manual PR comparison remains in PR storage even when its workflow is dispatched from main.
+- For pushes to `pull-request/<number>`, a workflow on the default branch updates one PR comment when Full CI or Simulation Performance starts or finishes. The comment identifies application test wheels by architecture and simulation bundles by base or head. It lists exact wheel filenames from available staging manifests and links the supporting jobs. For older workflows it also reports when the Dynamo README restores a cached RC bundle. The build jobs use their existing environment-scoped credentials and branch restrictions.
+- Download-only jobs that use `pr-wheel-staging` suppress per-shard deployment entries. Official release staging retains its GitHub deployment history.
 - Retain objects in **both** repositories for at least as long as their Actions manifests (30 days by default; FPE/accuracy handoffs use seven days). Expired objects require a producer rebuild, not a fallback to a different wheel.
 
 The action never forwards credentials to redirects. The existing environment-scoped credential is referenced only by transfer steps and the Dynamo job's nonempty-credential preflight, and the manifest pins the producer's storage repository before any download. These job bindings do not change credential grants or environment protection settings. Rollout should exercise one copied-PR build, a consumer-only rerun, and a main-branch nightly/accuracy reuse before closing infrastructure validation.
@@ -446,7 +434,7 @@ keeps its source, locked dependencies, wheel, and inventory unchanged.
 | `performance.yml` | Builds base/head wheels into separate temporary dist directories, installs and compares in the same job | Disposable local dist/venv paths; only the separate benchmark results directory is uploaded |
 | `prediction-regression-gate.yml` | Source install can build a local wheel before producing snapshots | Disposable install wheel; Actions gate snapshots and comparison reports only |
 | `collector-check.yml` | Source install can build a local wheel | Disposable install wheel; cross-backend `.md`/`.json` reports only |
-| `readme-checks.yml` | Source/development/release/macOS profiles keep isolated workspaces without a storage environment; the separate Dynamo job builds or reuses a verified matching pinned RC wheel set in `pr-wheel-staging` | Artifactory `readme-rc-wheels-<build-input-hash>` for the three RC wheels and build-input record; Actions retains only its completion manifest and command/provenance reports; every README command runs afresh |
+| `readme-checks.yml` | The Dynamo profile installs published wheels from the public package indexes in its own virtual environment | Actions artifacts record installed versions, command logs and results for each profile |
 | `accuracy-digest.yml` | No product wheel generation; consumes qualified accuracy data | Actions preview, report, and delivery-state data only |
 | `fast-ci.yml` | No product wheel producer; dependency installs and policy/ownership tests may create temporary fixture wheels | Actions source provenance only; fixtures are disposable |
 | `pages.yml` | No product wheel producer; dependencies/tests and allowlisted site packaging | Pages/site and validation data only |

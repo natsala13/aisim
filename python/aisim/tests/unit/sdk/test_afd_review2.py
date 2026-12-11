@@ -96,7 +96,7 @@ def test_mixed_afd_companion_preserves_main_async_backend_validation():
 
     raw = _mixed_prediction()
     raw["engine"]["workers"]["prefill"]["scheduler"] = {"async_scheduling": True}
-    with pytest.raises(ValueError, match="async_scheduling is supported only for backend=vllm"):
+    with pytest.raises(ValueError, match="async_scheduling is supported only for backend=vllm or backend=trtllm"):
         CorePredictionConfig.model_validate(raw)
 
 

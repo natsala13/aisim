@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# NVIDIA Vera Rubin NVL72. Published production specifications, December 2026.
+# Per-GPU peak compute and HBM: https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/
+# SM architecture: https://docs.nvidia.com/cuda/tile-ir/latest/sections/stability.html#supported-architectures
+data_dir: data/vr_nvl72
+gpu:
+  mem_bw: 19200000000000 # 19.2 TB/s
+  mem_capacity: 288000000000 # Nominal 288 GB HBM4, not runtime-available memory.
+  fp32_flops: 130000000000000 # Scalar FP32.
+  bfloat16_tc_flops: 4000000000000000 # Dense.
+  fp8_tc_flops: 17500000000000000 # Dense.
+  fp4_tc_flops: 35000000000000000 # Dense NVFP4.
+  sm_version: 107
+
+node:
+  # Four GPUs per compute tray and 72 GPUs in one NVLink 6 domain.
+  # https://docs.nvidia.com/reference-architectures/vera-rubin-nvl72-ai-factory/system-hardware
+  num_gpus_per_node: 4
+  num_gpus_per_rack: 72
+  # AISim expects bytes/s per GPU in one direction. NVLink advertises 3 TB/s bidirectional.
+  # https://www.nvidia.com/en-us/data-center/nvlink/
+  intra_node_bw: 1500000000000
+  inter_node_bw: 1500000000000
+  # Nominal peak for the reference compute network with two 800 Gb/s ports per GPU.
+  # https://docs.nvidia.com/reference-architectures/vera-rubin-nvl72-ai-factory/networking-physical-topologies
+  inter_rack_bw: 200000000000

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Gaps With GPU"
+  short_description: "Close AISim prediction gaps with GPU experiments"
+  default_prompt: "Use $aisim-gaps-with-gpu to explain and close this AISim-versus-silicon gap: run the analysis-only checks first, capture or trace only what they cannot settle within my GPU authorization, and land one pre-registered, measured and reviewed fix at a time."
+
+policy:
+  allow_implicit_invocation: true

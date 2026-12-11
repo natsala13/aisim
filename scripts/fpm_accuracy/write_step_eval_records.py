@@ -39,6 +39,7 @@ import pyarrow as pa
 
 from aisim_core.data import Artifact, Identity
 from aisim_core.data.eval import (
+    DIAGNOSTIC_ASSUMPTION,
     Assumption,
     EvalRecord,
     Exclusion,
@@ -52,7 +53,7 @@ from aisim_core.data.eval import (
 )
 from aisim_core.data.parquet import write_parquet
 from aisim_core.data.systems import spec_sha256 as canonical_spec_sha256
-from scripts.fpm_accuracy.score_sglang_steps import SCHEMA, estimation_mode, speculation_depth
+from scripts.fpm_accuracy.score_sglang_steps import HELD_OUT_SEED, SCHEMA, estimation_mode, speculation_depth
 
 CODE_PATH = "op_model_step"
 PER_CASE_SCHEMA = "aisim-eval-cases/v1"
@@ -452,7 +453,8 @@ def _build_record(
             "--manifest must be the aisim-manifest.json of the published configuration (artifacts, identity and "
             "configuration_id), not the shard builder's step-capture/manifest-<run>.json"
         )
-    if not allow_diagnostic and (result["seeds"] != [7] or result["window"] != "profiling"):
+    held_out = result["seeds"] == [HELD_OUT_SEED] and result["window"] == "profiling"
+    if not allow_diagnostic and not held_out:
         raise ValueError(
             f"Only held-out results (seed 7, profiling window) become records; got seeds {result['seeds']}, "
             f"window {result['window']!r}. Pass allow_diagnostic to write a diagnostic record."
@@ -598,6 +600,10 @@ def _build_record(
         *revision_assumptions(result, code_version, evaluator_revision),
         *(Assumption(name=name, value=text, status="estimated", kind="calibration") for name, text in notes),
     ]
+    if not held_out:
+        # a score on the calibration seed or the warm-up window is not the held-out accuracy of its cell: say so, so
+        # that a reader that shows one accuracy per cell can leave it out
+        assumptions.append(Assumption(name=DIAGNOSTIC_ASSUMPTION, value=True, status="verified", kind="truth"))
     if accept and math.isfinite(mean_accept := sum(accept) / len(accept)):  # a sum of finite values can overflow
         assumptions.append(
             Assumption(name="measured_accept_len_mean", value=mean_accept, status="verified", kind="truth")

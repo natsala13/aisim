@@ -46,15 +46,15 @@ Each pool can use different worker counts and attention-DP sizes. Draining or
 removing a worker clears only the pins in its pool.
 
 A conflicting explicit attention-DP rank returns an error. Pins last for the
-replay, with no TTL or KV-based initial placement. This native descriptor is
-not a prediction-YAML field.
+replay, with no TTL or KV-based initial placement. Prediction YAML sets it with
+[`workers.<role>.scheduler.session_affinity`](../replay/engine/workers.md#session-affinity).
 For custom Rust composition, use `RoundRobinComposition::default()` and set its
 `session_affinity` and `load_balance_method` fields.
 
 | Field in `adapters.placement.config` | Default | Behavior |
 | --- | --- | --- |
 | `session_affinity` | `false` | Pin each session to its first worker and attention-DP rank. Applies independently to each `round_robin` pool. |
-| `load_balance_method` | `round_robin` | `total_tokens` places each unpinned decode-pool request on the scheduler with the smallest token budget, as SGLang `--load-balance-method total_tokens`: prompt-only dispatch increments, refreshed from settled scheduler loads at most once per 20 ms; ties use request count then scheduler order. Disaggregated decode only; aggregated replay rejects it. |
+| `load_balance_method` | `round_robin` | `total_tokens` places each unpinned decode-pool request on the scheduler with the smallest token budget, as SGLang `--load-balance-method total_tokens`: prompt-only dispatch increments, refreshed from settled scheduler loads at most once per 20 ms; ties use request count then scheduler order. Disaggregated decode only; aggregated replay rejects it. `trtllm_adp` takes workers in turn and, within the worker, the attention-DP rank TensorRT-LLM's `DefaultADPRouter` picks; aggregated pools only, and a disaggregated replay rejects it (see [TensorRT-LLM attention-DP routing](../replay/engine/workers.md#trtllm-adp-routing)). |
 
 [`PlacementPolicy<Request>`](../../crates/core/src/replay/core/mod.rs) supplies:
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,32 @@ def _deep_merge(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _unique_environment_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate object key in K8sConfig.extra_env")
+    return fields
+
+
+class _EnvironmentLoader(yaml.SafeLoader):
+    def __init__(self, stream):
+        super().__init__(stream)
+        self.checked_mappings = set()
+
+    _merge_key = object()
+
+    def flatten_mapping(self, node):
+        # Aliases revisit the same node after PyYAML has expanded its merge keys.
+        if node not in self.checked_mappings:
+            keys = [
+                self._merge_key if key.tag == "tag:yaml.org,2002:merge" else self.construct_object(key, deep=True)
+                for key, _ in node.value
+            ]
+            _unique_environment_fields([(key, None) for key in keys])
+            self.checked_mappings.add(node)
+        super().flatten_mapping(node)
+
+
 def _inline_overrides(items: list[str] | None) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     for item in items or ():
@@ -70,7 +97,20 @@ def _inline_overrides(items: list[str] | None) -> dict[str, Any]:
             if not isinstance(child, dict):
                 raise TypeError(f"conflicting --generator-set path: {dotted!r}")
             cursor = child
-        cursor[keys[-1]] = yaml.safe_load(raw_value)
+        if keys in (["K8sConfig"], ["K8sConfig", "extra_env"]):
+            try:
+                # Decode JSON strings (including supplementary Unicode), with
+                # the same unquoted scalar types as --generator-config YAML.
+                cursor[keys[-1]] = json.loads(
+                    raw_value,
+                    object_pairs_hook=_unique_environment_fields,
+                    parse_float=yaml.safe_load,
+                    parse_constant=yaml.safe_load,
+                )
+            except json.JSONDecodeError:
+                cursor[keys[-1]] = yaml.load(raw_value, Loader=_EnvironmentLoader)
+        else:
+            cursor[keys[-1]] = yaml.safe_load(raw_value)
     return payload
 
 
@@ -78,7 +118,7 @@ def _load_generator_overrides(args: argparse.Namespace) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     if args.generator_config:
         with open(args.generator_config, encoding="utf-8") as handle:
-            loaded = yaml.safe_load(handle) or {}
+            loaded = yaml.load(handle, Loader=_EnvironmentLoader) or {}
         if not isinstance(loaded, dict):
             raise TypeError("--generator-config must contain a YAML mapping")
         payload = loaded
@@ -98,13 +138,14 @@ def _load_generator_overrides(args: argparse.Namespace) -> dict[str, Any]:
             f"{sorted(unsupported_k8s)}"
         )
     extra_env = raw_k8s.get("extra_env")
-    if extra_env is not None and (
-        not isinstance(extra_env, list)
-        or not all(
-            isinstance(item, dict) and isinstance(item.get("name"), str) and "value" in item for item in extra_env
-        )
-    ):
-        raise TypeError("K8sConfig.extra_env must be a list of {name, value} mappings")
+    if extra_env is not None:
+        from .config import archive_generator_overrides
+
+        if not isinstance(extra_env, list) or any(not isinstance(entry, dict) for entry in extra_env):
+            raise TypeError("K8sConfig.extra_env must be a list of named environment entries")
+        # Validate both literal entries and digest-bound archived references.
+        # Preserve literals only in this in-memory delivery input.
+        archive_generator_overrides(payload)
     if args.generator_dynamo_version:
         payload["generator_dynamo_version"] = args.generator_dynamo_version
     if args.generated_config_version:

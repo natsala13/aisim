@@ -12,10 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim.sdk import common, rust_engine_step
-from aisim.sdk.config import ModelConfig, RuntimeConfig
-from aisim.sdk.performance_result import MoECommFallback
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.sdk import common, rust_engine_step
+from aisim_core.sdk.config import ModelConfig, RuntimeConfig
+from aisim_core.sdk.performance_result import MoECommFallback
 
 pytestmark = pytest.mark.unit
 
@@ -200,7 +200,7 @@ def test_cached_engine_handle_negative_entries_raise_fresh_errors(_handle_cache_
 
 
 def test_clear_all_op_caches_drops_engine_handles(_handle_cache_harness) -> None:
-    from aisim.sdk.operations import clear_all_op_caches
+    from aisim_core.sdk.operations import clear_all_op_caches
 
     model, database, compiles = _handle_cache_harness
     rust_engine_step._cached_engine_handle(model("a"), database)
@@ -670,7 +670,7 @@ def test_evaluate_op_helpers_forward_args_and_return_entries_verbatim(monkeypatc
 
 @pytest.mark.parametrize("tier", [None, "silicon", "xop"])
 def test_attention_kernel_helper_forwards_provenance(monkeypatch, tier) -> None:
-    from aisim.sdk.operations import util_empirical
+    from aisim_core.sdk.operations import util_empirical
 
     handle = SimpleNamespace(
         evaluate_context_attention_kernels_json=lambda *args, **kwargs: [],
@@ -691,7 +691,7 @@ def test_rust_provenance_tier_forwarded_into_python_capture(monkeypatch) -> None
     empirical provenance tier into Python's ``capture_provenance`` (used by
     the support matrix to label HYBRID_PASS rows). Silicon answers
     (``last_provenance() is None`` or ``"silicon"``) record nothing."""
-    from aisim.sdk.operations import util_empirical
+    from aisim_core.sdk.operations import util_empirical
 
     class _FakeHandle:
         def __init__(self, tier):
@@ -1100,11 +1100,13 @@ def test_forward_pass_config_preserves_existing_positional_arguments(tmp_path: P
         "wideep_num_slots": 64,
     }
     config = ForwardPassPerfModelConfig(*legacy_fields.values())
+    assert "fpm_checkpoint_source" not in config.to_dict(resolve_systems_paths=False)
     assert vars(config) == {
         **legacy_fields,
         "afd_routing_location": None,
         "afd_pool_role": None,
         "fpm_profile": None,
+        "fpm_checkpoint_source": None,
         "dcp": None,
         "fpm_fmha_quant_mode": None,
         "moe_kernel_source": None,
@@ -1120,6 +1122,7 @@ def test_forward_pass_config_preserves_existing_positional_arguments(tmp_path: P
         "afd_routing_location": None,
         "afd_pool_role": None,
         "fpm_profile": None,
+        "fpm_checkpoint_source": None,
         "dcp": None,
         "fpm_fmha_quant_mode": None,
         "moe_kernel_source": source,
@@ -1615,7 +1618,7 @@ def test_forward_pass_perf_model_native_default_directional_bounds_end_to_end() 
     compiled ``aisim_core`` extension.
     """
     pytest.importorskip("aisim_core")
-    from aisim.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     config = _supported_fpm_config()
     model = _native_model(
@@ -1699,7 +1702,7 @@ def test_forward_pass_perf_model_best_available_falls_back_on_bad_config() -> No
     """``best_available`` falls back to regression when the native engine cannot
     be compiled (an unknown model), recording the reason in diagnostics."""
     pytest.importorskip("aisim_core")
-    from aisim.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     config = _unsupported_fpm_config()
     model = _best_model(
@@ -1735,7 +1738,7 @@ def test_forward_pass_perf_model_best_available_falls_back_on_bad_config() -> No
 def test_best_available_rejects_malformed_system_yaml(tmp_path: Path) -> None:
     """Corrupt system specs must not be treated as missing estimator coverage."""
     pytest.importorskip("aisim_core")
-    from aisim.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     systems_root = tmp_path / "systems"
     systems_root.mkdir()
@@ -1751,8 +1754,8 @@ def test_best_available_rejects_malformed_system_yaml(tmp_path: Path) -> None:
 def test_malformed_performance_yaml_remains_a_perf_database_failure(tmp_path: Path) -> None:
     """Performance-side YAML keeps its typed error and remains fallback-safe."""
     pytest.importorskip("aisim_core")
-    from aisim.sdk.errors import PerfDataNotAvailableError
-    from aisim.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     systems_root = tmp_path / "systems"
     systems_root.mkdir()
@@ -1784,7 +1787,7 @@ def test_malformed_performance_yaml_remains_a_perf_database_failure(tmp_path: Pa
 def test_best_available_validates_regression_weights_only_after_fallback() -> None:
     """Regression-only knobs and worker semantics apply only if native AIC is unavailable."""
     pytest.importorskip("aisim_core")
-    from aisim.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     invalid_regression_options = {"regression_attention_kv_weight": 0.0}
     decode_fpm = {
@@ -1819,7 +1822,7 @@ def test_best_available_validates_regression_weights_only_after_fallback() -> No
 def test_native_constructors_ignore_all_nonfinite_regression_weights() -> None:
     """Nonfinite regression-only knobs must not block either successful Native path."""
     pytest.importorskip("aisim_core")
-    from aisim.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     options = {
         "regression_attention_kv_weight": float("nan"),
@@ -1850,7 +1853,7 @@ def test_regression_constructors_decode_and_reject_nonfinite_weight_sentinels(
 ) -> None:
     """Strict and fallback Regression retain their field-specific validation errors."""
     pytest.importorskip("aisim_core")
-    from aisim.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     options = {field: value}
     with pytest.raises(ValueError, match=field):
@@ -1871,8 +1874,8 @@ def test_sparse_cp_ops_emit_cp_fields_in_spec():
     sparse tables exist and fail loud identically when they don't -- logical
     parity does not wait for data. Since the pyo3 op unification the op
     serializes ITSELF (`_spec_json`); the pin now reads the real wire."""
-    from aisim.sdk import common
-    from aisim.sdk.operations import ContextDeepSeekV4AttentionModule
+    from aisim_core.sdk import common
+    from aisim_core.sdk.operations import ContextDeepSeekV4AttentionModule
 
     op = ContextDeepSeekV4AttentionModule(
         "context_attention",
@@ -1908,7 +1911,7 @@ def test_engine_config_json_identity_disambiguates_collapsed_quant_modes_and_moe
     -> "int8") or an identity-omitted ModelConfig field (moe_backend) must get
     DISTINCT handle-cache keys — sharing one cached handle silently returns
     the other model's latencies."""
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     def _model(gemm_mode, moe_backend=None, moe_kernel_source=None):
         cfg = SimpleNamespace(
@@ -1961,7 +1964,7 @@ def test_engine_config_json_identity_includes_database_policy():
     ``perf_db_sources`` into the compiled handle, so aliasing them makes the
     reuse-aware behavior call-order-dependent (whichever view warms the cache
     answers — or fails — for the other)."""
-    from aisim.sdk import common
+    from aisim_core.sdk import common
 
     def _model():
         cfg = SimpleNamespace(
@@ -2013,8 +2016,8 @@ def test_op_conversion_error_raises_typed_and_memoized(monkeypatch):
     coverage tripwire keeps it unreachable for shipped op-level models.)"""
     import pytest
 
-    from aisim.sdk.engine import OpConversionError
-    from aisim.sdk.rust_engine_step import RustEngineUnsupportedError
+    from aisim_core.sdk.engine import OpConversionError
+    from aisim_core.sdk.rust_engine_step import RustEngineUnsupportedError
 
     calls = {"n": 0}
 
@@ -2022,7 +2025,7 @@ def test_op_conversion_error_raises_typed_and_memoized(monkeypatch):
         calls["n"] += 1
         raise OpConversionError("unsupported op: ContextMSAModule")
 
-    monkeypatch.setattr("aisim.sdk.engine.build_engine_spec_json", _raise_conversion)
+    monkeypatch.setattr("aisim_core.sdk.engine.build_engine_spec_json", _raise_conversion)
     rust_engine_step._engine_handle_cache_clear()
 
     model = _dense_model()
@@ -2043,8 +2046,8 @@ def test_wideep_mla_spec_emits_per_rank_heads_not_tp():
     must apply the same conversion — emitting raw tp_size makes the engine
     query the wrong table slice (tp=8 would read the heads=8 extrapolation
     instead of heads=16)."""
-    from aisim.sdk import common
-    from aisim.sdk.operations import WideEPContextMLA, WideEPGenerationMLA
+    from aisim_core.sdk import common
+    from aisim_core.sdk.operations import WideEPContextMLA, WideEPGenerationMLA
 
     ctx = WideEPContextMLA("context_attention", 1.0, 8, common.KVCacheQuantMode.fp8, common.FMHAQuantMode.fp8_block)
     gen = WideEPGenerationMLA(
@@ -2069,7 +2072,7 @@ def test_large_ep_opspec_key_sets_match_the_rust_structs():
     field sets exactly — source of truth:
     ``rust/aiconfigurator-core/src/operators/moe_a2a.rs::MoeAllToAllOp`` and
     ``rust/aiconfigurator-core/src/operators/moe_expert_compute.rs::MoeExpertComputeOp``."""
-    from aisim.sdk.operations import MoEAllToAll, MoEExpertCompute
+    from aisim_core.sdk.operations import MoEAllToAll, MoEExpertCompute
 
     a2a = MoEAllToAll(
         "context_moe_dispatch",
@@ -2171,10 +2174,10 @@ def test_large_ep_op_graph_compiles_natively(caplog):
     config."""
     import logging
 
-    from aisim.sdk.backends.factory import get_backend
-    from aisim.sdk.engine import build_engine_spec_json
-    from aisim.sdk.models import get_model
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk.backends.factory import get_backend
+    from aisim_core.sdk.engine import build_engine_spec_json
+    from aisim_core.sdk.models import get_model
+    from aisim_core.sdk.perf_database import get_database
 
     # A shipped-data large-EP config: DeepSeek-R1 EP32 on GB200/sglang. The
     # database resolver follows the approved moe-family reuse.yaml donors for
@@ -2271,92 +2274,19 @@ def test_large_ep_op_graph_compiles_natively(caplog):
 
 
 @pytest.mark.integration
-def test_shipped_gb200_ep32_node8_reports_executed_fallback_to_api_and_cli(cli_parser, monkeypatch, caplog):
+def test_shipped_gb200_ep32_node8_reports_executed_fallback(monkeypatch):
     """The production-shaped request reports each backend's actual donor row.
 
     DeepEP-HT keeps its historical EP8/node1 donor, while DeepEP-LL uses the
     physical four-GPU NVLink domain represented by the GB200 node1 rows.
     """
-    import logging
-
-    from aisim.legacy_cli.api import cli_estimate
-    from aisim.legacy_cli.estimate_detail_report import format_estimate_detail_report
-    from aisim.legacy_cli.main import _run_estimate_mode
-    from aisim.sdk.models import get_model
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk.backends.factory import get_backend
+    from aisim_core.sdk.models import get_model
+    from aisim_core.sdk.perf_database import get_database
 
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     rust_engine_step._engine_handle_cache_clear()
     try:
-        captured_results = []
-
-        def _capture_real_estimate(**kwargs):
-            result = cli_estimate(**kwargs)
-            captured_results.append(result)
-            return result
-
-        monkeypatch.setattr("aisim.legacy_cli.api.cli_estimate", _capture_real_estimate)
-        args = cli_parser.parse_args(
-            [
-                "estimate",
-                "--model-path",
-                "deepseek-ai/DeepSeek-R1",
-                "--system",
-                "gb200",
-                "--backend",
-                "sglang",
-                "--backend-version",
-                "0.5.16",
-                "--estimate-mode",
-                "static",
-                "--database-mode",
-                "SILICON",
-                "--isl",
-                "1024",
-                "--osl",
-                "32",
-                "--batch-size",
-                "1",
-                "--tp-size",
-                "1",
-                "--pp-size",
-                "1",
-                "--attention-dp-size",
-                "32",
-                "--moe-tp-size",
-                "1",
-                "--moe-ep-size",
-                "32",
-                "--gemm-quant-mode",
-                "fp8_block",
-                "--moe-quant-mode",
-                "fp8_block",
-                "--kvcache-quant-mode",
-                "fp8",
-                "--fmha-quant-mode",
-                "fp8_block",
-            ]
-        )
-        with caplog.at_level(logging.WARNING, logger="aisim.legacy_cli.main"):
-            _run_estimate_mode(args)
-        result = captured_results[0]
-
-        generation_fallback = MoECommFallback("generation", "deepep_ll", 32, 8, 4, 1)
-        expected = (_CONTEXT_FALLBACK, generation_fallback)
-        assert result.moe_comm_fallbacks == expected
-        assert result.summary is not None
-        assert result.summary.get_moe_comm_fallbacks() == expected
-        assert result.summary.get_context_source_dict()["context_moe_dispatch"] == "estimated"
-        assert result.summary.get_generation_source_dict()["generation_moe_dispatch"] == "estimated"
-        assert (
-            "Estimated MoE communication latency used fallback silicon data: "
-            "context/deepep_ht: requested EP32/node8; using EP8/node1 silicon data." in caplog.messages
-        )
-        assert (
-            "Estimated MoE communication latency used fallback silicon data: "
-            "generation/deepep_ll: requested EP32/node8; using EP4/node1 silicon data." in caplog.messages
-        )
-
         config = ModelConfig(
             tp_size=1,
             pp_size=1,
@@ -2372,6 +2302,14 @@ def test_shipped_gb200_ep32_node8_reports_executed_fallback_to_api_and_cli(cli_p
         )
         model = get_model("deepseek-ai/DeepSeek-R1", config, "sglang")
         database = get_database("gb200", "sglang", "0.5.16")
+
+        runtime_config = RuntimeConfig(batch_size=1, beam_width=1, isl=1024, osl=32)
+        summary = get_backend("sglang").run_static(model, database, runtime_config, mode="static", stride=32)
+        generation_fallback = MoECommFallback("generation", "deepep_ll", 32, 8, 4, 1)
+        assert summary.get_moe_comm_fallbacks() == (_CONTEXT_FALLBACK, generation_fallback)
+        assert summary.get_context_source_dict()["context_moe_dispatch"] == "estimated"
+        assert summary.get_generation_source_dict()["generation_moe_dispatch"] == "estimated"
+
         handle = rust_engine_step._cached_engine_handle(model, database)
 
         def _fallback_payloads(entries):
@@ -2419,10 +2357,6 @@ def test_shipped_gb200_ep32_node8_reports_executed_fallback_to_api_and_cli(cli_p
         assert all(len(entry) == 4 for entry in public_decode)
         assert {payload[0] for payload in _fallback_payloads(metadata_decode)} == {"generation"}
 
-        detail = format_estimate_detail_report(result, detail="source")
-        assert "context/deepep_ht: requested EP32/node8; using EP8/node1 silicon data" in detail
-        assert "generation/deepep_ll: requested EP32/node8; using EP4/node1 silicon data" in detail
-
     finally:
         rust_engine_step._engine_handle_cache_clear()
 
@@ -2436,8 +2370,8 @@ def test_every_selectable_database_mode_routes_to_rust():
     database mode at all."""
     from enum import Enum
 
-    from aisim.sdk.config import RuntimeConfig
-    from aisim.sdk.rust_engine_step import should_use_rust_engine_step
+    from aisim_core.sdk.config import RuntimeConfig
+    from aisim_core.sdk.rust_engine_step import should_use_rust_engine_step
 
     class _Mode(Enum):
         SILICON = "SILICON"
@@ -2467,7 +2401,7 @@ def test_rust_perf_db_misses_translate_to_perf_data_not_available():
     PerfDataNotAvailableError so sweep.py can mark the point unanswerable
     instead of aborting the whole parallel config. Other ValueErrors pass
     through untouched."""
-    from aisim.sdk.errors import PerfDataNotAvailableError
+    from aisim_core.sdk.errors import PerfDataNotAvailableError
     from aisim_core.sdk.rust_engine_step import _reraise_engine_error
 
     miss = ValueError(
@@ -2561,9 +2495,9 @@ def test_default_config_wideep_mla_spec_survives_the_real_bincode_decode():
     structurally blind to payload types.
     """
     import aisim_core
-    from aisim.sdk import common, engine
-    from aisim.sdk import config as sdk_config
-    from aisim.sdk.operations.mla import WideEPContextMLA, WideEPGenerationMLA
+    from aisim_core.sdk import common, engine
+    from aisim_core.sdk import config as sdk_config
+    from aisim_core.sdk.operations.mla import WideEPContextMLA, WideEPGenerationMLA
 
     cfg = sdk_config.ModelConfig(
         tp_size=8,
@@ -2730,3 +2664,43 @@ def test_engine_config_json_separates_dcp_op_shaping_overrides(variant_a, varian
     assert identity["dcp_q_replicate"] == variant_b.get("dcp_q_replicate")
     # Same overrides -> same key (the memo still hits).
     assert rust_engine_step._engine_config_json(_model(**variant_b), database) == key_b
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["no pin", "pin"])
+@pytest.mark.parametrize("typed", [False, True], ids=["mapping", "typed"])
+def test_unset_roots_expand_unless_a_dataset_is_pinned(monkeypatch, tmp_path, pinned, typed) -> None:
+    """Without a pin, normalization and serialization expand unset roots as before; a pin leaves them for selection."""
+    import aisim_core.data.ensure as ensure
+    from aisim_core.data import default_systems
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.rust_engine_step import (
+        ForwardPassPerfModelConfig,
+        RustForwardPassPerfModel,
+        _resolve_forward_pass_systems_paths,
+    )
+
+    root = tmp_path / "default-systems"
+    root.mkdir()
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+
+    def compose(*args, **kwargs):
+        if pinned:
+            pytest.fail("a pinned normalization must not compose the default dataset")
+        return root
+
+    monkeypatch.setattr(default_systems, "_resolved", {})
+    monkeypatch.setattr(default_systems, "_compose", compose)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(root))
+    pin = ensure.DataPin(local_root=tmp_path) if pinned else None
+    monkeypatch.setattr(ensure, "pin_from_environment", lambda: pin)
+    config = ForwardPassPerfModelConfig(
+        model="Qwen/Qwen3-0.6B", system="h200_sxm", backend="vllm", backend_version="0.11.0", worker_type="aggregated"
+    )
+    unresolved = config.to_dict(resolve_systems_paths=False)
+    assert unresolved["systems_paths"] == []
+    assert _resolve_forward_pass_systems_paths((), resolve_default=False) == []
+
+    normalized = RustForwardPassPerfModel.normalize_config(config if typed else unresolved)
+
+    assert normalized["systems_paths"] == ([] if pinned else [str(root)])

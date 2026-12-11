@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, Optional
 from aisim_core.sdk import common, config
 from aisim_core.sdk.utils import (
     _get_language_quantization_config,
+    _get_model_config_from_resolved_path,
     _load_model_config_from_model_path,
     _normalize_quant_algo,
-    get_model_config_from_model_path,
+    _resolve_model_checkpoint,
     parse_compressed_tensors_quant,
     validate_fp8_moe_shard,
 )
@@ -90,7 +91,16 @@ _PROJECTION_GROUP_MARKERS = {
     "q": ("q_a_proj", "q_b_proj", "q_proj"),
     "kv": ("kv_a_proj", "kv_b_proj", "kv_proj", "k_proj", "v_proj"),
     "o": ("o_proj",),
-    "indexer": ("indexer.wq_b", "indexer.wk", "indexer.weights_proj"),
+    "indexer": (
+        "indexer.wq_b",
+        "indexer.wk",
+        "indexer.weights_proj",
+        # ``index_qk_proj`` is the fused indexer Q+K projection Qwen Sparse
+        # Attention (Qwen3.8-Flash-Next) uses in place of DeepSeek's separate
+        # wq_b/wk pair. Without it the QSA indexer reads as quantized even
+        # though the checkpoint lists it in ``modules_to_not_convert``.
+        "indexer.index_qk_proj",
+    ),
 }
 _PROJECTION_MODULE_PATHS = {
     **_PROJECTION_GROUP_MARKERS,
@@ -636,8 +646,13 @@ def validate_trtllm_large_ep(
         )
 
 
+def _get_model_info(model_path: str, *, model_revision: str | None = None) -> dict:
+    model_path, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    return _get_resolved_model_info(model_path, model_revision=model_revision)
+
+
 @cache
-def _get_model_info(model_path: str) -> dict:
+def _get_resolved_model_info(model_path: str, *, model_revision: str | None = None) -> dict:
     """
     Get model configuration info from model path.
 
@@ -649,12 +664,14 @@ def _get_model_info(model_path: str) -> dict:
         plus the derived MoE fields "num_shared_experts" and "num_moe_layers"
         (both 0 for dense models).
     """
-    # Shallow-copy: get_model_config_from_model_path is @cache'd, so mutating
-    # its return value would poison every other caller's dict.
-    info = dict(get_model_config_from_model_path(model_path))
+    # Derived fields belong to this cache, not to the shared parsed config.
+    info = dict(_get_model_config_from_resolved_path(model_path, model_revision=model_revision))
     info["num_shared_experts"] = _derive_num_shared_experts(info)
     info["num_moe_layers"] = _derive_num_moe_layers(info)
     return info
+
+
+_get_model_info.cache_clear = _get_resolved_model_info.cache_clear
 
 
 def _moe_source_config(info: dict) -> dict:
@@ -707,6 +724,10 @@ def _derive_num_moe_layers(info: dict) -> int:
     if not info.get("num_experts") or not info.get("topk"):
         return 0
     extra_params = info.get("extra_params")
+    if isinstance(extra_params, common.NemotronShortcutConfig):
+        from aisim_core.sdk.nemotron_shortcut import MOE_LAYER_KINDS
+
+        return extra_params.count(MOE_LAYER_KINDS)
     if isinstance(extra_params, common.NemotronHConfig):
         return extra_params.hybrid_override_pattern.count("E")
     if isinstance(extra_params, common.HybridMoEConfig):
@@ -954,6 +975,9 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
     elif quant_algo == "mxfp4":
         overrides["gemm_quant_mode"] = common.GEMMQuantMode.bfloat16
         overrides["moe_quant_mode"] = common.MoEQuantMode.w4a16_mxfp4
+    elif quant_algo == "mxfp8" and architecture == "Nemotron4ForConditionalGeneration":
+        # Only routed experts are MXFP8; every other linear stays BF16.
+        overrides["gemm_quant_mode"] = common.GEMMQuantMode.bfloat16
     elif quant_algo == "compressed-tensors":
         # Parse the quantization_config to find which layer categories are quantized.
         # Only set overrides for quantized categories; unset modes fall through to the
@@ -1011,6 +1035,24 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.fp8
         if kv_cache_algo is None:
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
+
+    # Qwen3.8-Flash-Next quantizes routed experts only: the config carries no
+    # kv_cache_scheme and lists every attention projection (``self_attn.q/k/v/o``,
+    # the indexer and its QSA merge) in modules_to_not_convert, so both
+    # runtimes run the QSA module at the checkpoint dtype over a BF16 KV pool.
+    # The weight-precision rule above would otherwise infer an FP8 pool, which
+    # describes a serving state this checkpoint never enters and demands an MSA
+    # row keyed on a quantization the kernel cannot produce. This guard fires
+    # when the checkpoint names no pool or names an unquantized one, so an
+    # explicit ``bf16``/``none`` declaration is preserved and an explicit ``fp8``
+    # still resolves to an FP8 pool.
+    if (
+        architecture == "Qwen4ExpForConditionalGeneration"
+        and kv_cache_algo in (None, "bfloat16", "none")
+        and any("self_attn" in str(pattern).lower() for pattern in quant_exclude_patterns(raw_config))
+    ):
+        overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
+        overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
 
     # The released K3.1 runtime uses FP8 even without checkpoint KV metadata.
     # An explicit caller mode still wins over these inferred defaults; BF16
@@ -1533,6 +1575,9 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
     if family == "QWEN35":
         extra_params = model_info.get("extra_params")
         return isinstance(extra_params, common.Qwen35Config) and extra_params.num_experts > 0
+    if family == "QWEN4EXP":
+        extra_params = model_info.get("extra_params")
+        return isinstance(extra_params, common.Qwen4ExpConfig) and extra_params.num_experts > 0
     if family == "NEMOTRONH":
         extra_params = model_info.get("extra_params")
         if extra_params is None or not hasattr(extra_params, "hybrid_override_pattern"):
@@ -1540,6 +1585,11 @@ def check_is_moe(model_path: str, model_info: dict | None = None) -> bool:
             return False
         # 'E' in pattern means MoE layers are present
         return "E" in extra_params.hybrid_override_pattern
+    if family == "NEMOTRONSHORTCUT":
+        from aisim_core.sdk.nemotron_shortcut import MOE_LAYER_KINDS
+
+        extra_params = model_info.get("extra_params")
+        return isinstance(extra_params, common.NemotronShortcutConfig) and extra_params.count(MOE_LAYER_KINDS) > 0
     return False
 
 
@@ -1553,3 +1603,6 @@ def mtp_scale_factor(nextn: int, num_layers: int) -> float:
     if nextn <= 0:
         return 1.0
     return (nextn + num_layers) / num_layers
+
+
+MXFP8_BLOCK_SIZE = 32

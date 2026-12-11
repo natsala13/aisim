@@ -494,6 +494,73 @@ def test_init_plan_and_preview_use_real_public_configs_without_launching_collect
     assert "--fpm-parallel-presets " + ("pure_tp" if model_kind == "moe" else "tp") in preview
 
 
+def test_caller_supplied_system_survives_init_plan_and_preview(tmp_path, capsys):
+    source = tmp_path / "hardware.yaml"
+    source.write_text(
+        "gpu: {sm_version: 99, mem_capacity: 1073741824}\nnode: {num_gpus_per_node: 2}\nmisc: {nccl_mem: {2: 1024}}\n"
+    )
+    request_path = tmp_path / "request.yaml"
+    assert (
+        cli.main(_init_args(request_path, gpu="sample_gpu", system_spec=source, system_device_name="Sample GPU")) == 0
+    )
+    source.unlink()
+    request = SupportRequest.from_yaml(request_path)
+    assert request.identity.system_device_name == "Sample GPU"
+    assert request.identity.sm == 99
+
+    root = tmp_path / "plan"
+    assert cli.main(["onboard", "plan", "--config", str(request_path), "--output-dir", str(root)]) == 0
+    local_spec = root / "systems/sample_gpu.yaml"
+    assert yaml.safe_load(local_spec.read_text()) == {
+        "data_dir": "data/sample_gpu",
+        "gpu": {"sm_version": 99, "mem_capacity": 1073741824},
+        "node": {"num_gpus_per_node": 2},
+        "misc": {"nccl_mem": {2: 1024}},
+    }
+    prediction = CorePredictionConfig.from_yaml(root / "predict/pilot.yaml")
+    assert prediction.engine.hardware == "sample_gpu"
+    assert prediction.engine.systems_paths == [str(root / "systems")]
+    commands = json.loads((root / "commands.json").read_text())
+    assert "fpm_run_local" not in commands
+    collect = ["onboard", "collect-fpm", "--config", str(root / "request.yaml"), "--output-dir", str(root)]
+    capsys.readouterr()
+    assert cli.main(collect) == 0
+    preview = capsys.readouterr()
+    assert "--gpu sample_gpu" in preview.out
+    assert "--sm 99" in preview.out
+    assert "separately qualified launcher" in preview.err
+    with pytest.raises(SystemExit) as error:
+        cli.main([*collect, "--execute"])
+    assert error.value.code == 2
+    assert "separately qualified launcher" in capsys.readouterr().err
+
+    local_spec.write_text("{}")
+    with pytest.raises(SystemExit) as error:
+        cli.main(collect)
+    assert error.value.code == 2
+    assert "systems/sample_gpu.yaml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("data_dir", "sm", "message"),
+    [
+        ("../outside", None, "system_spec.data_dir must be data/sample_gpu"),
+        ("data/sample_gpu", 90, "--sm differs from system_spec.gpu.sm_version"),
+    ],
+)
+def test_custom_system_init_rejects_inconsistent_identity(tmp_path, capsys, data_dir, sm, message):
+    source = tmp_path / "hardware.yaml"
+    source.write_text(
+        f"data_dir: {data_dir}\ngpu: {{sm_version: 99, mem_capacity: 1024}}\nnode: {{num_gpus_per_node: 1}}\n"
+    )
+    request_path = tmp_path / "request.yaml"
+    with pytest.raises(SystemExit) as error:
+        cli.main(_init_args(request_path, gpu="sample_gpu", system_spec=source, sm=sm))
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not request_path.exists()
+
+
 def test_explicit_execute_forwards_diagnostic_options_and_exit_status(tmp_path, monkeypatch) -> None:
     from .test_support_plan import _mock_collector_execution
 
@@ -576,6 +643,32 @@ def _local_collection_command(tmp_path, *, with_profile=False, observed_version=
         request_path.write_text(yaml.safe_dump(payload))
     assert cli.main(["onboard", "plan", "-c", str(request_path), "--output-dir", str(root)]) == 0
     return ["onboard", "collect-fpm", "-c", str(request_path), "--output-dir", str(root), "--execute"]
+
+
+def test_external_system_profile_preview_does_not_require_packaged_hardware(tmp_path, capsys):
+    source = tmp_path / "hardware.yaml"
+    source.write_text("gpu: {sm_version: 99, mem_capacity: 1073741824}\nnode: {num_gpus_per_node: 2}\n")
+    command = _local_collection_command(
+        tmp_path, with_profile=True, runtime_observed=False, gpu="sample_gpu", system_spec=source
+    )
+    source.unlink()
+    root = tmp_path / "plan"
+    assert SupportRequest.from_yaml(root / "request.yaml").fpm_profile is not None
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    command.remove("--execute")
+    capsys.readouterr()
+
+    assert cli.main(command) == 0
+
+    preview = capsys.readouterr()
+    arguments = shlex.split(preview.out)
+    assert arguments[arguments.index("--gpu") + 1] == "sample_gpu"
+    assert arguments[arguments.index("--fpm-model-profile") + 1] == str(root / "fpm-model-profile.json")
+    assert "--plan-only" in arguments
+    assert "separately qualified launcher" in preview.err
+    assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    assert not (root / "fpm-checkpoint").exists()
+    assert not (root / "fpm-artifacts").exists()
 
 
 @pytest.mark.parametrize("with_profile", [False, True], ids=["generic", "profile"])

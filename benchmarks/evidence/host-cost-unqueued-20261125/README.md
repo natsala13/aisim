@@ -18,7 +18,7 @@ them, which gives the last column; the two stages add back up to the stored tota
 - Lane-1 AgentX captures on SGLang 0.5.20, B300 TP8, MTP on; not the scored E2E points (out of sample).
 - `measure.py` (the script used, verbatim) on each run: client TTFT from the AIPerf export minus the engine
   prefill span from the FPM step hooks, fitted against total input tokens. The skill copy is
-  `.agents/skills/aisim-cpu-overhead-collect/scripts/measure_unqueued.py`.
+  `.agents/skills/aisim-onboard-cpu-overhead-collect/scripts/measure_unqueued.py`.
 - Seed 42: 163 requests, 19.46 ms + 1.530 µs/token, R² 0.81 (`sglang-glm-seed42.txt`, `.json`).
 - Seed 7: 166 requests, 5.7 ms + 1.587 µs/token, R² 0.92. Its step file was not retained; the fit is recorded as
   the measurement printed it.

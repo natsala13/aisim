@@ -27,7 +27,10 @@ use super::{
 use crate::replay::TraceCollector;
 use crate::replay::engine::ReplayRoleFactory;
 use crate::replay::protocol::{DirectRequest, ForwardPassSnapshot, OutputSignal};
-use crate::replay::telemetry::{ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot};
+use crate::replay::telemetry::{
+    ReplayRankSchedulerInterval, ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot,
+    RunningSessions,
+};
 
 // SGLang admission may require hundreds of effect-free passes while its
 // output-reservation ratio converges. Keep this above the native default of
@@ -58,6 +61,8 @@ struct LogicalWorker {
     /// accounting for cancellation before prefill completion.
     in_flight_by_rank: Vec<BTreeSet<Uuid>>,
     pending_pass: Option<PendingPass>,
+    // SGLang's host loop observes this forward in the next pass.
+    previous_forward_requests: Vec<Uuid>,
     consecutive_same_timestamp_retries: usize,
     same_timestamp_countdown: Option<usize>,
     #[cfg(test)]
@@ -104,6 +109,7 @@ impl RankMetricsState {
         self.interval
             .checked_add_assign(ReplaySchedulerIntervalMetrics {
                 preemptions,
+                g1_prefix_cache_lookup: metrics.g1_destination_lookup,
                 ..ReplaySchedulerIntervalMetrics::default()
             })?;
         if accumulate_cache {
@@ -138,11 +144,25 @@ impl RankMetricsState {
     fn take_interval(&mut self) -> ReplaySchedulerIntervalMetrics {
         std::mem::take(&mut self.interval)
     }
+
+    fn rank_interval(&self, worker_id: usize) -> Option<ReplayRankSchedulerInterval> {
+        let metrics = self.interval;
+        let observed_lookup = metrics
+            .g1_prefix_cache_lookup
+            .is_some_and(|counts| counts.query_count != 0);
+        (metrics.preemptions != 0 || observed_lookup).then_some(ReplayRankSchedulerInterval {
+            worker_id,
+            dp_rank: self.latest.dp_rank,
+            preemptions: metrics.preemptions,
+            g1_prefix_cache_lookup: metrics.g1_prefix_cache_lookup,
+        })
+    }
 }
 
 #[derive(Debug)]
 struct EngineTelemetryState {
     retired_interval: ReplaySchedulerIntervalMetrics,
+    retired_rank_intervals: Vec<ReplayRankSchedulerInterval>,
 }
 
 /// Fleet/lifecycle adapter around the authoritative generalized mock engine.
@@ -183,6 +203,7 @@ where
     factory: ReplayRoleFactory,
     startup_time_ms: Option<f64>,
     capture_artifact_kv_events: bool,
+    capture_sglang_overlap: bool,
     observation: PhantomData<Observation>,
 }
 
@@ -229,6 +250,7 @@ where
             factory,
             startup_time_ms,
             capture_artifact_kv_events: false,
+            capture_sglang_overlap: false,
             observation: PhantomData,
         };
         for _ in 0..num_workers {
@@ -242,6 +264,10 @@ where
     /// Normal engine and Router runs leave this disabled and avoid the clone.
     pub(crate) fn set_artifact_kv_capture(&mut self, capture: bool) {
         self.capture_artifact_kv_events = capture;
+    }
+
+    pub(crate) fn enable_running_session_capture(&mut self) {
+        self.capture_sglang_overlap = self.factory.uses_sglang_host_loop();
     }
 
     /// Enable rank-level replay telemetry before execution starts.
@@ -269,6 +295,7 @@ where
         }
         self.telemetry = Some(EngineTelemetryState {
             retired_interval: ReplaySchedulerIntervalMetrics::default(),
+            retired_rank_intervals: Vec::new(),
         });
     }
 
@@ -365,7 +392,7 @@ where
             .ranks()
             .nth(owner.dp_rank as usize)
             .and_then(|rank| rank.decode_load())
-            .context("decode load snapshots require a live SGLang rank")
+            .context("decode load snapshots require a rank whose scheduler reports its load")
     }
 
     fn scheduler_owner(&self, scheduler_id: usize) -> Result<SchedulerOwner> {
@@ -459,6 +486,7 @@ where
             telemetry,
             in_flight_by_rank: vec![BTreeSet::new(); dp_size],
             pending_pass: None,
+            previous_forward_requests: Vec::new(),
             consecutive_same_timestamp_retries: 0,
             same_timestamp_countdown: None,
             #[cfg(test)]
@@ -495,6 +523,7 @@ where
                 .get(*scheduler_id)
                 .context("worker owned an out-of-range scheduler during removal")?;
         }
+        let mut retired_rank_intervals = Vec::new();
         if let Some(next_retired) = next_retired_interval.as_mut() {
             let ranks = worker
                 .telemetry
@@ -502,6 +531,7 @@ where
                 .context("telemetry-enabled worker did not retain live rank state")?;
             for rank in ranks {
                 next_retired.checked_add_assign(rank.interval)?;
+                retired_rank_intervals.extend(rank.rank_interval(worker_id));
             }
         }
 
@@ -530,6 +560,9 @@ where
             (self.telemetry.as_mut(), next_retired_interval)
         {
             telemetry.retired_interval = next_retired;
+            telemetry
+                .retired_rank_intervals
+                .extend(retired_rank_intervals);
         }
         for scheduler_id in scheduler_ids {
             *self
@@ -542,6 +575,9 @@ where
 
     pub(crate) fn mark_for_removal(&mut self, worker_id: usize) {
         self.pending_removal.insert(worker_id);
+        if let Some(registry) = &self.factory.kvcr {
+            registry.lock().unwrap().mark_draining(worker_id as u64);
+        }
     }
 
     pub(crate) fn try_remove_drained(&mut self) -> Result<Vec<usize>> {
@@ -743,6 +779,49 @@ where
             .update(metrics, accumulate_cache)
     }
 
+    pub(crate) fn collect_running_sessions<'a>(
+        &self,
+        role: &'static str,
+        collector: &'a TraceCollector,
+        counts: &mut RunningSessions<'a>,
+    ) {
+        for (worker_id, worker) in self.workers.iter().enumerate() {
+            let Some(worker) = worker else {
+                continue;
+            };
+            let sessions = worker.engine.ranks().try_fold(
+                rustc_hash::FxHashSet::default(),
+                |mut sessions, rank| {
+                    rank.try_for_each_running_request(|uuid| {
+                        sessions.insert(collector.running_session_key(uuid)?);
+                        Some(())
+                    })?;
+                    Some(sessions)
+                },
+            );
+            // Keep committed requests visible until Replay observes the
+            // forward, even if the eager scheduler has already removed them.
+            let sessions = sessions.and_then(|mut sessions| {
+                let committed = worker
+                    .pending_pass
+                    .iter()
+                    .flat_map(|pass| &pass.committed_requests)
+                    .chain(&worker.previous_forward_requests);
+                for uuid in committed {
+                    if worker
+                        .in_flight_by_rank
+                        .iter()
+                        .any(|ids| ids.contains(uuid))
+                    {
+                        sessions.insert(collector.running_session_key(uuid)?);
+                    }
+                }
+                Some(sessions)
+            });
+            counts.record_worker(role, worker_id, sessions);
+        }
+    }
+
     /// Return point-in-time gauge rows for every live worker/rank without
     /// consuming additive interval counters.
     pub(crate) fn telemetry_gauges_snapshot(&self) -> Vec<ReplaySchedulerMetricsSnapshot> {
@@ -775,10 +854,15 @@ where
     ) -> Result<(
         Vec<ReplaySchedulerMetricsSnapshot>,
         ReplaySchedulerIntervalMetrics,
+        Vec<ReplayRankSchedulerInterval>,
     )> {
         let gauges = self.telemetry_gauges_snapshot();
         let Some(telemetry) = self.telemetry.as_mut() else {
-            return Ok((gauges, ReplaySchedulerIntervalMetrics::default()));
+            return Ok((
+                gauges,
+                ReplaySchedulerIntervalMetrics::default(),
+                Vec::new(),
+            ));
         };
         let mut interval = telemetry.retired_interval;
         for worker in self.workers.iter().filter_map(Option::as_ref) {
@@ -792,16 +876,22 @@ where
         }
 
         telemetry.retired_interval = ReplaySchedulerIntervalMetrics::default();
-        for worker in self.workers.iter_mut().filter_map(Option::as_mut) {
+        let mut rank_intervals = std::mem::take(&mut telemetry.retired_rank_intervals);
+        for (worker_id, worker) in self.workers.iter_mut().enumerate() {
+            let Some(worker) = worker else {
+                continue;
+            };
             let ranks = worker
                 .telemetry
                 .as_mut()
                 .expect("live worker must retain scheduler telemetry");
             for state in ranks {
+                rank_intervals.extend(state.rank_interval(worker_id));
                 state.take_interval();
             }
         }
-        Ok((gauges, interval))
+        rank_intervals.sort_unstable_by_key(|row| (row.worker_id, row.dp_rank));
+        Ok((gauges, interval, rank_intervals))
     }
 
     pub(crate) fn telemetry_has_interval_observations(&self) -> bool {
@@ -1149,13 +1239,14 @@ where
         Ok(EngineEffects::default())
     }
 
-    /// Start the KVCR pulls staged at `now_ms` once the scan has run every
-    /// pass starting then, so a pull waits for a source pass at the same
-    /// instant whatever the worker order. No worker needs a refresh: the
+    /// Start KVCR pulls after this drive scan has noted its source passes,
+    /// independent of worker order within the scan. No worker needs a refresh: the
     /// ready set does not depend on when a pull starts (a staged pull already
     /// counts as registry work), and `next_internal_deadline_ms` reads each
     /// target's deadline from the registry when the driver asks.
     fn start_parked_kvcr_pulls(&self) {
+        // TODO: Start once the instant is quiescent; later same-time scans can start a source pass
+        // after a pull has already started, without delaying that pull.
         if let Some(registry) = &self.factory.kvcr {
             registry.lock().unwrap().start_parked();
         }
@@ -1181,27 +1272,40 @@ where
                 completion.stage
             );
         }
-        let pending = self
-            .required_worker_mut(completion.worker_id)?
+        let capture_sglang_overlap = self.capture_sglang_overlap;
+        let worker = self.required_worker_mut(completion.worker_id)?;
+        let pending = worker
             .pending_pass
             .take()
             .context("offline replay completed a worker with no pass in flight")?;
         if pending.pass_id != completion.pass_id {
             bail!("offline replay generalized-engine pass ID mismatch");
         }
-        let completed = self
-            .required_worker_mut(completion.worker_id)?
+        let completed = worker
             .engine
             .complete_pass(completion.pass_id, now_ms)
             .map_err(crate::replay::error::engine_boundary)?;
+        if capture_sglang_overlap {
+            worker.previous_forward_requests = pending.committed_requests;
+        }
         let mut payloads = Vec::with_capacity(completed.effects.by_rank.len());
         for rank in completed.effects.into_by_rank() {
-            let scheduler_id = self
-                .required_worker(completion.worker_id)?
+            let worker = self.required_worker(completion.worker_id)?;
+            let scheduler_id = worker
                 .scheduler_ids
                 .get(rank.dp_rank as usize)
                 .copied()
                 .context("native completion returned an out-of-range DP rank")?;
+            let sampled_prompt_tokens = if self.stage == SimulationWorkerStage::Decode {
+                worker
+                    .engine
+                    .ranks()
+                    .nth(rank.dp_rank as usize)
+                    .context("native completion returned an out-of-range DP rank")?
+                    .sampled_prompt_tokens()
+            } else {
+                0
+            };
             let completed_request_ids = rank
                 .effects
                 .outputs
@@ -1217,7 +1321,7 @@ where
                 &completed_request_ids,
             )?;
             self.update_scheduler_metrics(scheduler_id, &rank.effects.metrics, true)?;
-            payloads.push(lower_completion::<Observation>(
+            let mut payload = lower_completion::<Observation>(
                 self.stage,
                 completion.worker_id,
                 scheduler_id,
@@ -1225,7 +1329,9 @@ where
                 pending.started_at_ms,
                 self.capture_artifact_kv_events,
                 rank.effects,
-            ));
+            );
+            payload.sampled_prompt_tokens = sampled_prompt_tokens;
+            payloads.push(payload);
         }
         self.refresh_worker(completion.worker_id);
         Ok(payloads)
@@ -1514,6 +1620,7 @@ fn lower_completion<Observation: ReplayEngineObservation>(
             had_raw_observations,
         },
         fpm: Some(native_fpm(dp_rank, effects.forward_pass_metrics)),
+        sampled_prompt_tokens: 0,
         accept_length_output_tokens,
         accept_length_decode_forwards,
     }
@@ -2246,7 +2353,7 @@ mod tests {
                 assert!(effects.is_empty());
                 assert!(!effects.progress.made_progress);
                 assert_eq!(component.in_flight(), 1);
-                let (_, interval) = component.take_telemetry_snapshot().unwrap();
+                let (_, interval, _) = component.take_telemetry_snapshot().unwrap();
                 assert_eq!(
                     interval.g1_prefix_cache_lookup,
                     capture.then_some(crate::engine::PrefixCacheLookupCounts {
@@ -2393,6 +2500,11 @@ mod tests {
     fn retired_rank_interval_counters_are_folded_without_retaining_gauges() {
         let mut component = decode_component(1);
         component.enable_telemetry();
+        let lookup = crate::engine::PrefixCacheLookupCounts {
+            query_count: 1,
+            queried_tokens: 8,
+            matched_tokens: 4,
+        };
         component
             .update_scheduler_metrics(
                 0,
@@ -2402,6 +2514,7 @@ mod tests {
                     sglang_cache_hit_tokens: 3,
                     sglang_cache_total_tokens: 5,
                     preemptions_total: 4,
+                    g1_destination_lookup: Some(lookup),
                     ..Metrics::default()
                 },
                 true,
@@ -2411,14 +2524,25 @@ mod tests {
         let (_, _, removed) = component.apply_target_count(0).unwrap();
         assert_eq!(removed, vec![0]);
 
-        let (gauges, interval) = component.take_telemetry_snapshot().unwrap();
+        let (gauges, interval, rows) = component.take_telemetry_snapshot().unwrap();
         assert!(gauges.is_empty());
+        assert_eq!(
+            rows,
+            vec![ReplayRankSchedulerInterval {
+                worker_id: 0,
+                dp_rank: 0,
+                preemptions: 4,
+                g1_prefix_cache_lookup: Some(lookup),
+            }]
+        );
         assert_eq!(interval.cache_hit_tokens, 3);
         assert_eq!(interval.cache_total_tokens, 5);
         assert_eq!(interval.preemptions, 4);
+        assert_eq!(interval.g1_prefix_cache_lookup, Some(lookup));
 
-        let (_, next_interval) = component.take_telemetry_snapshot().unwrap();
+        let (_, next_interval, rows) = component.take_telemetry_snapshot().unwrap();
         assert_eq!(next_interval, ReplaySchedulerIntervalMetrics::default());
+        assert!(rows.is_empty());
     }
 
     #[test]
@@ -2737,6 +2861,54 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::missing(None, None)]
+    #[case::blank(Some(" \t"), None)]
+    #[case::shared(Some(" shared "), Some(1))]
+    #[case::distinct(Some("other"), Some(2))]
+    fn running_sessions_deduplicate_ranks_and_propagate_missing_ids(
+        #[case] last_session: Option<&str>,
+        #[case] expected: Option<usize>,
+    ) {
+        let mut component = attention_dp_component(2, 2, None);
+        let mut collector = TraceCollector::default();
+        collector.set_capture_per_request(true);
+        let sessions = [Some("shared"), Some("shared"), Some("shared"), last_session];
+        for (scheduler_id, session) in sessions.into_iter().enumerate() {
+            let uuid = Uuid::from_u128(scheduler_id as u128 + 1);
+            collector.on_arrival(uuid, 0.0, 8, 2);
+            if let Some(session) = session {
+                collector.on_session_metadata(uuid, session.into(), scheduler_id);
+            }
+            component
+                .dispatch(
+                    scheduler_id,
+                    DirectRequest {
+                        tokens: vec![scheduler_id as u32; 8],
+                        max_output_tokens: 2,
+                        uuid: Some(uuid),
+                        ..Default::default()
+                    },
+                    None,
+                    0.0,
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                component.drive_ready(0.0, None).unwrap().admissions.len(),
+                2
+            );
+        }
+
+        let mut counts = RunningSessions::default();
+        component.collect_running_sessions("agg", &collector, &mut counts);
+        let counts = counts.finish();
+        assert_eq!(counts.workers[0].running_sessions, Some(1));
+        assert_eq!(counts.workers[1].running_sessions, expected);
+        assert_eq!(counts.fleet_running_sessions, expected);
     }
 
     #[test]

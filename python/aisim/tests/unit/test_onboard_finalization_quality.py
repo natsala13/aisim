@@ -160,8 +160,12 @@ def _finalize_args(case, target, *, include_report=True):
     ]
 
 
-@pytest.mark.parametrize("mutation", ["stale_report", "forged_status"])
-def test_checkpoint_acceptance_verifies_quality_without_prior_runtime_probe(assessed_collection, tmp_path, mutation):
+@pytest.mark.parametrize(
+    "mutation", ["stale_report", "forged_status", "worker_digest", "capacity", "downgrade", "truncated", "array"]
+)
+def test_checkpoint_acceptance_verifies_quality_without_prior_runtime_probe(
+    assessed_collection, tmp_path, mutation, capsys
+):
     case = assessed_collection
     _assess(case, "failed" if mutation == "forged_status" else "passed")
     target = tmp_path / "resolved"
@@ -172,6 +176,21 @@ def test_checkpoint_acceptance_verifies_quality_without_prior_runtime_probe(asse
     assert "runtime_probe" not in manifest
     if mutation == "stale_report":
         case["report"].write_text(case["report"].read_text() + "\n")
+    elif mutation in ("worker_digest", "capacity", "downgrade", "truncated", "array"):
+        assert manifest["observation_provenance"] == "source_references_v2"
+        memory = payload["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]
+        if mutation == "capacity":
+            memory["kv_cache_bytes"] *= 2
+        elif mutation == "downgrade":
+            manifest["observation_provenance"] = "source_references"
+            memory["provenance"] = json.dumps(manifest)
+        elif mutation == "truncated":
+            memory["provenance"] = json.dumps(manifest)[:-1]
+        elif mutation == "array":
+            memory["provenance"] = json.dumps([manifest])
+        else:
+            manifest["worker_observation_digests"][0] = "0" * 64
+            memory["provenance"] = json.dumps(manifest)
     else:
         manifest["collection_quality"]["status"] = "passed"
         payload["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]["provenance"] = json.dumps(manifest)
@@ -185,6 +204,13 @@ def test_checkpoint_acceptance_verifies_quality_without_prior_runtime_probe(asse
         cli.main(
             ["onboard", "checkpoint", "--file", str(checkpoint), "--update", str(patch), "--accept-profile", "tp1"]
         )
+    diagnostic = capsys.readouterr().err
+    if mutation in ("worker_digest", "downgrade"):
+        assert "incomplete or conflicting grouped worker roster" in diagnostic
+    elif mutation == "capacity":
+        assert "kv_cache_bytes" in diagnostic
+    elif mutation in ("array", "truncated"):
+        assert "structured runtime memory provenance" in diagnostic
     assert not checkpoint.exists()
 
 

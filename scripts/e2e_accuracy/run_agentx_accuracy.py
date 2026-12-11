@@ -175,30 +175,46 @@ def prepare_trace(root, run, output):
     if "overrides" not in run["artifacts"]:
         shutil.copyfile(source, target)
         return target
-    changes = read(artifact(root, run, "overrides"))
+    apply_output_overrides(source, target, read(artifact(root, run, "overrides")))
+    return target
+
+
+def apply_output_overrides(source, target, changes):
+    """Copy a replay corpus with the silicon's observed output lengths substituted for the recorded ones.
+
+    ``changes`` are ``{"play", "outer", "inner", "output"}`` rows; every one must address an existing request.
+    """
     by_play = {}
     identities = set()
     for change in changes:
+        if (
+            type(change["outer"]) is not int
+            or change["outer"] < 0
+            or (change["inner"] is not None and (type(change["inner"]) is not int or change["inner"] < 0))
+        ):
+            raise ValueError("Observed request indices must be nonnegative integers")
         key = (change["play"], change["outer"], change["inner"])
         if key in identities:
             raise ValueError("Duplicate observed output substitution")
         identities.add(key)
         by_play.setdefault(change["play"], []).append(change)
     applied = 0
-    with source.open("rb") as incoming, target.open("wb") as outgoing:
+    with Path(source).open("rb") as incoming, Path(target).open("wb") as outgoing:
         for line in incoming:
             play = json.loads(line)
             replacements = by_play.pop(play["id"], [])
             for change in replacements:
-                row = play["requests"][change["outer"]]
-                if change["inner"] is not None:
-                    row = row["requests"][change["inner"]]
-                row["out"] = change["output"]
+                try:
+                    row = play["requests"][change["outer"]]
+                    if change["inner"] is not None:
+                        row = row["requests"][change["inner"]]
+                    row["out"] = change["output"]
+                except (IndexError, KeyError, TypeError):
+                    raise ValueError("Observed requests are missing from the replay corpus") from None
                 applied += 1
             outgoing.write(canonical(play) if replacements else line)
     if by_play or applied != len(changes):
         raise ValueError("Observed requests are missing from the replay corpus")
-    return target
 
 
 def normalize_native(native, observations, category, boundary="complete_finite_cohort"):

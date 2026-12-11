@@ -5,13 +5,14 @@
 
 import copy
 import json
+from importlib.resources import files
 
 import pytest
 
-from aisim.sdk import common, models
-from aisim.sdk import config as sdk_config
-from aisim.sdk.operations import CustomAllReduce, OverlapOp
+from aisim_core.sdk import common, models
+from aisim_core.sdk import config as sdk_config
 from aisim_core.sdk import models as core_models
+from aisim_core.sdk.operations import CustomAllReduce, OverlapOp
 
 pytestmark = pytest.mark.unit
 
@@ -112,9 +113,11 @@ def test_trtllm_qwen_dispatch_retains_legacy_allreduce_cost(is_context):
     ],
 )
 def test_qwen35_dense_and_moe_variants_preserve_language_and_build_vision_encoder(
-    model_name, expected_out_hidden, is_moe
+    tmp_path, model_name, expected_out_hidden, is_moe
 ):
-    model = models.get_model(model_name, _model_config(tp_size=2), "vllm")
+    fixture = files("aisim_core") / "model_configs" / f"{model_name.replace('/', '--')}_config.json"
+    (tmp_path / "config.json").write_bytes(fixture.read_bytes())
+    model = models.get_model(str(tmp_path), _model_config(tp_size=2), "vllm")
 
     assert isinstance(model.extra_params, common.Qwen35Config)
     assert (model.extra_params.num_experts > 0) is is_moe

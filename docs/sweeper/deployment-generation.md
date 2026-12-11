@@ -12,9 +12,11 @@ steps from an AISim source checkout using the
 The GPU deployment steps run on a separate serving host.
 
 The unified `recommend` command writes concrete **prediction configurations**.
-Its numbered YAML files are not Kubernetes manifests. The current generator API is `aisim.generator`; the same wheel also
-provides the `aiconfigurator` compatibility command. No separate standalone
-AIConfigurator installation is required.
+Its numbered YAML files are not Kubernetes manifests. Deployment files come from
+the generator API, `aisim.generator`, in the same wheel. No separate standalone
+AIConfigurator installation is required. AISim has no `aiconfigurator cli generate`
+command; the [AIC migration guide](../aic-backward-compatibility/migration.md#deployment-files)
+maps its flags to the generator API.
 
 ## 1. Pin the example
 
@@ -132,6 +134,12 @@ those choices. It rejects combinations it cannot lower, including analytical
 AFD/EPD and heterogeneous P/D hardware. AFD predictions instead produce their
 own analytical artifacts; see [AFD topology](../replay/engine/analytical.md#afd).
 
+The generator cannot currently render searched prefill intervals. Candidates
+with `prefill_schedule_interval` other than 1 (vLLM) or
+`prefill_decode_interval` other than 0 (SGLang) are rejected before artifact
+generation. Replay these candidates with their saved prediction YAML; generated
+serving artifacts would otherwise lose the schedule used to rank them.
+
 Deployment token budgets must be multiples of 64. Ordinary generator requests
 round them upward, but an already evaluated candidate with an unaligned budget
 is rejected: changing the budget would invalidate its prediction and ranking.
@@ -162,10 +170,6 @@ artifacts and verify the emitted flags against the runtime in the serving image.
 Inspect the returned filenames and generated scripts. For this vLLM example,
 `run_0.sh` launches the frontend and worker processes; `bench_run.sh` runs an
 AIPerf sweep. Run `bash -n` on both before copying them to the serving host.
-If you deliberately use the compatibility CLI's `generate` command instead,
-it creates a starting configuration without replay/SLA optimization; it does
-not recreate the selected recommendation. See the
-[legacy CLI guide](../aic-backward-compatibility/cli.md).
 
 ### TRT-LLM prefill/decode KV transfer
 
@@ -340,8 +344,7 @@ image settings belong to generator overrides.
 The candidate bridge preserves evaluated worker counts, GPU use, backend/data
 identity, scheduler limits and supported adapter state. It rejects unknown
 adapter mappings and GPU-count mismatches. Canonical result views remain
-unchanged by artifact rendering. Compatibility CLI generation flags are in
-[the AIC CLI reference](../aic-backward-compatibility/cli.md#deployment-target-selection).
+unchanged by artifact rendering.
 
 ## llm-d kustomize layouts
 
@@ -418,8 +421,142 @@ does not reuse an in-memory engine. `/results` defaults to Pod-local `emptyDir`,
 so retrieve results before deleting the workload or configure a persistent mount.
 
 The complete resource, overlay, multinode and completion contracts belong to
-[FPM self-service](../perf-model/fpm-self-service/implementation.md), with a
-[generator input example](../aic-backward-compatibility/cli.md#fpm-v1-resource-workload-and-run-script).
+[FPM self-service](../perf-model/fpm-self-service/implementation.md).
+
+### FPM generator input
+
+A generator input can add tokenized vLLM arguments, concrete environment
+variables, and resource-workload overlays:
+
+```yaml
+WorkerConfig:
+  agg_workers: 1
+Workers:
+  agg:
+    extra_cli_args:
+      - --scheduler-cls
+      - dynamo.vllm.instrumented_scheduler.InstrumentedScheduler
+      - --benchmark-mode
+      - prefill
+      - --dump-config-to
+      - "/results/resolved-config-node{node_rank}.json"
+K8sConfig:
+  # Optional; the multinode default is lws.
+  fpm_orchestrator: grove
+  fpm_shared_memory_size: 200Gi
+  fpm_resource_labels:
+    fpm.nvidia.com/run-id: glm52-example
+    fpm.nvidia.com/stage: probe
+    # Optional; set only when the target cluster uses KAI Scheduler.
+    kai.scheduler/queue: dynamo
+  worker_extra_pod_spec:
+    # Optional; Grove does not select a scheduler by default.
+    schedulerName: kai-scheduler
+    mainContainer:
+      resources:
+        requests:
+          memory: 448Gi
+          ephemeral-storage: 30Gi
+  extra_env:
+    - name: FPM_RUN_ID
+      value: glm52-example
+    - name: DYN_FPM_BENCHMARK_OUTPUT_PATH
+      value: /results/glm52-example.json
+```
+
+`Workers.agg.extra_cli_args` must be a `list[str]`, and the final command must
+include `--benchmark-mode` with one of `agg`, `prefill`, or `decode`.
+`K8sConfig.extra_env` accepts concrete `{name, value}` entries only;
+`valueFrom`, `envFrom`, and Secret-derived values are not supported. The normal
+rule, mapping, and versioned-template pipeline still builds the base command
+before the extra arguments are appended. If both `--benchmark-output-path` and
+`DYN_FPM_BENCHMARK_OUTPUT_PATH` are supplied, they must be identical. If neither
+is supplied, the generator adds `/results/benchmark.json` to both the command
+and environment.
+
+When the FPM collector drives these artifacts, its runtime also accepts this
+`K8sConfig.extra_env` entry:
+
+| Environment entry name | Default | Accepted value and behavior |
+| --- | --- | --- |
+| `FPM_FINALIZATION_TIMEOUT_SECONDS` | `120` seconds | A literal string containing an integer from `1` through `3600`, such as `{name: FPM_FINALIZATION_TIMEOUT_SECONDS, value: "600"}`. Invalid values fail before engine startup. |
+
+The collector stages this setting in `collector-runtime-env.sh` for both
+Kubernetes and Slurm so the parent collection process receives it before
+launching `run.sh`. The deadline starts after all local rank timing files are
+complete and bounds waiting for the matching merged artifact and any advertised
+worker-probe sidecar. It cannot extend the overall collection deadline. On
+expiry, collection fails and retains raw timings for recovery. Running the
+generated engine script alone does not enforce this collector-owned deadline.
+
+`K8sConfig.fpm_shared_memory_size` controls the generated `/dev/shm` `emptyDir`
+limit, while `K8sConfig.fpm_resource_labels` adds labels to the workload and its
+Pods. Container memory, ephemeral-storage, and other requests or limits can be
+supplied under `K8sConfig.worker_extra_pod_spec.mainContainer.resources`; the
+Generator-resolved per-node GPU count cannot be changed there. Grove does not
+inject a scheduler or queue: clusters that use KAI Scheduler can set
+`worker_extra_pod_spec.schedulerName` and the `kai.scheduler/queue` resource
+label explicitly, while other clusters can supply their own scheduler settings
+through the same generic fields. Matching user-provided `results` or `dshm`
+volume-and-mount pairs are preserved instead of replaced.
+
+The size and per-node GPU limit of `k8s_deploy.yaml` come from the resolved
+topology. GB200/MNNVL output also includes its `ComputeDomain` in the same YAML
+file. All forms contain the requested image, per-node GPU limit, preserved
+custom resources, volumes, and mounts, but no engine arguments or engine/FPM
+environment variables. `fpm_env.sh` also exports the per-cell `FPM_*` collection
+facts; `run.sh` sources it, adds the engine environment exports, and execs the
+complete resolved `python3 -m dynamo.vllm ...` command.
+
+`Workers.agg.gpus_per_worker` is the total GPU count for the one worker replica.
+When that topology exceeds `NodeConfig.num_gpus_per_node`, the generator emits
+the selected multinode workload and divides the GPU limit across its Pods. The
+total must divide evenly across the resolved node count, and `TP * PP * DP` must
+match it. Multinode DP must divide evenly across nodes and uses the `mp`
+data-parallel backend. Select `lws` for a cluster with LeaderWorkerSet, or
+`grove` for a cluster with Grove. The Collector exposes the same choice as
+`--fpm-orchestrator`.
+
+For a one-node engine launch, apply the Pod, wait for it to become ready, and
+stage both scripts in the same directory before invoking the launcher by path:
+
+```bash
+kubectl apply -f artifacts/k8s_deploy.yaml
+kubectl wait --for=condition=Ready pod/<pod> --timeout=10m
+kubectl exec <pod> -- mkdir -p /tmp/fpm-launch
+kubectl cp artifacts/run.sh <pod>:/tmp/fpm-launch/run.sh
+kubectl cp artifacts/fpm_env.sh <pod>:/tmp/fpm-launch/fpm_env.sh
+kubectl exec <pod> -- bash /tmp/fpm-launch/run.sh
+```
+
+`run.sh` locates its sibling `fpm_env.sh` through `BASH_SOURCE[0]`. For a complete
+measurement round with overwrite protection and completion checks, use the
+[collector workflow](../perf-model/fpm-self-service/implementation.md) instead
+of launching the engine alone.
+
+For multiple nodes, the collector stages inputs first and then starts its
+collection runtime concurrently on every workload Pod; the runtime sources
+`fpm_env.sh`, which derives rank and leader address from the
+controller-injected LWS or Grove values, before invoking `run.sh`, which adds
+the rank, master, headless, or local-DP arguments required by that node.
+Multinode values passed to `--dump-config-to` must contain `{node_rank}`; the
+default is `/results/resolved-config-node{node_rank}.json`. This placeholder
+applies only to `--dump-config-to`, not to environment values or arbitrary CLI
+arguments. Callers must not pass Generator-owned orchestration options such as
+`--nnodes`, `--node-rank`, `--headless`, or `--data-parallel-size-local` in
+`extra_cli_args`. On multinode runs, leave `DYN_FPM_WORKER_ID` unset so the
+script derives `<FPM_RUN_ID>-node<N>`, unless the collector supplies a distinct
+value to each process.
+
+With DP greater than one, DP rank 0 uses the configured benchmark output path
+and later DP ranks use `_dp<N>` before the extension. The collector runtime on
+each node waits for all results in its local rank range. Under the current FPM
+schema-v2 contract, a result counts as complete only when it has `status: complete`, `valid: true`,
+complete zero-skipped coverage, the requested benchmark mode and point phase,
+and nested FPM samples for the expected DP rank. For `agg`, result points may be
+`prefill` or `decode`. A terminal invalid result stops collection. The collector
+runtime refuses to overwrite any expected benchmark output, so each run must
+use new paths. These checks do not run when invoking `run.sh` alone.
 
 ## Validate generated arguments
 
@@ -627,6 +764,7 @@ SlaConfig:
   osl: 128
 BenchConfig:
   tokenizer: Qwen/Qwen3-8B
+rule: benchmark
 SlurmConfig:
   account: YOUR_ACCOUNT
   partition: batch
@@ -650,6 +788,7 @@ SlurmConfig:
 ```bash
 python -m aisim.generator.main render-artifacts \
   --backend vllm --version 0.20.1 --deployment-target slurm \
+  --set generator_dynamo_version=1.2.0 \
   --config slurm.yaml --output ./slurm-bundle
 # Copy the bundle to a fresh directory on the cluster, then run there:
 bash submit.sh benchmark --test-only
@@ -657,23 +796,42 @@ bash submit.sh benchmark
 # Alternative for a persistent service: bash submit.sh serve
 ```
 
-The same `SlurmConfig` section is accepted through `--generator-config`, dotted
-`--generator-set SlurmConfig.*` overrides, SDK bridges and typed requests. Existing
+`render-artifacts` uses the supplied worker topology and applies backend rules
+to the engine settings. It does not size the deployment or search for an SLA.
+For the aggregated worker in this example, the vLLM `benchmark` rule overrides
+`max_seq_len: 4096` with `isl + osl + 1500 = 2140`, producing
+`--max-model-len 2140` in `deployment.json`. Inspect `deployment.json` and any
+generated engine YAML for the resolved worker settings before submission.
+Check that the selected container can load the actual checkpoint and complete
+inference and benchmarking with those settings; artifact generation alone does
+not validate capacity or backend runtime compatibility.
+
+`SlurmConfig` values can also be set with dotted `--set SlurmConfig.*` overrides
+or through typed requests. Existing
 Dynamo Kubernetes, llm-d, FPM and sflow outputs are unaffected by choosing those
 targets. Slurm does not emit Kubernetes resources or require nv-sflow.
 
-The AISim package also exposes generation through its compatibility CLI:
+To generate the bundle for a selected recommendation instead, pass
+`deployment_target="slurm"` and the `SlurmConfig` section in
+`generator_overrides` to `from_sweeper_candidate`, as in
+[step 3](#3-render-the-selected-candidate).
+For step 3's Qwen3-32B-FP8 checkpoint, replace the Qwen3-8B entry in
+`SlurmConfig.container_mounts` with
+`/shared/models/Qwen3-32B-FP8:/workspace/models/Qwen3-32B-FP8:ro`, adjusting the
+host source path to your cluster. The container destination must match
+`ServiceConfig.model_path`.
+Also set `BenchConfig.tokenizer` to `Qwen/Qwen3-32B-FP8` in
+`generator_overrides` and pre-populate the mounted Hub cache with the tokenizer
+from the same revision as the serving checkpoint, following
+[Offline benchmark tokenizers](#offline-benchmark-tokenizers). Keep the cache
+mount, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` settings above; the checkpoint mount
+alone does not provide the Hub cache layout needed by AIPerf 0.13.0.
+To compare this bundle with the prediction in step 5, also set
+`SlurmConfig.benchmark_concurrency` to `[4]` and `SlurmConfig.benchmark_rounds`
+to `10` in `generator_overrides`. This matches the example's 40 measured
+requests (`4 × 10`); warmup requests are additional.
 
-```bash
-aiconfigurator cli generate \
-  --model-path Qwen/Qwen3-8B --system b200_sxm --backend vllm --total-gpus 2 \
-  --dynamo-version 1.2.0 --config-template-version 0.20.1 \
-  --deployment-target slurm --generator-config slurm.yaml --save-dir ./results
-```
-
-Copy the generated model directory containing `submit.sh` to the cluster.
-This command uses naive sizing plus explicit overrides; it does not perform an
-SLA optimization search. Set `rule: benchmark` in the generator input to preserve
+Set `rule: benchmark` in the generator input to preserve
 the benchmark batch-size rules. Executable lookup and child processes both use
 `SlurmConfig.env.PATH`, so an independently installed AIPerf client can be mounted
 read-only and added to that path without changing the backend Python environment.
@@ -685,17 +843,13 @@ endpoint type and other workload controls come from the existing `BenchConfig`
 and `SlaConfig`. Backend template versions must match the container's backend;
 they are independent of the Slurm scheduler configuration.
 
-Set the Dynamo version to match the image as well. Dynamo 1.3 rejects the old
-`nvext.ignore_eos` request field. For Dynamo 1.3 and newer, both benchmark templates
-emit only the supported root-level `ignore_eos` field; older versions retain the
-legacy request form.
-
-Backend sizing rules still apply. In particular, the vLLM `benchmark` rule sets
-decode `max_num_tokens` to `max_batch_size`. Inspect `deployment.json` and any
-generated engine YAML for the resolved worker settings before submission. Check
-that the selected container can load the actual checkpoint and complete inference
-and benchmarking with those settings; artifact generation alone does not validate
-capacity or backend runtime compatibility.
+`--version` selects backend templates, while
+`--set generator_dynamo_version=1.2.0` pins the Dynamo release. Match both to the
+container image. For a Dynamo 1.3 image, use
+`--set generator_dynamo_version=1.3.0` and update `--version` to its backend
+version. Dynamo 1.3 rejects the old `nvext.ignore_eos` request field. For Dynamo
+1.3 and newer, both benchmark templates emit only the supported root-level
+`ignore_eos` field; older versions retain the legacy request form.
 
 Logs, smoke responses, actual package versions and AIPerf reports are retained
 under `results/<job-id>/`. `result.json` records failure causes and cleanup.

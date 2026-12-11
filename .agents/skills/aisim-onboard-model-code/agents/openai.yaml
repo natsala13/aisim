@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Onboard: Model Code"
+  short_description: "Make AISim build and price a new checkpoint"
+  default_prompt: "Use $aisim-onboard-model-code to make AISim build and price this checkpoint for my requested configurations on the CPU: check what already works, compare it with the nearest model family, make the smallest complete change with tests, and list the ops that still need collectors or data."
+
+policy:
+  allow_implicit_invocation: true

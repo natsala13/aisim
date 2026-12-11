@@ -142,4 +142,3 @@ COPY python/aisim/tools/ /workspace/tools/
 COPY python/aisim/collector/ /workspace/collector/
 COPY pages/ /workspace/pages/
 COPY python/aisim/README.md /workspace/README.md
-COPY python/aisim/.agents/ /workspace/.agents/

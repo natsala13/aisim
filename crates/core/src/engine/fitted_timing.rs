@@ -138,6 +138,10 @@ impl FittedIterationTiming {
 }
 
 impl TimingModel for FittedIterationTiming {
+    fn validate_decode_prefill_timing(&self) -> Result<()> {
+        Ok(self.model.validate_decode_prefill_timing()?)
+    }
+
     fn predict_prefill_ms(
         &self,
         _batch_size: usize,

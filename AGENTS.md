@@ -133,7 +133,7 @@ Before making any change under `python/aisim/collector/**` MUST read:
   `python/aisim/.claude/rules/collector/case_authoring.md`
 
 For adding a new Collector operation, additionally follow
-`python/aisim/.claude/skills/aic-collector-op-development/SKILL.md`
+`.agents/skills/aisim-onboard-op-collector-code/SKILL.md`
 (consumer-contract, case-identity, deduplication, and validation gates). Skills are procedural
 runbooks; if a skill and a `python/aisim/.claude/rules/` file ever
 disagree, the rule file wins.

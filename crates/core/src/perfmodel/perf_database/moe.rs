@@ -4,7 +4,7 @@
 //! Basic MoE perf table.
 //!
 //! Mirrors the raw SILICON-path layout of
-//! `aisim.sdk.operations.moe.MoE._query_moe_table`:
+//! `aisim_core.sdk.operations.moe.MoE._query_moe_table`:
 //!
 //! `moe_data[quant][distribution][topk][num_experts][hidden][inter][moe_tp][moe_expert_compute]`
 //! returns a `{num_tokens -> latency_ms}` dict.
@@ -28,7 +28,7 @@
 //! table in `perf_database::trtllm_alltoall`; large-EP expert compute in
 //! `perf_database::moe_expert_compute`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -47,7 +47,15 @@ pub struct MoeTable {
     /// aware; see [`PerfSource`]). Single-primary, no-filter by default
     /// (`MoeTable::new`).
     moe_sources: Vec<PerfSource>,
+    exact_sources: BTreeMap<String, Vec<VersionedMoeSource>>,
     moe: OnceLock<Result<LoadedMoeGrids, AicError>>,
+}
+
+/// A same-system, same-backend table admitted by the resolver. Loading on demand
+/// keeps exact model calibration reads isolated from the priority-merged grid.
+struct VersionedMoeSource {
+    source: PerfSource,
+    rows: OnceLock<Result<LoadedMoeGrids, AicError>>,
 }
 
 /// Which kernel grid a MoE accessor addresses: the default table or the
@@ -75,13 +83,14 @@ pub struct MoeSiblingSlice {
 }
 
 /// Parallel grids split by `kernel_source`. `default` and `low_latency`
-/// contain default-eligible rows (all legacy rows when the metadata column is
-/// absent), while `by_kernel_source` retains every named lane for an exact
-/// user-selected lookup.
+/// contain rows accepted by `moe_default_eligible`. `by_kernel_source` retains
+/// every named lane for an exact user-selected lookup.
 struct LoadedMoeGrids {
     default: MoeGrids,
     low_latency: MoeGrids,
     by_kernel_source: BTreeMap<String, MoeGrids>,
+    /// A second latency for an otherwise identical exact-version measurement.
+    exact_conflicts: BTreeMap<String, BTreeMap<(MoeKey, u32), f64>>,
 }
 
 struct MoeGrids {
@@ -94,27 +103,23 @@ struct MoeGrids {
     quants_in_load_order: Vec<String>,
 }
 
-fn insert_moe_row(
-    index: &mut MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>>,
+fn moe_row_entry<'a>(
+    index: &'a mut MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>>,
     quants_in_load_order: &mut Vec<String>,
     quant: &str,
     distribution: &str,
     shape: MoeShapeKey,
     num_tokens: u32,
-    value: LeafValue,
-) {
+) -> Entry<'a, u32, LeafValue> {
     if !quants_in_load_order
         .iter()
         .any(|existing| existing == quant)
     {
         quants_in_load_order.push(quant.to_owned());
     }
-    // First-seen value wins within both the legacy merged grid and an exact
-    // lane, including across priority-ordered shared-layer sources.
     index
         .entry(quant.to_owned(), distribution.to_owned(), shape)
         .entry(num_tokens)
-        .or_insert(value);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,12 +163,112 @@ impl MoeTable {
     /// a fixed source map is the test-only path). The MoE file falls back to its
     /// primary `data_root/moe_perf.parquet` when the resolver names no override. No I/O.
     pub fn with_sources(data_root: PathBuf, resolver: &SourceResolver) -> Result<Self, AicError> {
-        let moe_sources = resolver.sources_for("moe_perf.parquet", &data_root)?;
+        let sources = resolver.prioritized_sources_for("moe_perf.parquet", &data_root)?;
+        let mut exact_sources: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        if let Some(backend_dir) = data_root.parent() {
+            for resolved in &sources {
+                let path = resolved.source.path();
+                let version_file = backend_dir.join(&resolved.version).join("moe_perf.parquet");
+                let in_moe_family = backend_dir
+                    .parent()
+                    .zip(backend_dir.file_name())
+                    .is_some_and(|(system, backend)| {
+                        path == system
+                            .join("moe")
+                            .join(backend)
+                            .join(&resolved.version)
+                            .join("moe_perf.parquet")
+                    });
+                if path == version_file || in_moe_family {
+                    exact_sources
+                        .entry(resolved.version.clone())
+                        .or_default()
+                        .push(VersionedMoeSource {
+                            source: resolved.source.clone(),
+                            rows: OnceLock::new(),
+                        });
+                }
+            }
+        }
+        let moe_sources = sources.into_iter().map(|s| s.source).collect();
         Ok(Self {
             data_root,
             moe_sources,
+            exact_sources,
             moe: OnceLock::new(),
         })
+    }
+
+    /// One concrete standalone reference point used by a model-specific graph calibration.
+    /// Require the admitted artifact for the exact version and the same version in its row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exact_versioned_latency(
+        &self,
+        version: &str,
+        source: &str,
+        quant: &str,
+        distribution: &str,
+        topk: u32,
+        num_experts: u32,
+        hidden_size: u32,
+        inter_size: u32,
+        moe_tp_size: u32,
+        moe_ep_size: u32,
+        tokens: u32,
+    ) -> Result<f64, AicError> {
+        let missing = || {
+            AicError::InvalidPerfData(format!(
+                "the calibrated MoE graph requires its exact {version} {source} {distribution} row at {tokens} tokens"
+            ))
+        };
+        let shape = MoeShapeKey {
+            topk,
+            num_experts,
+            hidden_size,
+            inter_size,
+            moe_tp_size,
+            moe_ep_size,
+        };
+        for lane in self.exact_sources.get(version).ok_or_else(missing)? {
+            if lane
+                .source
+                .kernel_sources()
+                .is_some_and(|allowed| !allowed.iter().any(|k| k == source))
+            {
+                continue;
+            }
+            let grids = lane
+                .rows
+                .get_or_init(|| load_moe_parquet(std::slice::from_ref(&lane.source), Some(version)))
+                .as_ref()
+                .map_err(|e| {
+                    AicError::InvalidPerfData(format!("cannot load exact {version} MoE table: {e}"))
+                })?;
+            let Some(kernel) = grids.by_kernel_source.get(source) else {
+                continue;
+            };
+            let (resolved, curve) = kernel.index.resolve_uniform(quant, distribution, &shape);
+            if let Some(value) = curve
+                .filter(|_| resolved == distribution)
+                .and_then(|c| c.get(tokens))
+            {
+                if let Some(conflicts) = grids.exact_conflicts.get(source)
+                    && let Some(other) =
+                        conflicts.get(&(MoeKey::from_shape(quant, distribution, shape), tokens))
+                {
+                    return Err(AicError::InvalidPerfData(format!(
+                        "conflicting MoE latencies in {} for {version} {source} {quant} {distribution} \
+                         {shape:?} at {tokens} tokens: {} and {other} ms",
+                        lane.source.path().display(),
+                        value.latency
+                    )));
+                }
+                return (value.latency.is_finite() && value.latency > 0.0)
+                    .then_some(value.latency)
+                    .ok_or_else(missing);
+            }
+        }
+        Err(missing())
     }
 
     /// Raw MoE value (latency ms + power/energy) via the perf_interp v2
@@ -564,7 +669,9 @@ impl MoeTable {
     }
 
     fn load(&self) -> Result<&LoadedMoeGrids, AicError> {
-        let cell = self.moe.get_or_init(|| load_moe_parquet(&self.moe_sources));
+        let cell = self
+            .moe
+            .get_or_init(|| load_moe_parquet(&self.moe_sources, None));
         cell.as_ref().map_err(clone_err)
     }
 }
@@ -582,9 +689,10 @@ impl MoeTable {
 /// - Hopper flashinfer-cutlass SM90 mixed-GEMM rows likewise.
 pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -> String {
     match (raw_quant.as_str(), kernel_source) {
-        ("w4a8_mxfp4_mxfp8", "sglang_mxfp4_flashinfer_trtllm_moe") => {
-            "w4a8_mxfp4_mxfp8_trtllm".to_string()
-        }
+        (
+            "w4a8_mxfp4_mxfp8",
+            "sglang_mxfp4_flashinfer_trtllm_moe" | crate::operators::kimi_fused_moe::KERNEL,
+        ) => "w4a8_mxfp4_mxfp8_trtllm".to_string(),
         ("w4a16_mxfp4", "sglang_flashinfer_cutlass_moe") => "w4a16_mxfp4_cutlass".to_string(),
         ("w4a16_mxfp4", "sglang_mxfp4_humming_moe") => "w4a16_mxfp4_humming".to_string(),
         _ => raw_quant,
@@ -592,8 +700,7 @@ pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -
 }
 
 /// Optional selection metadata shared by the query loader and coverage view.
-/// An absent column preserves legacy automatic selection; malformed metadata
-/// is not a coverage miss and must never trigger an estimator fallback.
+/// Without a flag, only the model-specific Kimi SiTU lanes require an exact source.
 pub(crate) fn moe_default_eligible(
     reader: &PerfReader,
     row: &PerfRow,
@@ -601,7 +708,13 @@ pub(crate) fn moe_default_eligible(
     kernel_source_column: Option<usize>,
 ) -> Result<bool, AicError> {
     let Some(column) = column else {
-        return Ok(true);
+        return Ok(!matches!(
+            row.str_optional(kernel_source_column)?,
+            Some(
+                crate::operators::kimi_fused_moe::KERNEL
+                    | "sglang_fused_moe_triton_kimi_k31_situ_cuda_graph"
+            )
+        ));
     };
     let eligible = row.bool_strict(column).map_err(|_| {
         AicError::InvalidPerfData(format!(
@@ -622,7 +735,10 @@ pub(crate) fn moe_default_eligible(
     Ok(eligible)
 }
 
-fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> {
+fn load_moe_parquet(
+    sources: &[PerfSource],
+    required_version: Option<&str>,
+) -> Result<LoadedMoeGrids, AicError> {
     let mut default_index: MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>> = MoeIndex::default();
     let mut low_latency_index: MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>> =
         MoeIndex::default();
@@ -633,13 +749,12 @@ fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> 
         MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>>,
     > = BTreeMap::new();
     let mut kernel_source_quants: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut any_source = false;
+    let mut exact_conflicts = BTreeMap::<_, BTreeMap<_, _>>::new();
     for source in sources {
         let path = source.path();
         if !path.exists() {
             continue;
         }
-        any_source = true;
         let reader = PerfReader::open(path)?;
         let moe_dtype_col = reader.col("moe_dtype")?;
         let num_tokens_col = reader.col("num_tokens")?;
@@ -657,17 +772,18 @@ fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> 
         // gates the per-source shared-layer `kernel_source` allowlist.
         let kernel_source_col = reader.col_optional("kernel_source");
         let default_eligible_col = reader.col_optional("default_eligible");
+        let version_col = reader.col_optional("version");
         for row in reader.rows()? {
             let row = row?;
+            if required_version.is_some() && row.str_optional(version_col)? != required_version {
+                continue;
+            }
             if !kernel_source_ok(source.kernel_sources(), kernel_source_col, &row)? {
                 continue;
             }
             let default_eligible =
                 moe_default_eligible(&reader, &row, default_eligible_col, kernel_source_col)?;
-            let kernel_source = row
-                .str_optional(kernel_source_col)?
-                .unwrap_or("")
-                .to_string();
+            let kernel_source = row.str_optional(kernel_source_col)?.unwrap_or("");
             // Kernel-specific mxfp4 remaps (mirror Python `load_moe_data`):
             // the collector logs two distinct kernels under one `moe_dtype`;
             // route them to dedicated quant modes so DeepSeek-V4 modeling can
@@ -678,7 +794,7 @@ fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> 
             //  - Hopper flashinfer cutlass SM90 mixed-GEMM:
             //    w4a16_mxfp4 + sglang_flashinfer_cutlass_moe
             //      -> w4a16_mxfp4_cutlass
-            let quant = moe_kernel_quant_rewrite(row.str_owned(moe_dtype_col)?, &kernel_source);
+            let quant = moe_kernel_quant_rewrite(row.str_owned(moe_dtype_col)?, kernel_source);
             let distribution = row.str_owned(distribution_col)?;
             let shape = MoeShapeKey {
                 topk: row.u32(topk_col)?,
@@ -698,37 +814,51 @@ fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> 
             let value = LeafValue::with_power(latency, power);
             let num_tokens = row.u32(num_tokens_col)?;
             if default_eligible {
-                insert_moe_row(
+                moe_row_entry(
                     target,
                     target_quants,
                     &quant,
                     &distribution,
                     shape,
                     num_tokens,
-                    value,
-                );
+                )
+                .or_insert(value);
             }
             if !kernel_source.is_empty() {
                 let source_index = kernel_source_indices
-                    .entry(kernel_source.clone())
+                    .entry(kernel_source.to_owned())
                     .or_default();
-                let source_quants = kernel_source_quants.entry(kernel_source).or_default();
-                insert_moe_row(
+                let source_quants = kernel_source_quants
+                    .entry(kernel_source.to_owned())
+                    .or_default();
+                let entry = moe_row_entry(
                     source_index,
                     source_quants,
                     &quant,
                     &distribution,
                     shape,
                     num_tokens,
-                    value,
                 );
+                if required_version.is_some()
+                    && let Entry::Occupied(existing) = &entry
+                    && existing.get().latency != latency
+                {
+                    exact_conflicts
+                        .entry(kernel_source.to_owned())
+                        .or_default()
+                        .entry((MoeKey::from_shape(&quant, &distribution, shape), num_tokens))
+                        .or_insert(latency);
+                }
+                entry.or_insert(value);
             }
         }
     }
-    if !any_source
-        || (default_index.is_empty()
-            && low_latency_index.is_empty()
-            && kernel_source_indices.is_empty())
+    // An exact-version source may have no admitted rows. The next source in
+    // priority order can still supply the requested coordinate.
+    if required_version.is_none()
+        && default_index.is_empty()
+        && low_latency_index.is_empty()
+        && kernel_source_indices.is_empty()
     {
         return Err(AicError::PerfDatabase(format!(
             "no rows loaded from {} source(s) (first: {})",
@@ -755,6 +885,7 @@ fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> 
         })
         .collect();
     Ok(LoadedMoeGrids {
+        exact_conflicts,
         default: MoeGrids {
             index: default_index.map_values(|curve| LeafAxisCurve::from_map("num_tokens", curve)),
             quants_in_load_order: default_quants,
@@ -988,6 +1119,312 @@ mod tests {
                 .low_latency_available()
                 .expect("moe_perf.parquet must load")
         );
+    }
+
+    #[test]
+    fn exact_versioned_moe_rejects_conflicting_latencies_in_either_order() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sglang/1.0");
+        let primary = root.join("moe_perf.parquet");
+        let fallback = tmp.path().join("moe/sglang/1.0/moe_perf.parquet");
+        let write = |path: &std::path::Path, tokens: Vec<i64>, prices: Vec<f64>| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let n = prices.len();
+            let mut columns = vec![
+                Col::Str("version", vec!["1.0"; n]),
+                Col::Str("kernel_source", vec!["kernel"; n]),
+                Col::Str("moe_dtype", vec!["fp8"; n]),
+                Col::Str("distribution", vec!["uniform"; n]),
+                Col::I64("num_tokens", tokens),
+                Col::F64("latency", prices),
+            ];
+            for field in [
+                "hidden_size",
+                "inter_size",
+                "topk",
+                "num_experts",
+                "moe_tp_size",
+                "moe_ep_size",
+            ] {
+                columns.push(Col::I64(field, vec![1; n]));
+            }
+            write_parquet(path, &columns);
+        };
+        let table = |primary_filter| {
+            let sources = PerfDbSources::from([(
+                "moe_perf.parquet".into(),
+                vec![
+                    PerfSource(primary.clone(), primary_filter),
+                    PerfSource(fallback.clone(), None),
+                ],
+            )]);
+            MoeTable::with_sources(root.clone(), &SourceResolver::fixed(sources)).unwrap()
+        };
+        let exact = |table: &MoeTable, kernel, tokens| {
+            table.exact_versioned_latency("1.0", kernel, "fp8", "uniform", 1, 1, 1, 1, 1, 1, tokens)
+        };
+        write(&fallback, vec![1, 2, 2, 3], vec![6.0, 7.0, 9.0, 8.0]);
+        for (first, second) in [(1.0, 1.0), (1.0, 9.0), (9.0, 1.0)] {
+            write(&primary, vec![1, 1, 2], vec![first, second, 2.0]);
+            let table = table(None);
+            let merged = table
+                .slice_points_for_kernel_source("kernel", "fp8", "uniform", 1, 1, 1, 1, 1, 1)
+                .unwrap();
+            assert_eq!(merged, [(1, first), (2, 2.0), (3, 8.0)]);
+            assert_eq!(exact(&table, "kernel", 2).unwrap(), 2.0);
+            assert_eq!(exact(&table, "kernel", 3).unwrap(), 8.0);
+            let reference = exact(&table, "kernel", 1);
+            if first == second {
+                assert_eq!(reference.unwrap(), first);
+            } else {
+                assert!(
+                    matches!(reference, Err(AicError::InvalidPerfData(s)) if s.contains("conflicting MoE latencies"))
+                );
+            }
+        }
+        std::fs::write(&primary, b"invalid parquet").unwrap();
+        let filtered = table(Some(vec!["other".into()]));
+        assert_eq!(exact(&filtered, "kernel", 3).unwrap(), 8.0);
+        assert!(
+            matches!(exact(&filtered, "other", 1), Err(AicError::InvalidPerfData(s)) if s.contains("cannot load exact"))
+        );
+    }
+
+    #[test]
+    fn kimi_fused_moe_exact_interpolated_and_component_fallback() {
+        use crate::operators::kimi_fused_moe::{KERNEL, KimiK31FusedMoeOp, MoeCell, MoeReference};
+        use crate::operators::{FallbackOp, MoeOp, Op, RuntimeContext, Source};
+        use crate::perf_database::PerfDatabase;
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+
+        let version = "0.0.0.dev1+ge79de62d2.d20261104";
+        let standalone = "sglang_mxfp4_flashinfer_trtllm_moe";
+        let distribution = "power_law_1.01";
+        let quant = MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::copy(
+            crate::test_systems::path("gb300.yaml"),
+            root.join("gb300.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("data/gb300/sglang/0.5.21")).unwrap();
+        let parquet =
+            |gpu: &str| root.join(format!("data/{gpu}/moe/sglang/{version}/moe_perf.parquet"));
+        let source = parquet("gb300");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        write_parquet(
+            &source,
+            &[
+                Col::Str("version", vec!["0.5.14", version, version]),
+                Col::Str("kernel_source", vec![KERNEL, standalone, KERNEL]),
+                Col::Str("moe_dtype", vec!["w4a8_mxfp4_mxfp8"; 3]),
+                Col::I64("num_tokens", vec![1; 3]),
+                Col::I64("hidden_size", vec![3584; 3]),
+                Col::I64("inter_size", vec![3072; 3]),
+                Col::I64("topk", vec![16; 3]),
+                Col::I64("num_experts", vec![896; 3]),
+                Col::I64("moe_tp_size", vec![8; 3]),
+                Col::I64("moe_ep_size", vec![1; 3]),
+                Col::Str("distribution", vec![distribution; 3]),
+                Col::F64("latency", vec![9.0, 8.0, 1.0]),
+            ],
+        );
+        // The injected foreign path cannot supply the calibrated reference, even at higher priority.
+        let sources = PerfDbSources::from([(
+            "moe_perf.parquet".into(),
+            vec![
+                PerfSource(parquet("b300_sxm"), None),
+                PerfSource(source.clone(), Some(vec!["uncollected".into()])),
+                PerfSource(source.clone(), Some(vec![standalone.into()])),
+                PerfSource(source, Some(vec![KERNEL.into()])),
+            ],
+        )]);
+        let db =
+            PerfDatabase::load_with_sources(root, "gb300", "sglang", "0.5.21", &sources).unwrap();
+        let table = &db.moe;
+        let dtype = quant.name();
+        let lookup = |version, source, dist, b| {
+            table
+                .exact_versioned_latency(version, source, dtype, dist, 16, 896, 3584, 3072, 8, 1, b)
+        };
+        assert_eq!(lookup(version, standalone, distribution, 1).unwrap(), 8.0);
+        assert_eq!(lookup(version, KERNEL, distribution, 1).unwrap(), 1.0);
+        for missing in [
+            lookup("0.5.14", KERNEL, distribution, 1),
+            lookup(version, "missing", distribution, 1),
+            lookup(version, KERNEL, "uniform", 1),
+            lookup(version, KERNEL, distribution, 2),
+        ] {
+            assert!(matches!(missing, Err(AicError::InvalidPerfData(_))));
+        }
+
+        let expert = MoeOp {
+            moe_kernel_source: Some(KERNEL.into()),
+            scale_factor: 92.0,
+            ..MoeOp::new("expert", 3584, 3072, 16, 896, 8, 1, quant, distribution)
+        };
+        let component = Op::Moe(MoeOp {
+            moe_kernel_source: Some(standalone.into()),
+            ..expert.clone()
+        });
+        let cell = |past, exposed_front_ms, routed_scale, shared_exposed_ms| MoeCell {
+            reference: MoeReference::StandaloneLaneMs(92.0),
+            batch: 1,
+            past,
+            exposed_front_ms,
+            routed_scale,
+            shared_exposed_ms,
+        };
+        let fused = KimiK31FusedMoeOp {
+            name: "generation_kimi_fused_moe".into(),
+            scale_factor: 1.0,
+            expert,
+            cells: vec![cell(512, 1.0, 0.5, 3.0), cell(2048, 2.0, 1.5, 4.0)],
+        };
+        let reject_cells = |change: fn(&mut Vec<MoeCell>)| {
+            let mut op = fused.clone();
+            change(&mut op.cells);
+            let err = op.validate_database(&db).unwrap_err();
+            assert!(matches!(err, AicError::InvalidPerfData(_)), "{err}");
+        };
+        reject_cells(Vec::clear);
+        reject_cells(|rows| rows.reverse());
+        reject_cells(|rows| rows[1].past = rows[0].past);
+        reject_cells(|rows| rows[0].batch = 0);
+        reject_cells(|rows| rows[0].past = 0);
+        reject_cells(|rows| rows[0].exposed_front_ms = f64::NAN);
+        reject_cells(|rows| rows[0].exposed_front_ms = -1.0);
+        reject_cells(|rows| rows[0].shared_exposed_ms = f64::INFINITY);
+        reject_cells(|rows| rows[0].shared_exposed_ms = -1.0);
+        reject_cells(|rows| rows[0].routed_scale = f64::NAN);
+        reject_cells(|rows| rows[0].routed_scale = 0.0);
+        reject_cells(|rows| rows[0].routed_scale = -1.0);
+
+        let reject_expert = |change: fn(&mut MoeOp)| {
+            let mut op = fused.clone();
+            change(&mut op.expert);
+            let err = op.validate_database(&db).unwrap_err();
+            assert!(matches!(err, AicError::InvalidEngineConfig(_)), "{err}");
+        };
+        reject_expert(|expert| expert.quant_mode = MoeQuantMode::Fp8Block);
+        reject_expert(|expert| expert.moe_kernel_source = None);
+        reject_expert(|expert| expert.workload_distribution = "uniform".into());
+        reject_expert(|expert| expert.hidden_size = 4096);
+        reject_expert(|expert| expert.scale_factor = 91.0);
+        reject_expert(|expert| expert.attention_dp_size = 2);
+        reject_expert(|expert| expert.is_context = true);
+        reject_expert(|expert| expert.is_gated = false);
+        reject_cells(|rows| rows[0].reference = MoeReference::StandaloneLaneMs(10.0));
+        fused.validate_readiness(&db).unwrap();
+        let mut stale = fused.clone();
+        for cell in &mut stale.cells {
+            cell.reference = MoeReference::StandaloneLaneMs(93.0);
+        }
+        assert!(
+            matches!(stale.validate_readiness(&db), Err(AicError::InvalidPerfData(s)) if s.contains("expected 93 ms"))
+        );
+        let mut missing_batch = fused.clone();
+        missing_batch.cells.push(MoeCell {
+            batch: 4,
+            ..fused.cells[0].clone()
+        });
+        assert!(
+            matches!(missing_batch.validate_readiness(&db), Err(AicError::InvalidPerfData(s)) if s.contains("at 4 tokens"))
+        );
+        let roofline =
+            |op: &Op| crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 512.0, 0.0);
+        let component_roofline = roofline(&component).unwrap();
+        let diagnostic = db.sol_full_view();
+        let ctx = RuntimeContext {
+            s: 513,
+            ..Default::default()
+        };
+        let expected_sol = component.query(&diagnostic, &ctx).unwrap().sol.unwrap();
+        assert!(expected_sol.math_ms > 0.0 && expected_sol.mem_ms > 0.0);
+        let ar = Op::KimiK31FusedAllReduce(serde_json::from_str(
+            r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":512,"exposed_ms":0.75},{"batch":1,"past":2048,"exposed_ms":1.25}]}"#,
+        ).unwrap());
+        let moe = Op::KimiK31FusedMoe(fused);
+        for curve in [&ar, &moe] {
+            assert!(
+                matches!(roofline(curve), Err(AicError::PerfDatabase(s)) if s.contains("component SOL"))
+            );
+        }
+        let primary = Op::Overlap(crate::operators::OverlapOp::new(
+            "wrapped",
+            vec![],
+            vec![moe],
+        ));
+        let op = Op::Fallback(FallbackOp::new("moe", primary, vec![component.clone()]));
+        assert_eq!(op.query(&diagnostic, &ctx).unwrap().sol, Some(expected_sol));
+        // The FPM roofline also prices the retained expert for a silicon-only primary.
+        assert_eq!(roofline(&op).unwrap(), component_roofline);
+        // Restore the pair in its own native slot. Only batch 1 has a graph cell.
+        let decode_engine = |ops| {
+            let identity = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
+                "system_name": "gb300", "backend": "sglang", "backend_version": version,
+                "tp_size": 8, "pp_size": 1, "moe_tp_size": 8, "enable_shared_layer": false,
+                "weight_dtype": "bfloat16", "activation_dtype": "bfloat16", "kv_cache_dtype": "fp8",
+                "moe_dtype": "w4a8_mxfp4_mxfp8", "extra": {"attention_backend":"flashmla","comm_quant_mode":"half"}
+            })).unwrap();
+            let spec = crate::perfmodel::engine::spec::EngineSpec::new(identity, vec![], ops);
+            let engine = crate::perfmodel::engine::Engine::from_spec_bytes(
+                &spec.to_bincode().unwrap(),
+                root,
+            )
+            .unwrap();
+            engine
+                .validate_forward_pass_readiness(crate::ForwardPassWorkerType::Decode)
+                .unwrap();
+            engine
+        };
+        let norm = Op::Elementwise(crate::operators::ElementwiseOp::new("norm", 8192.0));
+        let finalize = Op::Fallback(FallbackOp::new("finalize", ar.clone(), vec![norm.clone()]));
+        let native = decode_engine(vec![op.clone(), finalize]);
+        let components = decode_engine(vec![component, norm]);
+        assert_eq!(native.predict_decode_latency_total(1, 512).unwrap(), 50.75);
+        let fallback_ms = components.predict_decode_latency_total(2, 2 * 512).unwrap();
+        assert!(fallback_ms.is_finite() && fallback_ms > 0.0);
+        assert_eq!(
+            native.predict_decode_latency_total(2, 2 * 512).unwrap(),
+            fallback_ms
+        );
+
+        // The 50 ms MoE and 0.75 ms finalize add only in the serial arm.
+        for (a, b, expected) in [
+            (vec![op.clone(), ar.clone()], vec![], 50.75),
+            (vec![op.clone()], vec![ar], 50.0),
+        ] {
+            let layout = Op::Overlap(crate::operators::OverlapOp::new("layout", a, b));
+            assert_eq!(layout.query(&db, &ctx).unwrap().latency_ms, expected);
+        }
+        // At the endpoints, 92 layers at 1 ms give 1 + 46 + 3 and 2 + 138 + 4.
+        // The midpoint is 97 ms. Outside the bracket the standalone component costs 92 × 8 ms.
+        // Static decode's 2049-token attention length has 2048 cached tokens.
+        let upper = op
+            .query_with_decode_history(&db, &RuntimeContext { s: 2049, ..ctx }, 2048)
+            .unwrap();
+        assert_eq!((upper.latency_ms, upper.source), (144.0, Source::Estimated));
+        for (past, ms, source) in [
+            (512, 50.0, Source::Estimated),
+            (1280, 97.0, Source::Estimated),
+            (2049, 736.0, Source::Silicon),
+        ] {
+            let ctx = RuntimeContext {
+                s: past + 1,
+                ..Default::default()
+            };
+            let result = op.query(&db, &ctx).unwrap();
+            assert_eq!(
+                (result.latency_ms, result.source),
+                (ms, source),
+                "past={past}"
+            );
+        }
     }
 
     #[test]
